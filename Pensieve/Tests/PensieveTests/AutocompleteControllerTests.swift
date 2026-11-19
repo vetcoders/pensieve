@@ -418,6 +418,37 @@ final class AutocompleteControllerTests: XCTestCase {
     XCTAssertNil(surface.textView.autocompleteGhostText)
   }
 
+  /// Regression (Maciej, 2026-11-19): the ghost was drawn in large bold type
+  /// because it took `NSTextView.font`, which reports the face of the first
+  /// character — a heading on most notes. The ghost must wear the face of the
+  /// text it continues.
+  func testAutocompleteGhostWearsTheFaceOfTheTextItContinues() throws {
+    let text = "# Heading\n\nbody text"
+    let surface = makeSurface(text: text)
+    let storage = surface.textStorage
+    let bodyEnd = (text as NSString).length
+    let headingEnd = ("# Heading" as NSString).length
+
+    let headingFace = try XCTUnwrap(storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)
+    let bodyFace = try XCTUnwrap(
+      storage.attribute(.font, at: bodyEnd - 1, effectiveRange: nil) as? NSFont)
+    XCTAssertGreaterThan(
+      headingFace.pointSize, bodyFace.pointSize,
+      "precondition: highlighting must give the heading a larger face than the body")
+
+    surface.textView.setSelectedRange(NSRange(location: bodyEnd, length: 0))
+    surface.textView.setAutocompleteGhost(" continues", at: bodyEnd)
+    let bodyGhost = try XCTUnwrap(surface.textView.autocompleteGhostFont)
+    XCTAssertEqual(bodyGhost.pointSize, bodyFace.pointSize)
+    XCTAssertEqual(bodyGhost.fontName, bodyFace.fontName)
+
+    surface.textView.setSelectedRange(NSRange(location: headingEnd, length: 0))
+    surface.textView.setAutocompleteGhost(" continues", at: headingEnd)
+    let headingGhost = try XCTUnwrap(surface.textView.autocompleteGhostFont)
+    XCTAssertEqual(headingGhost.pointSize, headingFace.pointSize)
+    XCTAssertEqual(headingGhost.fontName, headingFace.fontName)
+  }
+
   func testInvalidateAutocompleteClearsGhostOnly() {
     let surface = makeSurface(text: "hello")
     surface.textView.setAutocompleteGhost(" world", at: 5)

@@ -277,11 +277,46 @@ class MarkdownTextView: NSTextView {
       addSubview(ghostField)
     }
     ghostField.stringValue = suggestion
-    ghostField.font = font ?? MonoFontResolver.font(family: monoFamily, size: 14)
+    ghostField.font = autocompleteGhostFont(caretLocation: caretLocation)
     ghostField.sizeToFit()
     ghostField.setFrameOrigin(
       autocompleteGhostOrigin(caretLocation: caretLocation, size: ghostField.frame.size))
     autocompleteGhostField = ghostField
+  }
+
+  /// Face the visible ghost is drawn in; `nil` while no ghost is shown.
+  var autocompleteGhostFont: NSFont? { autocompleteGhostField?.font }
+
+  /// The ghost wears the face of the text it continues: the font of the character before the
+  /// caret, or of the line's first character when the caret opens a line. It used to read
+  /// `NSTextView.font`, which is the FIRST character's rendered face — a heading on most markdown
+  /// documents — so every suggestion came out bold and heading-sized (2026-11-19). Same trap
+  /// `applyTheme` documents for the caret.
+  private func autocompleteGhostFont(caretLocation: Int) -> NSFont {
+    if let storage = textStorage, storage.length > 0 {
+      let text = storage.string as NSString
+      let location = min(max(caretLocation, 0), storage.length)
+      let isLineBreak: (Int) -> Bool = { index in
+        let character = text.character(at: index)
+        return character == 0x0A || character == 0x0D
+      }
+      let probe: Int? =
+        if location > 0, !isLineBreak(location - 1) {
+          location - 1
+        } else if location < storage.length, !isLineBreak(location) {
+          location
+        } else {
+          nil
+        }
+      if let probe, let face = storage.attribute(.font, at: probe, effectiveRange: nil) as? NSFont
+      {
+        return face
+      }
+    }
+    if let face = typingAttributes[.font] as? NSFont {
+      return face
+    }
+    return MonoFontResolver.font(family: monoFamily, size: 14)
   }
 
   func dismissAutocompleteGhost() {
