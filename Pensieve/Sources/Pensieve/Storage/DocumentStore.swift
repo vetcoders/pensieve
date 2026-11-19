@@ -1689,7 +1689,8 @@ final class FolderManager {
       lastWorkspaceSignature = persistedSignature
       if persistPresentationCache {
         do {
-          try cacheStore.writeWorkspaceScans(scans, for: identity)
+          // This gate runs on the main actor; a large tree's cache comes from the off-main writers.
+          try cacheStore.writeWorkspaceScansWithinLaunchBudget(scans, for: identity)
         } catch {
           // The manifest/index verdict remains valid even if this optional acceleration artifact
           // cannot be written. Keep the correct no-reindex result and retry migration next launch.
@@ -1782,6 +1783,11 @@ final class FolderManager {
       probe: workspaceValidationProbe
     )
     workspaceValidationTask = validationTask
+    // A presentation cache too large for the synchronous restore above decodes off the main actor
+    // while the walk runs. Started here, published by the build task below, never after it.
+    let deferredPresentation =
+      hasStalePresentation
+      ? nil : startDeferredPresentationDecode(rootURLs: rootURLs, into: appState)
 
     workspaceBuildTask = Task { [weak self, weak appState] in
       guard let self else { return }
@@ -1792,6 +1798,29 @@ final class FolderManager {
       // mid-walk fails the workspace match; `applyRefresh` cancels the build outright).
       defer { self.finishOpenFlow(generation: generation, into: appState) }
       guard let appState else { return }
+      var expectedOpenFilePaths = expectedOpenFilePaths
+      if let deferredPresentation {
+        let cachedScans = await withTaskCancellationHandler {
+          await deferredPresentation.value
+        } onCancel: {
+          deferredPresentation.cancel()
+        }
+        // Published from inside this task, before the validation await, so the fresh walk always
+        // lands after it and the guards below keep one owner. The publish retires open files the
+        // cached tree owns, exactly as the fresh publish would; the expected list is re-baselined
+        // so those guards still catch only changes made outside this flow.
+        if let cachedScans, !Task.isCancelled, generation == self.openFlowGeneration,
+          self.matchesCurrentWorkspace(
+            rootPaths: expectedRootPaths,
+            openFilePaths: expectedOpenFilePaths,
+            in: appState
+          ),
+          self.publishDeferredPresentation(
+            cachedScans, rootURLs: rootURLs, selection: selection, into: appState)
+        {
+          expectedOpenFilePaths = appState.openFiles.map { $0.url.standardizedFileURL.path }
+        }
+      }
       let validation: WorkspaceValidationResult
       do {
         validation = try await withTaskCancellationHandler {
@@ -2040,17 +2069,12 @@ final class FolderManager {
     into appState: AppState
   ) -> Bool {
     guard !rootURLs.isEmpty else { return false }
-    let standardizedRoots = rootURLs.map(\.standardizedFileURL).sorted { $0.path < $1.path }
-    let identity = WorkspaceIdentity.make(
-      roots: standardizedRoots,
-      bookmarkData: appState.bookmarkData ?? bookmarkStore.bookmarkData
-    )
-    guard let scans = try? cacheStore.readWorkspaceScans(for: identity) else {
+    let identity = presentationCacheIdentity(rootURLs: rootURLs, into: appState)
+    guard let scans = try? cacheStore.readWorkspaceScans(for: identity),
+      Self.cachedScans(scans, coverExactly: rootURLs)
+    else {
       return false
     }
-    let cachedRoots = scans.compactMap { $0.rootNode.url?.standardizedFileURL }
-      .sorted { $0.path < $1.path }
-    guard cachedRoots == standardizedRoots else { return false }
 
     applyWorkspaceScans(scans, into: appState)
     lastWorkspaceSignature = cacheStore.readSearchSignature(for: identity)
@@ -2058,6 +2082,65 @@ final class FolderManager {
     DebugTrace.log(
       "presentation cache restored roots=\(rootURLs.count) documents=\(appState.documents.count)")
     return true
+  }
+
+  /// The large-cache sibling of `restoreCachedWorkspace`: starts decoding a presentation cache that
+  /// exceeds the synchronous launch budget on a detached task. Only one `stat` runs here. The
+  /// background build task publishes the result through `publishDeferredPresentation`.
+  private func startDeferredPresentationDecode(
+    rootURLs: [URL], into appState: AppState
+  ) -> Task<[WorkspaceScan]?, Never>? {
+    guard !rootURLs.isEmpty else { return nil }
+    let identity = presentationCacheIdentity(rootURLs: rootURLs, into: appState)
+    let cacheStore = cacheStore
+    guard cacheStore.hasDeferredWorkspaceScans(for: identity) else { return nil }
+    return Task.detached(priority: .userInitiated) {
+      do {
+        return try cacheStore.readDeferredWorkspaceScans(for: identity)
+      } catch {
+        NSLog("%@", "Deferred presentation cache read failed: \(error)")
+        return nil
+      }
+    }
+  }
+
+  /// Publishes a deferred-decoded tree while the validation walk is still running. Unlike the
+  /// synchronous restore, this does not touch the `.md` search baseline: by now the validation job
+  /// owns that decision. A spinner that is still `.opening` gives way, as it does on the
+  /// synchronous cache path.
+  private func publishDeferredPresentation(
+    _ scans: [WorkspaceScan],
+    rootURLs: [URL],
+    selection: WorkspaceSelectionContext,
+    into appState: AppState
+  ) -> Bool {
+    guard Self.cachedScans(scans, coverExactly: rootURLs) else { return false }
+    applyWorkspaceScans(scans, into: appState)
+    selectRestoredDocument(selection, into: appState)
+    if appState.workspaceActivity?.kind == .opening {
+      setOpenActivity(nil, into: appState)
+    }
+    DebugTrace.log(
+      "presentation cache restored deferred roots=\(rootURLs.count) documents=\(appState.documents.count)"
+    )
+    return true
+  }
+
+  private func presentationCacheIdentity(
+    rootURLs: [URL], into appState: AppState
+  ) -> WorkspaceIdentity {
+    WorkspaceIdentity.make(
+      roots: rootURLs.map(\.standardizedFileURL).sorted { $0.path < $1.path },
+      bookmarkData: appState.bookmarkData ?? bookmarkStore.bookmarkData
+    )
+  }
+
+  /// A cache is only ever presented for the exact root set it was written for.
+  private static func cachedScans(_ scans: [WorkspaceScan], coverExactly rootURLs: [URL]) -> Bool {
+    let requested = rootURLs.map(\.standardizedFileURL).sorted { $0.path < $1.path }
+    let cached = scans.compactMap { $0.rootNode.url?.standardizedFileURL }
+      .sorted { $0.path < $1.path }
+    return cached == requested
   }
 
   /// Applies only the search side of a freshness snapshot. Presentation is independently

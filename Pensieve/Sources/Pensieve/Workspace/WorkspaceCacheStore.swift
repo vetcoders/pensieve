@@ -189,8 +189,15 @@ enum BasicCacheVerdict: Equatable {
 /// created per operation below; Foundation coders are not shared across threads.
 final class WorkspaceCacheStore: Sendable {
   /// Decoding a larger tree during workspace opening can monopolize the main
-  /// thread. Such a tree is rebuilt by the existing detached validation walk.
+  /// thread, so only caches up to this size are read synchronously on the launch
+  /// path. A larger cache is decoded off the main actor (`readDeferredWorkspaceScans`).
   static let synchronousPresentationCacheBudget = 65_536
+  /// Ceiling for any presentation cache, written or read. It used to be the 64 KB budget above,
+  /// which meant a workspace past a few hundred notes never got a cache at all and every open
+  /// waited for the full validation walk before the sidebar showed anything (2026-11-19: a
+  /// 133k-file workspace stayed on "Opening Workspace" for over a minute on each launch). Above
+  /// this ceiling the walk is the only source of the tree.
+  static let maximumPresentationCacheBytes = 128 * 1_024 * 1_024
   static let shared = WorkspaceCacheStore()
 
   private static let protectedWriteOptions: Data.WritingOptions = [
@@ -248,16 +255,57 @@ final class WorkspaceCacheStore: Sendable {
   /// presentation cache: a relaunch can publish the last known-good workspace immediately while
   /// a fresh filesystem walk validates it in the background. Search correctness remains guarded
   /// independently by the signature + index cache.
+  ///
+  /// Callers run this off the main actor. A cache above `synchronousPresentationCacheBudget` is
+  /// still written; the open flow decodes it in the background instead of on the launch path.
+  /// A tree past `maximumPresentationCacheBytes` drops any older cache, so a later open never
+  /// presents a tree that has fallen arbitrarily far behind the disk.
   func writeWorkspaceScans(_ scans: [WorkspaceScan], for identity: WorkspaceIdentity) throws {
-    guard Self.fitsPresentationCacheBudget(scans) else { return }
-    let data = try Self.treeEncoder().encode(scans)
-    guard data.count <= Self.synchronousPresentationCacheBudget else { return }
+    guard
+      Self.fitsPresentationCacheBudget(scans, byteLimit: Self.maximumPresentationCacheBytes),
+      let data = try Self.encodePresentationCache(
+        scans, byteLimit: Self.maximumPresentationCacheBytes)
+    else {
+      try removeWorkspaceScans(for: identity)
+      return
+    }
     let root = try ensureCacheRoot(for: identity)
     try Self.writeProtected(data, to: root.appendingPathComponent("workspace-tree.plist"))
   }
 
-  private static func fitsPresentationCacheBudget(_ scans: [WorkspaceScan]) -> Bool {
-    var remaining = synchronousPresentationCacheBudget
+  /// Main-actor variant for the synchronous open path: writes only a cache the launch path can
+  /// read back synchronously, so the encode stays as cheap as the decode. A larger tree is left to
+  /// the off-main writers (validation job, manifest commit) and any cache they wrote is kept.
+  func writeWorkspaceScansWithinLaunchBudget(
+    _ scans: [WorkspaceScan], for identity: WorkspaceIdentity
+  ) throws {
+    guard
+      Self.fitsPresentationCacheBudget(scans, byteLimit: Self.synchronousPresentationCacheBudget),
+      let data = try Self.encodePresentationCache(
+        scans, byteLimit: Self.synchronousPresentationCacheBudget)
+    else { return }
+    let root = try ensureCacheRoot(for: identity)
+    try Self.writeProtected(data, to: root.appendingPathComponent("workspace-tree.plist"))
+  }
+
+  private static func encodePresentationCache(
+    _ scans: [WorkspaceScan], byteLimit: Int
+  ) throws -> Data? {
+    let data = try treeEncoder().encode(scans)
+    return data.count <= byteLimit ? data : nil
+  }
+
+  private func removeWorkspaceScans(for identity: WorkspaceIdentity) throws {
+    let url = workspaceScansURL(for: identity)
+    guard FileManager.default.fileExists(atPath: url.path) else { return }
+    try FileManager.default.removeItem(at: url)
+  }
+
+  /// Cheap upper-bound estimate that refuses a tree before paying for its encode.
+  private static func fitsPresentationCacheBudget(
+    _ scans: [WorkspaceScan], byteLimit: Int
+  ) -> Bool {
+    var remaining = byteLimit
     var pending = scans.map(\.rootNode)
     while let node = pending.popLast() {
       remaining -= node.id.utf8.count + node.name.utf8.count + 64
@@ -344,17 +392,43 @@ final class WorkspaceCacheStore: Sendable {
     return try? JSONDecoder().decode(WorkspaceSignature.self, from: data)
   }
 
+  /// Launch-path read: returns a cache only when it fits `synchronousPresentationCacheBudget`.
+  /// A larger one stays on disk for `readDeferredWorkspaceScans`; see `hasDeferredWorkspaceScans`.
   func readWorkspaceScans(for identity: WorkspaceIdentity) throws -> [WorkspaceScan]? {
+    try readWorkspaceScans(for: identity, upTo: Self.synchronousPresentationCacheBudget)
+  }
+
+  /// Cheap launch-path check (one `stat`) for a cache too large to decode synchronously but
+  /// within `maximumPresentationCacheBytes`.
+  func hasDeferredWorkspaceScans(for identity: WorkspaceIdentity) -> Bool {
+    guard let byteCount = workspaceScansByteCount(for: identity) else { return false }
+    return byteCount > Self.synchronousPresentationCacheBudget
+      && byteCount <= Self.maximumPresentationCacheBytes
+  }
+
+  /// Background read of a cache of any size up to `maximumPresentationCacheBytes`. Never call it
+  /// on the main actor: a six-figure tree takes seconds to decode.
+  func readDeferredWorkspaceScans(for identity: WorkspaceIdentity) throws -> [WorkspaceScan]? {
+    try readWorkspaceScans(for: identity, upTo: Self.maximumPresentationCacheBytes)
+  }
+
+  private func readWorkspaceScans(
+    for identity: WorkspaceIdentity, upTo byteLimit: Int
+  ) throws -> [WorkspaceScan]? {
+    guard
+      let byteCount = workspaceScansByteCount(for: identity),
+      byteCount <= byteLimit
+    else { return nil }
+    let data = try Data(contentsOf: workspaceScansURL(for: identity), options: .mappedIfSafe)
+    guard data.count <= byteLimit else { return nil }
+    return try PropertyListDecoder().decode([WorkspaceScan].self, from: data)
+  }
+
+  private func workspaceScansByteCount(for identity: WorkspaceIdentity) -> Int? {
     guard existingCacheRoot(for: identity) != nil else { return nil }
     let url = workspaceScansURL(for: identity)
     guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-    guard
-      let byteCount = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
-      byteCount <= Self.synchronousPresentationCacheBudget
-    else { return nil }
-    let data = try Data(contentsOf: url, options: .mappedIfSafe)
-    guard data.count <= Self.synchronousPresentationCacheBudget else { return nil }
-    return try PropertyListDecoder().decode([WorkspaceScan].self, from: data)
+    return (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
   }
 
   private func cacheRootURL(for identity: WorkspaceIdentity) -> URL {
