@@ -239,6 +239,26 @@ final class MarkdownFormatterTests: XCTestCase {
     XCTAssertNil(textAfterClosedHighlight)
   }
 
+  /// The Return key reaches the text view as `insertNewline(_:)`, not as the `insertText("\n")`
+  /// the other Return tests send, so this pins list continuation on the path a keystroke takes.
+  @MainActor
+  func testReturnKeyCommandContinuesNumberedAndBulletedLists() {
+    let cases: [(original: String, caret: Int, expected: String)] = [
+      ("1. alpha", 8, "1. alpha\n2. "),
+      ("1. alpha", 5, "1. al\n2. pha"),
+      ("1. alpha\n2. beta", 16, "1. alpha\n2. beta\n3. "),
+      ("- alpha", 7, "- alpha\n- "),
+    ]
+    for testCase in cases {
+      let surface = MarkdownEditorSurface(text: testCase.original, fontSize: 14)
+      surface.textView.setSelectedRange(NSRange(location: testCase.caret, length: 0))
+
+      surface.textView.insertNewline(nil)
+
+      XCTAssertEqual(surface.textStorage.string, testCase.expected, testCase.original)
+    }
+  }
+
   @MainActor
   func testEditorAutoconversionRunsOnlyWhenRichMarkdownIsEnabled() {
     let richSurface = MarkdownEditorSurface(
