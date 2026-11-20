@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import WebKit
 
 @MainActor
 enum WindowChromeRecipe {
@@ -76,8 +77,22 @@ enum WindowChromeRecipe {
     factoryInitialContentRect(in: visibleFrame, styleMask: documentStyleMask)
   }
 
+  /// Dresses an AppKit-built document window in the chrome the SwiftUI scene
+  /// window already arrives with, so both paths present ONE window shape:
+  /// full-size content (`documentStyleMask`), a unified toolbar, and a
+  /// TRANSPARENT titlebar.
+  ///
+  /// The transparency is the part `NSWindow` does not default to, and it is
+  /// what lets the native split-view sidebar run its glass from the window top
+  /// with the traffic lights on it. An opaque titlebar makes AppKit paint a
+  /// full-width titlebar background across the sidebar column — the band that
+  /// clipped the sidebar header. SwiftUI declares the scene window transparent
+  /// on its own; this is the factory path's half of the same declaration.
+  /// The preview's top inset no longer hangs on the titlebar's shape at all —
+  /// see `assertPreviewTopInset`.
   static func apply(to window: NSWindow, title: String) {
     window.isReleasedWhenClosed = false
+    window.titlebarAppearsTransparent = true
     window.toolbarStyle = toolbarStyle
     window.tabbingMode = .preferred
     window.tabbingIdentifier = documentTabbingIdentifier
@@ -93,12 +108,16 @@ enum WindowChromeRecipe {
   /// glows through dark chrome as a lighter, sepia-tinted patch, and a fixed
   /// `textBackgroundColor` would light-up a dark theme's titlebar.
   ///
-  /// This colour and the pre-macOS-26 fallback offset below are the ONLY
-  /// chrome truths the preview consumes. The scrolled dissolve itself has one
-  /// owner on both panes — the OS: AppKit's automatic content insets for the
-  /// editor's scroll view, WebKit's auto-adopted `obscuredContentInsets`
-  /// pocket for the preview (measured, polarize L3: the pocket renders the
-  /// same scroll-edge ghosts as the editor band, 2–12/255 vs 3–11/255).
+  /// This colour, the preview's top inset (`assertPreviewTopInset`, macOS 26+)
+  /// and the pre-macOS-26 fallback offset are the ONLY chrome truths the
+  /// preview consumes. The scrolled dissolve is rendered by the platform on
+  /// both panes: AppKit's automatic content insets for the editor's scroll
+  /// view, WebKit's `obscuredContentInsets` pocket for the preview. The
+  /// pocket's band was measured against the editor's when WebKit adopted it
+  /// on its own (polarize L3: 2–12/255 vs 3–11/255); with a transparent
+  /// titlebar WebKit never adopts it, so this recipe writes the same property
+  /// explicitly. That the explicit write renders the same ghosts has not been
+  /// measured yet; it needs a running window, not a unit test.
   static func titlebarGlassBackingColor(for theme: PensieveTheme) -> NSColor {
     theme.tokens.source.nsColor
   }
@@ -286,9 +305,8 @@ enum WindowChromeRecipe {
   /// hit test — which is what lets `closeGesture` tell them apart at all.
   ///
   /// Untitled helper windows are guarded because asking them for titlebar
-  /// accessories raises an AppKit exception — the same guard
-  /// `belowToolbarChromeHeight` wears. A hidden accessory is skipped: a tab bar
-  /// that is not on screen cannot have been clicked.
+  /// accessories raises an AppKit exception. A hidden accessory is skipped: a
+  /// tab bar that is not on screen cannot have been clicked.
   static func tabBarAccessoryFrames(in window: NSWindow) -> [NSRect] {
     guard window.styleMask.contains(.titled) else { return [] }
     return window.titlebarAccessoryViewControllers
@@ -580,12 +598,11 @@ enum WindowChromeRecipe {
       corrected = true
     }
 
-    // The titlebar's TRANSPARENCY is chrome too, and it is the precondition the
-    // preview's OS-owned top inset hangs on — see
-    // `assertOpaqueTitlebarForWebContentInsets`. Skin-independent, so it does
-    // not ride the appearance edge trigger above; it round-trips, so a plain
-    // compare-and-set converges here.
-    if assertOpaqueTitlebarForWebContentInsets(on: window) {
+    // The preview's top inset is chrome too: the band the titlebar glass covers
+    // over the preview column. Skin-independent, so it does not ride the
+    // appearance edge trigger above; it round-trips, so a compare-and-set
+    // converges here — see `assertPreviewTopInset`.
+    if assertPreviewTopInsets(in: window) {
       corrected = true
     }
 
@@ -690,80 +707,108 @@ enum WindowChromeRecipe {
     }
   }
 
-  // MARK: - The pocket's precondition
+  // MARK: - The preview's top inset (macOS 26+)
 
-  /// True where WebKit's automatic `obscuredContentInsets` pocket — the ONE
-  /// owner of the preview's top offset (see `PreviewWebView`) — exists at all.
-  /// Before macOS 26 there is no pocket and `PreviewTitlebarGlassController`
-  /// plumbs the measured glass height as a CSS offset instead, so nothing below
-  /// applies there.
-  static var webContentInsetsOwnedByOS: Bool {
-    if #available(macOS 26.0, *) { return true }
-    return false
+  /// The preview web views whose top inset this recipe owns, held weakly so an
+  /// entry disappears with its web view. `PreviewWebView` hands its web view
+  /// over once, at construction (`ownPreviewTopInset(of:)`); nothing else
+  /// writes `obscuredContentInsets`.
+  ///
+  /// A table rather than a view-tree walk because one of the two triggers below
+  /// is the window's update cycle, which fires far too often for a walk of the
+  /// content view. Here it costs one pointer comparison per live preview.
+  @MainActor private static let previewWebViews = NSHashTable<WKWebView>.weakObjects()
+
+  static func ownPreviewTopInset(of webView: WKWebView) {
+    previewWebViews.add(webView)
   }
 
-  /// Whether this window's chrome SUPPRESSES that adoption.
+  /// Re-asserts the top inset of every preview web view `window` currently
+  /// hosts. Returns `true` when something had to be corrected.
   ///
-  /// WebKit only adopts the pocket for a full-size-content window whose
-  /// titlebar is not declared transparent; a transparent titlebar means "the
-  /// app lays out its own chrome band", so WebKit hands the offset back and
-  /// pins the insets at zero.
-  static func suppressesAutomaticWebContentInsets(
-    styleMask: NSWindow.StyleMask, titlebarAppearsTransparent: Bool
-  ) -> Bool {
-    styleMask.contains(.fullSizeContentView) && titlebarAppearsTransparent
-  }
-
-  /// Puts a window back into the shape where the OS owns the preview's top
-  /// inset. Returns `true` when something had to be corrected.
+  /// Reached from the two triggers that already exist for AppKit-owned chrome,
+  /// and from no new one:
   ///
-  /// The two window paths did NOT agree here, and only one of them said so out
-  /// loud. An AppKit `DocumentWindow` keeps `NSWindow`'s default opaque
-  /// titlebar; the SwiftUI scene-owned launcher — the FIRST window of every
-  /// session, and the one restoration loads the recovered document into —
-  /// arrives with `titlebarAppearsTransparent = true`, which SwiftUI sets for
-  /// its own chrome. Measured on a staged build (macOS 26.6, instrumented
-  /// preview sink, `tiny.md` opened into the launcher):
+  ///   * `assertWindowChrome` — the chrome pass the preview sink runs on every
+  ///     hosting update and re-parent (`PreviewWebView.applyThemeChrome`), and
+  ///     that the editor, `WindowChromeSink` and the theme sweep run as well;
+  ///   * `WindowChromeSink`'s `NSWindow.didUpdateNotification` gate — the
+  ///     boundary at which AppKit has finished adding or removing the toolbar
+  ///     or the native tab bar (52 ↔ 80 pt), with no SwiftUI pass behind it.
   ///
-  ///   * factory `DocumentWindow`, `transparentTitlebar=false`: pocket top
-  ///     0 pt at attach, **88 pt one quarter-second later** — adopted, matching
-  ///     `frameH − contentLayoutRect.height`.
-  ///   * scene `AppKitWindow` (`pensieve.launcher-AppWindow-1`),
-  ///     `transparentTitlebar=true`: pocket top **0 pt forever**, while the
-  ///     same window measured a 52 pt (80 pt with a tab bar) chrome band. The
-  ///     document's first heading sat under the toolbar with no way to scroll
-  ///     to it, permanently — the preview never recomputes on its own.
-  ///   * the same launcher window with this correction applied: pocket top
-  ///     **52 pt one tick after the write**, page start at the glass line, and
-  ///     the write ROUND-TRIPS (read back `false`, still `false` 24 passes
-  ///     later — SwiftUI does not put its answer back the way it does for
-  ///     `NSWindow.appearance`, so this is a plain compare-and-set with no
-  ///     write loop).
-  ///
-  /// This is deliberately the ROOT-CAUSE TRIGGER and not a compensating offset:
-  /// with the precondition restored the pocket owns the band again, including
-  /// its own re-measurement when a tab bar appears or disappears (52 ↔ 80) and
-  /// the scroll-edge dissolve the CSS imitation could never match. Re-asserted
-  /// from `assertWindowChrome` for the same reason everything else there is:
-  /// a toolbar re-bridge or a tab-group re-parent can hand the window back a
-  /// default chrome, and only a level-triggered invariant survives that.
-  ///
-  /// Only the editor's `NSScrollView` half was ever healthy on the launcher:
-  /// AppKit's `automaticallyAdjustsContentInsets` carries no such precondition,
-  /// which is why the defect looked preview-specific rather than window-shaped.
+  /// An unselected background tab is skipped, like every per-update chrome
+  /// walk: its preview is detached and off screen. Selecting it again re-runs
+  /// the chrome pass from `syncWebViewVisibility`, which corrects it then.
   @discardableResult
-  static func assertOpaqueTitlebarForWebContentInsets(
-    on window: NSWindow,
-    osOwnsWebContentInsets: Bool = webContentInsetsOwnedByOS
-  ) -> Bool {
-    guard osOwnsWebContentInsets else { return false }
+  static func assertPreviewTopInsets(in window: NSWindow) -> Bool {
+    guard #available(macOS 26.0, *) else { return false }
+    guard !isUnselectedTabWindow(window) else { return false }
+    var corrected = false
+    for webView in previewWebViews.allObjects where webView.window === window {
+      if assertPreviewTopInset(on: webView, in: window) {
+        corrected = true
+      }
+    }
+    return corrected
+  }
+
+  /// THE writer of a preview's `obscuredContentInsets`: top = the band of
+  /// titlebar glass over the web view (`titlebarGlassInset`), the other three
+  /// edges zero. Returns `true` when it wrote.
+  ///
+  /// Why the app writes the pocket at all: WebKit adopts it on its OWN only for
+  /// a full-size-content window whose titlebar is NOT transparent. Measured on
+  /// a staged build (macOS 26.6, instrumented preview sink, `tiny.md`):
+  ///
+  ///   * factory `DocumentWindow`, opaque titlebar: pocket top 0 pt at attach,
+  ///     88 pt a quarter-second later — adopted, matching
+  ///     `frameH − contentLayoutRect.height`;
+  ///   * scene `AppKitWindow`, transparent titlebar: pocket top 0 pt forever,
+  ///     against a 52 pt (80 pt with a tab bar) chrome band — the document's
+  ///     first heading sat under the toolbar with no way to scroll to it.
+  ///
+  /// The previous answer declared every document titlebar opaque so that
+  /// WebKit would adopt. That bought the pocket and cost the sidebar: with an
+  /// opaque titlebar AppKit paints a full-width titlebar background across the
+  /// split view's sidebar column — the band that cut the sidebar's first row,
+  /// which a measured sidebar inset then tried and failed to clear. So the
+  /// titlebar stays transparent (see `apply`) and the pocket is written through
+  /// the public property instead. One writer, and no second offset anywhere:
+  /// the pre-26 CSS variable keeps its 0px default on this path.
+  ///
+  /// Level-triggered with a half-point threshold. The property round-trips —
+  /// an explicit 52 pt read back as 52 pt through resize notifications and
+  /// layout passes on a headless window — so a converged window issues no
+  /// write, and an inset something else reset is corrected on the next trigger.
+  @available(macOS 26.0, *)
+  @discardableResult
+  static func assertPreviewTopInset(on webView: WKWebView, in window: NSWindow) -> Bool {
+    let wanted = titlebarGlassInset(for: webView, in: window)
+    let current = webView.obscuredContentInsets
+    let threshold: CGFloat = 0.5
     guard
-      suppressesAutomaticWebContentInsets(
-        styleMask: window.styleMask,
-        titlebarAppearsTransparent: window.titlebarAppearsTransparent)
+      abs(current.top - wanted) >= threshold
+        || abs(current.left) >= threshold
+        || abs(current.bottom) >= threshold
+        || abs(current.right) >= threshold
     else { return false }
-    window.titlebarAppearsTransparent = false
+    webView.obscuredContentInsets = NSEdgeInsets(top: wanted, left: 0, bottom: 0, right: 0)
     return true
+  }
+
+  /// How far the titlebar glass reaches down into `view`, in points.
+  ///
+  /// In the shipped layout the preview is full-bleed under the chrome, so this
+  /// IS `titlebarGlassHeight(for:)`. It differs only when something sits above
+  /// the preview inside the detail column — the recovered-file banner — and
+  /// the web view starts below the chrome: the honest band there is zero, where
+  /// the window-wide height would leave a blank strip at the top of the page.
+  /// Both sides are in window coordinates, so the view's flippedness does not
+  /// enter into it.
+  static func titlebarGlassInset(for view: NSView, in window: NSWindow) -> CGFloat {
+    let viewFrame = view.convert(view.bounds, to: nil)
+    let chromeBottom = window.frame.height - titlebarGlassHeight(for: window)
+    return ceil(min(viewFrame.height, max(0, viewFrame.maxY - chromeBottom)))
   }
 
   /// sRGB component comparison. `NSColor ==` is unreliable across colour spaces
@@ -811,24 +856,6 @@ enum WindowChromeRecipe {
     return titlebarGlassHeight(
       frameHeight: window.frame.height,
       contentLayoutHeight: window.contentLayoutRect.height)
-  }
-
-  /// Height of the chrome AppKit lays out below the toolbar. In a managed
-  /// document window this is the native tab bar, represented as a bottom
-  /// titlebar accessory.
-  ///
-  /// SwiftUI's split-view sidebar budgets for the toolbar but not for this
-  /// additional strip. Without an explicit inset its first row is painted
-  /// beneath the full-width titlebar background whenever the tab bar appears.
-  /// Read the public accessory geometry instead of inferring a gap from the
-  /// SwiftUI layout; the latter changes after applying the inset and would
-  /// oscillate. Untitled helper windows are guarded because asking them for
-  /// titlebar accessories raises an AppKit exception.
-  static func belowToolbarChromeHeight(in window: NSWindow?) -> CGFloat {
-    guard let window, window.styleMask.contains(.titled) else { return 0 }
-    return window.titlebarAccessoryViewControllers
-      .filter { $0.layoutAttribute == .bottom && !$0.view.isHidden }
-      .reduce(0) { $0 + max(0, $1.view.frame.height) }
   }
 
   static func contentLayoutRect(in view: NSView) -> NSRect? {
@@ -966,16 +993,18 @@ private struct SkinAppearanceModifier: ViewModifier {
 ///     `ToolbarOverflowController` watches. Overflow's observer is a cheap
 ///     already-authored gate and does not call `repairClobberedBridge` /
 ///     `apply(_:to:)` when the form is still ours; this sink's observer is the
-///     matching cheap gate for chip tint and tab-bar polarity.
+///     matching cheap gate for chip tint, tab-bar polarity and the preview's
+///     top inset.
 ///
-/// The update-cycle trigger deliberately re-asserts the CHIP TINT and the TAB
-/// BAR ONLY, not the whole chrome. Both round-trip faithfully — measured, 45
-/// consecutive passes for `selectedSegmentBezelColor` and 19 for the tab bar's
-/// glass, correcting once and staying silent after — so a per-update
-/// compare-and-set converges, and neither write re-drives the SwiftUI graph.
-/// Both are also the two surfaces AppKit rebuilds BETWEEN SwiftUI passes (a
-/// toolbar re-bridge, a tab selection), which is exactly what a pass-driven
-/// trigger cannot catch.
+/// The update-cycle trigger deliberately re-asserts the CHIP TINT, the TAB BAR
+/// and the PREVIEW'S TOP INSET only, not the whole chrome. The first two
+/// round-trip faithfully — measured, 45 consecutive passes for
+/// `selectedSegmentBezelColor` and 19 for the tab bar's glass, correcting once
+/// and staying silent after — and the inset reads back what was written, so a
+/// per-update compare-and-set converges and no write re-drives the SwiftUI
+/// graph. All three track things AppKit changes BETWEEN SwiftUI passes (a
+/// toolbar re-bridge, a tab selection, a tab bar appearing or leaving), which
+/// is exactly what a pass-driven trigger cannot catch.
 ///
 /// The window appearance is the opposite case and stays off this trigger: it
 /// does not round-trip on a scene-owned window, and driving that off a
@@ -1019,6 +1048,10 @@ struct WindowChromeSink: NSViewRepresentable {
         MainActor.assumeIsolated {
           guard let self, let window = self.window else { return }
           guard !WindowChromeRecipe.isUnselectedTabWindow(window) else { return }
+          // The preview's top inset follows the chrome GEOMETRY, not the skin,
+          // so it is asserted ahead of the polarity gate: a toolbar or tab bar
+          // that just arrived must not wait for a skin flip to settle.
+          WindowChromeRecipe.assertPreviewTopInsets(in: window)
           // Cheap polarity gate before the chip/tab walk. A window still on
           // the outgoing half after a live flip must not be painted from this
           // notification — `assertBetweenPassChrome` repeats the same guard,
@@ -1087,106 +1120,6 @@ struct WindowChromeSink: NSViewRepresentable {
       coordinator.observe(view.window)
       coordinator.assertChrome()
     }
-  }
-}
-
-/// Reports the hosting window's below-toolbar chrome height to SwiftUI.
-///
-/// The native tab bar can appear or disappear between SwiftUI body passes, so
-/// the sink follows the same `NSWindow.didUpdateNotification` boundary as the
-/// other AppKit-authored chrome repairs. It only publishes changed values,
-/// keeping an idle window converged instead of feeding its own layout updates.
-struct SidebarChromeInsetSink: NSViewRepresentable {
-  let onChange: (CGFloat) -> Void
-
-  @MainActor
-  final class Coordinator {
-    var onChange: (CGFloat) -> Void = { _ in }
-    private var reported: CGFloat?
-    private weak var window: NSWindow?
-    private var observer: NSObjectProtocol?
-
-    func observe(_ candidate: NSWindow?) {
-      let window = candidate.flatMap {
-        DocumentWindowOwnership.isRootSurface($0) ? $0 : nil
-      }
-      if self.window !== window {
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
-        self.window = window
-        if let window {
-          observer = NotificationCenter.default.addObserver(
-            forName: NSWindow.didUpdateNotification, object: window, queue: .main
-          ) { [weak self] _ in
-            MainActor.assumeIsolated {
-              guard let self, !WindowChromeRecipe.isUnselectedTabWindow(self.window) else { return }
-              self.report()
-            }
-          }
-        }
-      }
-      report()
-    }
-
-    func report() {
-      let height = WindowChromeRecipe.belowToolbarChromeHeight(in: window)
-      guard reported != height else { return }
-      reported = height
-      onChange(height)
-    }
-
-    isolated deinit {
-      if let observer { NotificationCenter.default.removeObserver(observer) }
-    }
-  }
-
-  final class SinkView: NSView {
-    var onWindowChanged: (() -> Void)?
-
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      onWindowChanged?()
-    }
-  }
-
-  func makeCoordinator() -> Coordinator { Coordinator() }
-
-  func makeNSView(context: Context) -> NSView {
-    let view = SinkView(frame: .zero)
-    view.isHidden = true
-    configure(view, coordinator: context.coordinator)
-    return view
-  }
-
-  func updateNSView(_ nsView: NSView, context: Context) {
-    guard let view = nsView as? SinkView else { return }
-    configure(view, coordinator: context.coordinator)
-  }
-
-  private func configure(_ view: SinkView, coordinator: Coordinator) {
-    coordinator.onChange = onChange
-    view.onWindowChanged = { [weak view] in coordinator.observe(view?.window) }
-    coordinator.observe(view.window)
-  }
-}
-
-private struct SidebarChromeInsetModifier: ViewModifier {
-  @State private var inset: CGFloat = 0
-
-  func body(content: Content) -> some View {
-    content
-      .safeAreaInset(edge: .top, spacing: 0) {
-        Color.clear.frame(height: inset)
-      }
-      .background(SidebarChromeInsetSink { inset = $0 })
-  }
-}
-
-extension View {
-  /// Keeps the sidebar's first row clear of a native tab strip. The inset is
-  /// zero for an untabbed window, so the normal launcher layout is unchanged.
-  func pensieveSidebarChromeInset() -> some View {
-    modifier(SidebarChromeInsetModifier())
   }
 }
 
