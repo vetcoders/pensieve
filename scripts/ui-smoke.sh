@@ -189,13 +189,72 @@ let ownerPID = Int(environment["SMOKE_OWNER_PID"] ?? "") ?? -1
 let expectedTotal = Int(environment["SMOKE_EXPECTED_CG_TOTAL"] ?? "") ?? -1
 let expectedOnscreen = Int(environment["SMOKE_EXPECTED_CG_ONSCREEN"] ?? "") ?? -1
 
+/// macOS 27 gives every AppKit process a few offscreen, unnamed layer-0 windows
+/// of its own (on 27.3: four full-width strips at the top edge and one square
+/// at the bottom-left), in Finder and Console as much as in this app. They are
+/// the OS's, and a census that counts them never settles at the product's real
+/// window count. A frame is excused only when offscreen unnamed layer-0 windows
+/// of exactly that frame exist in at least two OTHER processes, and no more of
+/// the owner's windows are excused than the most any one of them has. A titled
+/// or uniquely framed hidden shell is still counted.
+func osHelperKey(_ window: [String: Any]) -> String? {
+  guard (window["kCGWindowLayer"] as? NSNumber)?.intValue == 0,
+    (window["kCGWindowIsOnscreen"] as? Bool) != true,
+    ((window["kCGWindowName"] as? String) ?? "").isEmpty
+  else { return nil }
+  let bounds = window["kCGWindowBounds"] as? [String: Any] ?? [:]
+  return ["X", "Y", "Width", "Height"]
+    .map { String((bounds[$0] as? NSNumber)?.intValue ?? Int.min) }
+    .joined(separator: ",")
+}
+
+func partitionOwnerWindows(_ windows: [[String: Any]], owner: Int)
+  -> (product: [[String: Any]], helpers: [[String: Any]])
+{
+  var perProcess: [Int: [String: Int]] = [:]
+  for window in windows {
+    guard let pid = (window["kCGWindowOwnerPID"] as? NSNumber)?.intValue, pid != owner,
+      let key = osHelperKey(window)
+    else { continue }
+    perProcess[pid, default: [:]][key, default: 0] += 1
+  }
+  var processCount: [String: Int] = [:]
+  var allowance: [String: Int] = [:]
+  for counts in perProcess.values {
+    for (key, count) in counts {
+      processCount[key, default: 0] += 1
+      allowance[key] = max(allowance[key] ?? 0, count)
+    }
+  }
+  allowance = allowance.filter { (processCount[$0.key] ?? 0) >= 2 }
+  var product: [[String: Any]] = []
+  var helpers: [[String: Any]] = []
+  for window in windows
+  where (window["kCGWindowOwnerPID"] as? NSNumber)?.intValue == owner
+    && (window["kCGWindowLayer"] as? NSNumber)?.intValue == 0
+  {
+    if let key = osHelperKey(window), let left = allowance[key], left > 0 {
+      allowance[key] = left - 1
+      helpers.append(window)
+    } else {
+      product.append(window)
+    }
+  }
+  return (product, helpers)
+}
+
+func osHelperEvidence() -> String {
+  let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
+    as? [[String: Any]] ?? []
+  let helpers = partitionOwnerWindows(windows, owner: ownerPID).helpers
+  let frames = helpers.map { "num=\($0["kCGWindowNumber"] ?? "?")@\(osHelperKey($0) ?? "?")" }
+  return "excused=\(helpers.count) \(frames.joined(separator: " "))"
+}
+
 func census() -> [Entry] {
   let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
     as? [[String: Any]] ?? []
-  return windows.compactMap { window -> Entry? in
-    guard (window["kCGWindowOwnerPID"] as? Int) == ownerPID,
-      (window["kCGWindowLayer"] as? Int) == 0
-    else { return nil }
+  return partitionOwnerWindows(windows, owner: ownerPID).product.compactMap { window -> Entry? in
     let bounds = window["kCGWindowBounds"] as? [String: Any] ?? [:]
     return Entry(
       number: (window["kCGWindowNumber"] as? NSNumber)?.intValue ?? -1,
@@ -232,6 +291,7 @@ for window in latest {
 }
 let onscreen = latest.filter(\.onscreen).count
 print("CGWINDOW_SUMMARY total=\(latest.count) onscreen=\(onscreen)")
+print("CGWINDOW_OS_HELPERS \(osHelperEvidence())")
 if stableReads < 3 { exit(4) }
 EOF
 }
@@ -282,13 +342,61 @@ else {
   exit(2)
 }
 
+/// The same OS-helper rule as the settled Settings census: macOS 27 gives
+/// every AppKit process offscreen, unnamed layer-0 windows of its own, and a
+/// baseline that must be entirely onscreen can never form while they count.
+/// Only frames that at least two OTHER processes carry the same way are
+/// excused, capped at the most any one of them has.
+func osHelperKey(_ window: [String: Any]) -> String? {
+  guard (window["kCGWindowLayer"] as? NSNumber)?.intValue == 0,
+    (window["kCGWindowIsOnscreen"] as? Bool) != true,
+    ((window["kCGWindowName"] as? String) ?? "").isEmpty
+  else { return nil }
+  let bounds = window["kCGWindowBounds"] as? [String: Any] ?? [:]
+  return ["X", "Y", "Width", "Height"]
+    .map { String((bounds[$0] as? NSNumber)?.intValue ?? Int.min) }
+    .joined(separator: ",")
+}
+
+func partitionOwnerWindows(_ windows: [[String: Any]], owner: Int)
+  -> (product: [[String: Any]], helpers: [[String: Any]])
+{
+  var perProcess: [Int: [String: Int]] = [:]
+  for window in windows {
+    guard let pid = (window["kCGWindowOwnerPID"] as? NSNumber)?.intValue, pid != owner,
+      let key = osHelperKey(window)
+    else { continue }
+    perProcess[pid, default: [:]][key, default: 0] += 1
+  }
+  var processCount: [String: Int] = [:]
+  var allowance: [String: Int] = [:]
+  for counts in perProcess.values {
+    for (key, count) in counts {
+      processCount[key, default: 0] += 1
+      allowance[key] = max(allowance[key] ?? 0, count)
+    }
+  }
+  allowance = allowance.filter { (processCount[$0.key] ?? 0) >= 2 }
+  var product: [[String: Any]] = []
+  var helpers: [[String: Any]] = []
+  for window in windows
+  where (window["kCGWindowOwnerPID"] as? NSNumber)?.intValue == owner
+    && (window["kCGWindowLayer"] as? NSNumber)?.intValue == 0
+  {
+    if let key = osHelperKey(window), let left = allowance[key], left > 0 {
+      allowance[key] = left - 1
+      helpers.append(window)
+    } else {
+      product.append(window)
+    }
+  }
+  return (product, helpers)
+}
+
 func census() -> [Entry] {
   let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
     as? [[String: Any]] ?? []
-  return windows.compactMap { window -> Entry? in
-    guard (window["kCGWindowOwnerPID"] as? NSNumber)?.intValue == ownerPID,
-      (window["kCGWindowLayer"] as? NSNumber)?.intValue == 0
-    else { return nil }
+  return partitionOwnerWindows(windows, owner: ownerPID).product.compactMap { window -> Entry? in
     let bounds = window["kCGWindowBounds"] as? [String: Any] ?? [:]
     return Entry(
       number: (window["kCGWindowNumber"] as? NSNumber)?.intValue ?? -1,
@@ -1317,8 +1425,10 @@ settings_cg_number_for_ax_bounds() {
     -v wanted_x="$x" -v wanted_y="$y" -v wanted_width="$width" -v wanted_height="$height" '
       /^CGWINDOW / {
         delete fields
-        for (index = 1; index <= NF; index += 1) {
-          split($index, pair, "=")
+        # `index` is an awk builtin: BWK awk (macOS /usr/bin/awk) refuses it
+        # as a variable name and the whole correlation dies with exit 2.
+        for (field_index = 1; field_index <= NF; field_index += 1) {
+          split($field_index, pair, "=")
           fields[pair[1]] = pair[2]
         }
         # Accessibility reports logical points while CoreGraphics can round
