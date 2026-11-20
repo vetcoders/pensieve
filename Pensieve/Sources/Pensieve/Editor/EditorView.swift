@@ -1360,8 +1360,13 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     guard changedTextView === textView else { return true }
     guard !isApplyingExternalText else { return true }
     invalidateAutocomplete()
-    guard textContentStorage.syntaxHighlightingEnabled else { return true }
     guard let replacementString else { return true }
+    // Return continuation (lists, tasks, quotes) is editing behaviour and runs whether or not
+    // Rich Markdown renders the buffer; only the inline `==` highlight closure is a Rich
+    // Markdown aid (decyzja Macieja, 2026-11-20).
+    guard replacementString == "\n" || textContentStorage.syntaxHighlightingEnabled else {
+      return true
+    }
     guard
       let conversion = MarkdownFormatter.autoconversion(
         in: textStorage.string,

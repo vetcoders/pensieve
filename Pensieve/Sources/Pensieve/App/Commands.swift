@@ -739,7 +739,9 @@ private struct ActivePensieveCommands: Commands {
       Button(appState.richMarkdownEnabled ? "Disable Rich Markdown" : "Enable Rich Markdown") {
         controller.toggleRichMarkdown()
       }
-      .keyboardShortcut("/", modifiers: [.command])
+      // Off plain ⌘/ (decyzja Macieja, 2026-11-20): editors bind ⌘/ to "toggle comment", and a
+      // stray press silently switched the buffer's rendering off.
+      .keyboardShortcut("/", modifiers: [.command, .option])
 
       Divider()
 

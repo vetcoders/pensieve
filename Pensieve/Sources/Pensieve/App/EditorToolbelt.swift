@@ -518,7 +518,7 @@ struct EditorToolbelt: ToolbarContent {
     ) {
       Label("Rich Markdown", systemImage: "textformat.alt")
     }
-    .help("Rich Markdown (⌘/)")
+    .help("Rich Markdown (⌥⌘/)")
     .accessibilityLabel("Rich Markdown")
     .accessibilityValue(appState.richMarkdownEnabled ? "On" : "Off")
     .accessibilityIdentifier(Self.richMarkdownToggleIdentifier)
