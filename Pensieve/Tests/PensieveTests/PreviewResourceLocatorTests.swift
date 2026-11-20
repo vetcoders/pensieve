@@ -55,4 +55,27 @@ final class PreviewResourceLocatorTests: XCTestCase {
     XCTAssertTrue(markdown.contains("normalize.css"))
     XCTAssertTrue(gfm.contains("font-family"))
   }
+
+  /// The preview is a local reader. A flavor stylesheet that names a remote
+  /// resource either draws nothing when the fetch does not happen, or phones a
+  /// third party every time a document is previewed. `gfm.css` drew its `hr`
+  /// with an image from raw.githubusercontent.com over `border: 0`, so every
+  /// `---` in the GitHub Flavored preview vanished (render probe 2026-11-20).
+  func testFlavorStylesheetsNameNoRemoteResourceAndGFMDrawsItsRule() throws {
+    for flavor in ThemeManager.Theme.allCases {
+      let css = try XCTUnwrap(PreviewResourceLocator.css(named: flavor.rawValue), "\(flavor)")
+      XCTAssertFalse(css.isEmpty, "\(flavor)")
+      XCTAssertNil(
+        css.range(of: "https?://", options: [.regularExpression, .caseInsensitive]),
+        "the \(flavor) flavor names a remote resource")
+    }
+
+    let gfm = try XCTUnwrap(PreviewResourceLocator.css(named: ThemeManager.Theme.gfm.rawValue))
+    let hrRule = try XCTUnwrap(
+      gfm.range(of: #"(?m)^hr \{[^}]*\}"#, options: .regularExpression).map { String(gfm[$0]) },
+      "no top-level hr rule in gfm.css")
+    XCTAssertTrue(
+      hrRule.contains("border-top: 4px solid"),
+      "the GitHub Flavored rule must be a border the skin's border token can colour")
+  }
 }
