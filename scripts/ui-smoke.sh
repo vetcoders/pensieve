@@ -907,25 +907,22 @@ end exactLauncherCensus
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -1275,25 +1272,22 @@ end settingsBounds
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -1640,25 +1634,22 @@ end run
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -1752,25 +1743,22 @@ end run
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -1847,25 +1835,22 @@ end run
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -1929,25 +1914,22 @@ end run
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -2044,25 +2026,22 @@ end run
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -2157,25 +2136,22 @@ end run
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -2249,25 +2225,22 @@ end run
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -2579,25 +2552,22 @@ property expectedBundleID : ""
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
