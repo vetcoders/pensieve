@@ -112,6 +112,7 @@ test-scripts:  ## Shell-side unit tests (release script guards)
 	@$(SCRIPTS)/test-build-keychain.sh
 	@$(SCRIPTS)/test-install-built-app.sh
 	@$(SCRIPTS)/test-release-product-path.sh
+	@$(SCRIPTS)/test-release-build-lease.sh
 	@$(SCRIPTS)/test-rpath-hygiene.sh
 	@$(SCRIPTS)/test-landing-page.sh
 	@$(SCRIPTS)/test-isolated-app.sh

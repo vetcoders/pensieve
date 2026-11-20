@@ -636,6 +636,23 @@ if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
     fi
     /bin/mkdir -p "$DIST_DIR"
 
+    # BEGIN source build lease
+    # The source package's .build stays a provenance input until the last check:
+    # the final comparison re-fingerprints its resolved checkouts, while swift
+    # build works in the snapshot and holds nothing here. The machine's
+    # free-space sweeper (`cleanup --ensure-free`) keeps a build output only while
+    # some process holds a file inside it, and retired this one mid-release
+    # (2026-11-20: "SwiftPM checkouts are missing" at the final fingerprint). One
+    # open file for the rest of this run declares the build in progress; fd 8 is
+    # inherited by every child and closes with the process, so nothing outlives it.
+    [[ ! -L "$PKG_DIR/.build" ]] \
+        || die "Refusing a symlinked SwiftPM build root: $PKG_DIR/.build"
+    /bin/mkdir -p "$PKG_DIR/.build" \
+        || die "Could not create the source SwiftPM build root: $PKG_DIR/.build"
+    exec 8>>"$PKG_DIR/.build/.vc-build-lease" \
+        || die "Could not hold the source SwiftPM build cache for this release."
+    # END source build lease
+
     log "Resolving the source Package.resolved graph"
     SOURCE_RESOLVE_LOG="$DIST_DIR/swift-resolve-source.log"
     if ! swift package resolve --package-path "$PKG_DIR" >"$SOURCE_RESOLVE_LOG" 2>&1; then
