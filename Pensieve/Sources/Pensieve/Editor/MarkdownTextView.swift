@@ -308,9 +308,10 @@ class MarkdownTextView: NSTextView {
         } else {
           nil
         }
-      if let probe, let face = storage.attribute(.font, at: probe, effectiveRange: nil) as? NSFont
-      {
-        return face
+      if let probe {
+        if let face = storage.attribute(.font, at: probe, effectiveRange: nil) as? NSFont {
+          return face
+        }
       }
     }
     if let face = typingAttributes[.font] as? NSFont {
