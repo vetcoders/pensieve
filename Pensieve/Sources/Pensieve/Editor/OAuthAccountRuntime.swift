@@ -602,6 +602,12 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
   private func loadFromSystemKeychain(
     environment: any ProviderEnvironmentManaging
   ) -> [OAuthAccountProvider: OAuthAccountTokens] {
+    // An explicit keychain namespace (`PENSIEVE_KEYCHAIN_SERVICE`, set by every
+    // isolated smoke/test identity) IS the identity's whole keychain. Only the
+    // production default also adopts the account Codescribe signed in: reading
+    // that shared item from an isolated identity touches production
+    // credentials, and its ACL does not list the staged bundle, so macOS raised
+    // a keychain prompt over the smoke run (ui-smoke 2026-11-20, build 958).
     var services: [String] = []
     if let customService = environment.value(
       forKey: KeychainProviderAPIKeyStore.serviceEnvironmentKey)?
@@ -611,8 +617,6 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
       services.append(customService)
     } else {
       services.append(KeychainProviderAPIKeyStore.service)
-    }
-    if !services.contains(Self.codescribeService) {
       services.append(Self.codescribeService)
     }
 

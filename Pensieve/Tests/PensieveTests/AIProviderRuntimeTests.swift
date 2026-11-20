@@ -530,6 +530,29 @@ final class AIProviderRuntimeTests: XCTestCase {
     XCTAssertEqual(google.projectID, "proj-9")
   }
 
+  /// An isolated identity (`PENSIEVE_KEYCHAIN_SERVICE` set, as every smoke and
+  /// test bundle is staged) reads only its own namespace. Adopting the shared
+  /// Codescribe account from there touched a production credential and raised
+  /// a keychain prompt over the UI smoke (2026-11-20).
+  func testAnIsolatedKeychainNamespaceNeverReadsTheSharedCodescribeAccount() {
+    let isolated = "io.vetcoders.pensieve.smoke.probe.completion-provider"
+    let consulted = ConsultedKeychainServices()
+    let store = KeychainOAuthAccountTokenStore(
+      allowSystemKeychain: true,
+      keychainReader: { service, _ in
+        consulted.insert(service)
+        return nil
+      })
+    let env = StubProviderEnvironment([
+      KeychainProviderAPIKeyStore.serviceEnvironmentKey: isolated
+    ])
+
+    XCTAssertNil(store.loadTokens(for: .openAIResponses, environment: env))
+    let services = consulted.all
+    XCTAssertEqual(services, [isolated])
+    XCTAssertFalse(services.contains(KeychainOAuthAccountTokenStore.codescribeService))
+  }
+
   func testThreeTierChainFailsOverFromOAuthToLibraxisLocalToLibraxisCloudToOpenRouter()
     async throws
   {
@@ -623,6 +646,13 @@ final class AIProviderRuntimeTests: XCTestCase {
     try XCTUnwrap(
       JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: Any])
   }
+}
+
+private final class ConsultedKeychainServices: Sendable {
+  private let services = Mutex<Set<String>>([])
+
+  func insert(_ service: String) { services.withLock { _ = $0.insert(service) } }
+  var all: Set<String> { services.withLock { $0 } }
 }
 
 private struct StubProviderEnvironment: ProviderEnvironmentManaging {
