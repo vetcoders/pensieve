@@ -432,9 +432,9 @@ final class AutocompleteControllerTests: XCTestCase {
     let headingFace = try XCTUnwrap(storage.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)
     let bodyFace = try XCTUnwrap(
       storage.attribute(.font, at: bodyEnd - 1, effectiveRange: nil) as? NSFont)
-    XCTAssertGreaterThan(
-      headingFace.pointSize, bodyFace.pointSize,
-      "precondition: highlighting must give the heading a larger face than the body")
+    XCTAssertNotEqual(
+      headingFace.fontName, bodyFace.fontName,
+      "precondition: highlighting must give the heading a different face than the body")
 
     surface.textView.setSelectedRange(NSRange(location: bodyEnd, length: 0))
     surface.textView.setAutocompleteGhost(" continues", at: bodyEnd)
