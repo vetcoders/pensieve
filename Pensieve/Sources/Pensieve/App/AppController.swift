@@ -386,7 +386,26 @@ final class AppController: ObservableObject {
     // also opens lazily, so this is just an early, non-blocking warm-up.
     let indexDatabase = indexDatabase
     Task { await indexDatabase.openInBackground(into: appState) }
-    guard intent.restoresWorkspace else { return }
+
+    // A window opened FOR a document is still a window of this application:
+    // the workspace is configuration and comes back with it (decision 26.07,
+    // W9). A process started by a Finder/`open` URL used to have no window
+    // that ever rebuilt it, so every window showed "No workspace folder" over
+    // an intact index until the app was relaunched bare. Only the workspace
+    // returns here — never the working set, never a selection, and never the
+    // application's one startup restore, which stays with the first launcher.
+    if intent == .explicitDocument {
+      // The launch URLs may already have been opened into this window, and one
+      // of them may have been refused. Rebuilding the workspace shell clears
+      // `lastError` as part of its own bookkeeping; what it must not clear is
+      // the report about a file the user just asked for.
+      let documentError = appState.lastError
+      folderManager.restoreLastFolderInBackgroundIfNeeded(into: appState)
+      if appState.lastError == nil {
+        appState.lastError = documentError
+      }
+      return
+    }
 
     // A factory-built New tab is not a launcher waiting to be restored. Its
     // root starts bufferless while SwiftUI attaches, so materialize the empty

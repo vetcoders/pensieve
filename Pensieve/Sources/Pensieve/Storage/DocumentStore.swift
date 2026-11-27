@@ -1810,7 +1810,7 @@ final class FolderManager {
         // cached tree owns, exactly as the fresh publish would; the expected list is re-baselined
         // so those guards still catch only changes made outside this flow.
         if let cachedScans, !Task.isCancelled, generation == self.openFlowGeneration,
-          self.matchesCurrentWorkspace(
+          self.buildStillOwnsWorkspace(
             rootPaths: expectedRootPaths,
             openFilePaths: expectedOpenFilePaths,
             in: appState
@@ -1837,7 +1837,7 @@ final class FolderManager {
       }
 
       guard !Task.isCancelled, generation == self.openFlowGeneration,
-        self.matchesCurrentWorkspace(
+        self.buildStillOwnsWorkspace(
           rootPaths: expectedRootPaths,
           openFilePaths: expectedOpenFilePaths,
           in: appState
@@ -1858,7 +1858,7 @@ final class FolderManager {
       // Open the index OFF the main thread (coalesced — subsequent DB consumers reuse this pool).
       await self.indexDatabase.openInBackground(into: appState)
       guard !Task.isCancelled, generation == self.openFlowGeneration,
-        self.matchesCurrentWorkspace(
+        self.buildStillOwnsWorkspace(
           rootPaths: expectedRootPaths,
           openFilePaths: expectedOpenFilePaths,
           in: appState
@@ -1886,7 +1886,7 @@ final class FolderManager {
       let indexedCount = await self.indexDatabase.indexedDocumentCountInBackground(
         forRootPaths: roots.map { $0.standardizedFileURL.path }, appState: appState)
       guard !Task.isCancelled, generation == self.openFlowGeneration,
-        self.matchesCurrentWorkspace(
+        self.buildStillOwnsWorkspace(
           rootPaths: expectedRootPaths,
           openFilePaths: expectedOpenFilePaths,
           in: appState
@@ -2711,6 +2711,25 @@ final class FolderManager {
   ) -> Bool {
     appState.workspaceRoots.map { $0.url.standardizedFileURL.path } == rootPaths
       && appState.openFiles.map { $0.url.standardizedFileURL.path } == openFilePaths
+  }
+
+  /// The in-flight build's own ownership check. Unlike `matchesCurrentWorkspace`
+  /// it tolerates files ADDED to the working set while the walk runs: an ad-hoc
+  /// file the user (or a document window loading its own document) opened
+  /// mid-walk does not change which roots are being built, and abandoning the
+  /// build for it left the sidebar empty for the rest of the process — the walk
+  /// of a large workspace takes long enough that this was the common case, and
+  /// nothing ever started another one. A file that LEFT the set, or any change
+  /// to the roots, still means the workspace is no longer the one this build was
+  /// started for.
+  private func buildStillOwnsWorkspace(
+    rootPaths: [String], openFilePaths: [String], in appState: AppState
+  ) -> Bool {
+    guard appState.workspaceRoots.map({ $0.url.standardizedFileURL.path }) == rootPaths else {
+      return false
+    }
+    let current = Set(appState.openFiles.map { $0.url.standardizedFileURL.path })
+    return openFilePaths.allSatisfy(current.contains)
   }
 
   private func persistExcludedPaths(_ excluded: Set<String>, into appState: AppState) {
