@@ -1710,7 +1710,10 @@ final class AppController: ObservableObject {
         guard let self, self.appState.documentHasEditableBuffer else { return nil }
         return AskDocumentSnapshot(
           id: self.appState.documentSession.askThreadID,
-          title: self.appState.documentTitle, text: self.appState.documentSession.text)
+          title: self.appState.documentTitle, text: self.appState.documentSession.text,
+          selectionUTF16: NSRange(
+            location: self.appState.caretUTF16Offset,
+            length: self.appState.selectionUTF16Length))
       },
       replace: { [weak self] expected, replacement in
         self?.applyAgentDocumentEdit(id: id, expected: expected, replacement: replacement) ?? false

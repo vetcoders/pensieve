@@ -55,6 +55,34 @@ final class DocumentToolHostTests: XCTestCase {
     XCTAssertTrue(tail["next_offset"] is NSNull)
   }
 
+  func testReadReportsTheEditorSelectionInDocumentToolUnits() throws {
+    let id = UUID()
+    let text = "Unsaved 🧠 decision"
+    // The editor reports UTF-16 units; the emoji is two of them, so the word
+    // "decision" starts at UTF-16 offset 11 but Character offset 10.
+    func read(_ selection: NSRange) throws -> [String: Any] {
+      let host = DocumentToolHost(
+        documentID: id,
+        snapshot: {
+          AskDocumentSnapshot(id: id, title: "Draft", text: text, selectionUTF16: selection)
+        },
+        replace: { _, _ in false })
+      return try invoke(host, "document_read", ["offset": 0, "limit": 100])
+    }
+    let reported = try XCTUnwrap(
+      read(NSRange(location: 11, length: 8))["user_selection"] as? [String: Any])
+    XCTAssertEqual(reported["text"] as? String, "decision")
+    XCTAssertEqual(reported["offset"] as? Int, 10)
+    XCTAssertEqual(reported["characters"] as? Int, 8)
+    XCTAssertEqual(reported["truncated"] as? Bool, false)
+    XCTAssertTrue(
+      try read(NSRange(location: 11, length: 0))["user_selection"] is NSNull,
+      "a bare caret is not a selection")
+    XCTAssertTrue(
+      try read(NSRange(location: 400, length: 5))["user_selection"] is NSNull,
+      "an out-of-range selection is dropped")
+  }
+
   func testRevisionCheckedEditAndStaleOrAmbiguousEditsAreRejected() throws {
     let buffer = Buffer()
     let host = buffer.host()

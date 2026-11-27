@@ -4,9 +4,18 @@ import Foundation
 /// Selection is sampled only when a conversation is created, never on submit.
 @MainActor
 enum AskContextSelection {
+  /// Everything this window can see: the mounted workspace, the files open
+  /// beside it, and the buffer on screen (saved or not). There is no
+  /// "workspace thread" versus "document thread" — a question asked over a
+  /// draft used to get a context of that draft alone, so the model truthfully
+  /// answered that the workspace the user had just mounted held nothing.
+  /// The narrower scopes stay available as explicit New thread choices.
   static func current(in appState: AppState) -> AskContext {
-    if appState.documentHasEditableBuffer { return document(in: appState) }
-    return AskContext(roots: Set(appState.workspaceRoots.map(\.url)))
+    let document = document(in: appState)
+    return AskContext(
+      roots: Set(appState.workspaceRoots.map(\.url)),
+      files: document.files + appState.openFiles,
+      draftID: document.draftID)
   }
 
   static func document(in appState: AppState) -> AskContext {

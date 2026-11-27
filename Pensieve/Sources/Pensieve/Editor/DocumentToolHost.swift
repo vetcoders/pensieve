@@ -7,6 +7,19 @@ struct AskDocumentSnapshot: Sendable {
   let id: UUID
   let title: String
   let text: String
+  /// What the user has highlighted in the editor right now, in UTF-16 units of
+  /// `text`. Sampled with the snapshot, so it always describes this revision.
+  var selectionUTF16: NSRange? = nil
+
+  /// The highlighted text with its position in the same Character units every
+  /// document tool speaks, or nil when nothing is selected. Without it a
+  /// question about "the selected fragment" had nothing to resolve against.
+  var selection: (offset: Int, text: String)? {
+    guard let selectionUTF16, selectionUTF16.length > 0,
+      let range = Range(selectionUTF16, in: text)
+    else { return nil }
+    return (text.distance(from: text.startIndex, to: range.lowerBound), String(text[range]))
+  }
 
   var revision: String {
     SHA256.hash(data: Data((id.uuidString + text).utf8))
@@ -70,10 +83,21 @@ final class DocumentToolHost: CsDocumentToolHost, Sendable {
       let start = request.fromEnd == true ? max(0, count - request.offset) : request.offset
       let text = String(document.text.dropFirst(start).prefix(request.limit))
       let end = start + text.count
+      // The selection rides on every read: the model learns what the user has
+      // highlighted from the same call that shows it the document.
+      let selection: Any =
+        document.selection.map {
+          [
+            "offset": $0.offset, "characters": $0.text.count,
+            "text": String($0.text.prefix(Self.selectionPreviewLimit)),
+            "truncated": $0.text.count > Self.selectionPreviewLimit,
+          ] as [String: Any]
+        } ?? NSNull()
       return try json([
         "title": document.title, "revision": document.revision, "text": text,
         "offset": start, "total_characters": count,
         "next_offset": end < count ? end as Any : NSNull(),
+        "user_selection": selection,
       ])
     case "document_search":
       let request = try decoder.decode(Search.self, from: data)
@@ -137,6 +161,10 @@ final class DocumentToolHost: CsDocumentToolHost, Sendable {
       throw failure("Unknown document tool.")
     }
   }
+
+  /// Same ceiling as one `document_read` page; a longer selection is reported
+  /// with its offset and length so the rest can be read normally.
+  private static let selectionPreviewLimit = 8000
 
   private func failure(_ message: String) -> CsError { .Agent(msg: message) }
 

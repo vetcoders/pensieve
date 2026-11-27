@@ -730,7 +730,7 @@ private struct AskSurfaceHost: View {
 
   private func newThreadMenu(compact: Bool) -> some View {
     Menu {
-      Button("With current selection") {
+      Button("With everything open") {
         askPanelController.newThread(context: AskContextSelection.current(in: appState))
       }
       Button("Without context") { askPanelController.newThread(context: .empty) }

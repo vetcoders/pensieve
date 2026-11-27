@@ -42,8 +42,18 @@ final class AskContextSelectionTests: XCTestCase {
     XCTAssertTrue(context.files.isEmpty)
     state.documentSession = .untitled()
     let draft = AskContextSelection.current(in: state)
-    XCTAssertTrue(draft.roots.isEmpty)
+    XCTAssertEqual(
+      draft.roots, Set(roots),
+      "a thread born over a draft still sees the mounted workspace")
     XCTAssertEqual(draft.draftID, state.documentSession.askThreadID)
+    let adHoc = DocumentRef(id: URL(fileURLWithPath: "/elsewhere/note.md"), isAdHoc: true)
+    state.openFiles = [adHoc]
+    XCTAssertEqual(
+      AskContextSelection.current(in: state).files.map(\.url), [adHoc.url],
+      "a thread born in a workspace still sees the files open beside it")
+    XCTAssertTrue(
+      AskContextSelection.document(in: state).roots.isEmpty,
+      "the explicit current-file scope stays narrow")
     state.documentSession = .untitled()
     XCTAssertNotEqual(draft.draftID, AskContextSelection.current(in: state).draftID)
   }
