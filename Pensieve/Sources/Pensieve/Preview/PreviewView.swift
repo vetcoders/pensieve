@@ -20,6 +20,7 @@ import WebKit
 struct PreviewView: View {
   @Environment(AppState.self) private var appState
   @EnvironmentObject private var themeManager: ThemeManager
+  @EnvironmentObject private var controller: AppController
   private let scrollSyncCoordinator: ScrollSyncCoordinator?
 
   init(scrollSyncCoordinator: ScrollSyncCoordinator? = nil) {
@@ -36,7 +37,10 @@ struct PreviewView: View {
       documentURL: appState.activeDocumentURL,
       autoReload: appState.previewAutoReload,
       refreshToken: appState.previewRefreshToken,
-      scrollSyncCoordinator: scrollSyncCoordinator
+      scrollSyncCoordinator: scrollSyncCoordinator,
+      onTaskToggle: { [weak controller] index, state in
+        controller?.togglePreviewTask(index: index, shownAs: state)
+      }
     )
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     // Backdrop behind the transparent WebView. Tied to the theme surface so a
@@ -62,6 +66,7 @@ struct PreviewRepresentable: NSViewRepresentable {
   let autoReload: Bool
   let refreshToken: Int
   let scrollSyncCoordinator: ScrollSyncCoordinator?
+  var onTaskToggle: ((Int, TaskListToggle.State) -> Void)? = nil
 
   /// Base URL for relative resource resolution inside the preview WebView.
   /// File-first markdown: relative images/links belong to the note's folder.
@@ -81,6 +86,7 @@ struct PreviewRepresentable: NSViewRepresentable {
 
   func makeNSView(context: Context) -> PreviewWebView {
     let view = PreviewWebView(frame: .zero)
+    view.onTaskToggle = onTaskToggle
     context.coordinator.attach(view: view)
     context.coordinator.submit(request: currentRequest, autoReload: autoReload, initial: true)
     return view
@@ -94,6 +100,7 @@ struct PreviewRepresentable: NSViewRepresentable {
     // window's chrome instead. Compare-and-set inside, so an unchanged skin writes
     // nothing. Mirrors `EditorRepresentable.updateNSView`.
     nsView.applyThemeChrome(for: skin)
+    nsView.onTaskToggle = onTaskToggle
     context.coordinator.update(scrollSyncCoordinator: scrollSyncCoordinator)
     context.coordinator.submit(request: currentRequest, autoReload: autoReload, initial: false)
   }

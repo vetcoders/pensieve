@@ -1,6 +1,19 @@
 import AppKit
 import WebKit
 
+/// WKUserContentController retains its handlers; holding the view weakly here
+/// keeps the web view from pinning its own owner.
+private final class PreviewTaskMessageRelay: NSObject, WKScriptMessageHandler {
+  weak var view: PreviewWebView?
+
+  func userContentController(
+    _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
+  ) {
+    guard message.frameInfo.isMainFrame else { return }
+    view?.handleTaskMessage(message.body)
+  }
+}
+
 /// AppKit-side preview sink.
 ///
 /// Owns a WKWebView and the viewport / external-link bridge surface. This is
@@ -61,6 +74,40 @@ final class PreviewWebView: NSView {
   // Test seam: observes the in-place update script without a live WebContent process.
   var inPlaceUpdateObserver: ((String) -> Void)?
   var updateScriptEvaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
+  /// A task checkbox was clicked: its `data-vc-task` number and the state the
+  /// page showed before the click. The preview only reports; the owner of the
+  /// document buffer decides whether the source changes.
+  var onTaskToggle: ((Int, TaskListToggle.State) -> Void)?
+
+  static let taskMessageName = "vcTask"
+  /// Delegated at the document, so it keeps working after an in-place update
+  /// replaces the rendered body. The checkbox flips at once; the source edit
+  /// follows and the next render confirms it.
+  static let taskClickScript = """
+    document.addEventListener('click', function (event) {
+      var box = event.target;
+      if (!box || !box.matches || !box.matches('input.task-list-item-checkbox[data-vc-task]')) return;
+      var inProgress = box.getAttribute('data-vc-task-state') === 'in-progress';
+      var was = inProgress ? 'inProgress' : (box.checked ? 'open' : 'done');
+      if (inProgress) {
+        box.removeAttribute('data-vc-task-state');
+        box.removeAttribute('aria-checked');
+      }
+      window.webkit.messageHandlers.vcTask.postMessage({
+        index: parseInt(box.getAttribute('data-vc-task'), 10), was: was
+      });
+    }, false);
+    """
+
+  /// Decodes a page message. The page is rendered from arbitrary markdown, so
+  /// nothing here is trusted beyond "task N was shown as S".
+  func handleTaskMessage(_ body: Any) {
+    guard !isInvalidated, let payload = body as? [String: Any],
+      let index = payload["index"] as? Int, index >= 0,
+      let state = (payload["was"] as? String).flatMap(TaskListToggle.State.init(rawValue:))
+    else { return }
+    onTaskToggle?(index, state)
+  }
 
   override convenience init(frame frameRect: NSRect) {
     self.init(frame: frameRect, createsWebContent: true)
@@ -68,9 +115,15 @@ final class PreviewWebView: NSView {
 
   /// State-machine tests run without starting a WebKit helper process.
   init(frame frameRect: NSRect, createsWebContent: Bool) {
-    webView =
-      createsWebContent ? WKWebView(frame: .zero, configuration: WKWebViewConfiguration()) : nil
+    let configuration = WKWebViewConfiguration()
+    let taskMessages = PreviewTaskMessageRelay()
+    configuration.userContentController.add(taskMessages, name: Self.taskMessageName)
+    configuration.userContentController.addUserScript(
+      WKUserScript(
+        source: Self.taskClickScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+    webView = createsWebContent ? WKWebView(frame: .zero, configuration: configuration) : nil
     super.init(frame: frameRect)
+    taskMessages.view = self
 
     if let webView {
       webView.setValue(false, forKey: "drawsBackground")
@@ -476,6 +529,9 @@ final class PreviewWebView: NSView {
     loadedIdentity = nil
     appliedStyleHTML = nil
     webView?.navigationDelegate = nil
+    webView?.configuration.userContentController.removeScriptMessageHandler(
+      forName: Self.taskMessageName)
+    onTaskToggle = nil
     webView?.stopLoading()
     titlebarGlassController.invalidate()
   }
@@ -894,6 +950,7 @@ final class PreviewWebView: NSView {
       .markdown-body .task-list-item-checkbox {
         margin: 0 0.45em 0 -1.35em;
         vertical-align: middle;
+        cursor: pointer;
       }
 
       .markdown-body .task-list-item > p {

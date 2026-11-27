@@ -100,9 +100,9 @@ final class HTMLEmitterTests: XCTestCase {
     let html = render("- [ ] todo\n- [x] done")
     XCTAssertTrue(html.contains("<li class=\"task-list-item\">"), html)
     XCTAssertTrue(
-      html.contains("class=\"task-list-item-checkbox\" disabled />"), html)
+      html.contains("class=\"task-list-item-checkbox\" data-vc-task=\"0\" />"), html)
     XCTAssertTrue(
-      html.contains("class=\"task-list-item-checkbox\" disabled checked />"), html)
+      html.contains("class=\"task-list-item-checkbox\" data-vc-task=\"1\" checked />"), html)
   }
 
   func testInProgressTaskEmitsThirdStateWithoutTheLiteralMarker() {
@@ -110,7 +110,7 @@ final class HTMLEmitterTests: XCTestCase {
     XCTAssertTrue(html.contains("<li class=\"task-list-item\">"), html)
     XCTAssertTrue(
       html.contains(
-        "class=\"task-list-item-checkbox\" disabled data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />"
+        "class=\"task-list-item-checkbox\" data-vc-task=\"0\" data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />"
       ), html)
     XCTAssertFalse(html.contains("[~]"), html)
     XCTAssertTrue(html.contains(">wip</p>"), html)
@@ -315,10 +315,10 @@ final class HTMLEmitterTests: XCTestCase {
     let html = render("- [ ] todo\n- [x] done\n- [X] shouted")
     XCTAssertFalse(html.contains("data-vc-task-state"), html)
     XCTAssertFalse(html.contains("aria-checked"), html)
-    let unchecked = "class=\"task-list-item-checkbox\" disabled />"
-    let checked = "class=\"task-list-item-checkbox\" disabled checked />"
+    let unchecked = "class=\"task-list-item-checkbox\" data-vc-task=\"0\" />"
     XCTAssertEqual(html.components(separatedBy: unchecked).count - 1, 1, html)
-    XCTAssertEqual(html.components(separatedBy: checked).count - 1, 2, html)
+    XCTAssertEqual(html.components(separatedBy: "\" checked />").count - 1, 2, html)
+    XCTAssertEqual(html.components(separatedBy: "<input ").count - 1, 3, html)
   }
 
   func testBlockquote() {
