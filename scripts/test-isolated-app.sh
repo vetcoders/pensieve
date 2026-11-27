@@ -1098,6 +1098,13 @@ run_certless_cleanup_tests() {
     || fail "unknown-child rejection retired cleanup authority or foreign bytes"
   /bin/rm -- "$owner_unknown"
   owner_finder="$reservation_owner/.DS_Store"
+  # A live Finder can beat this fixture to the name (it did on a desktop
+  # session, 2026-11-27). Its real view-state file is exactly the case the
+  # cleanup tolerates below, so make room for the hostile directory instead of
+  # failing the suite on the host's own metadata.
+  if [[ -f "$owner_finder" && ! -L "$owner_finder" ]]; then
+    /bin/rm -- "$owner_finder"
+  fi
   /bin/mkdir "$owner_finder"
   if isolated_app_cleanup_manifest "$reservation_manifest" "$reservation_owner" \
     >/dev/null 2>&1; then
