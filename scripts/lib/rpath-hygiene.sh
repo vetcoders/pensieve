@@ -2,8 +2,8 @@
 # LC_RPATH hygiene for shipped Mach-O binaries.
 #
 # SwiftPM links the executable with an ABSOLUTE runtime search path: Package.swift
-# passes `-Xlinker -rpath -Xlinker <packageRoot>/Vendor/qube-ffi/<profile>` so a
-# plain `swift build` can find the vendored libqube_ffi.dylib. The toolchain adds
+# passes `-Xlinker -rpath -Xlinker <packageRoot>/Vendor/codescribe-ffi/<profile>` so a
+# plain `swift build` can find the vendored libcodescribe_ffi.dylib. The toolchain adds
 # absolute rpaths of its own (the Xcode toolchain's Swift libs, /usr/lib/swift).
 # All of them survive into dist/Pensieve.app and ship to users.
 #
@@ -12,7 +12,7 @@
 #   1. dyld searches LC_RPATH entries IN ORDER. The builder's Vendor path is
 #      linked in before the release script appends @executable_path/../Frameworks,
 #      so on any machine where that path happens to exist — the builder's own, or
-#      any checkout at the same location — @rpath/libqube_ffi.dylib resolves to
+#      any checkout at the same location — @rpath/libcodescribe_ffi.dylib resolves to
 #      the un-embedded, ad-hoc signed dylib instead of the signed copy inside the
 #      bundle. The app then runs a library the bundle's signature does not cover.
 #   2. Every absolute rpath is a plain-text copy of the builder's filesystem
@@ -20,7 +20,7 @@
 #      artifact.
 #
 # Nothing in the bundle needs an absolute rpath. Only one load command resolves
-# through @rpath (@rpath/libqube_ffi.dylib → Contents/Frameworks); the Swift
+# through @rpath (@rpath/libcodescribe_ffi.dylib → Contents/Frameworks); the Swift
 # runtime and every system framework are linked by absolute install name, which
 # dyld resolves without consulting LC_RPATH at all. So the correct shipped state
 # is: loader-relative rpaths only.

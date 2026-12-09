@@ -7,8 +7,8 @@
 # Callers may therefore use it from both the release pipeline and isolated-app
 # validation without inheriting process-wide policy.
 
-PENSIEVE_BUILD_PROVENANCE_SCHEMA_VERSION="2"
-PENSIEVE_BUILD_RECIPE_SCHEMA="pensieve-release-v2"
+PENSIEVE_BUILD_PROVENANCE_SCHEMA_VERSION="3"
+PENSIEVE_BUILD_RECIPE_SCHEMA="pensieve-release-v3"
 PENSIEVE_BUILD_PROVENANCE_RESOURCE="PensieveBuildProvenance.plist"
 
 build_provenance_error() {
@@ -613,7 +613,6 @@ build_provenance_runtime_input_status() {
         Pensieve/Sources \
         Pensieve/Resources \
         Pensieve/scripts \
-        "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" \
         "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" 2>/dev/null
 }
 
@@ -649,7 +648,6 @@ build_provenance_assert_runtime_inputs_clean() {
         Pensieve/Sources \
         Pensieve/Resources \
         Pensieve/scripts \
-        "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" \
         "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" \
         >"$ignored_file" 2>/dev/null; then
         /bin/rm -f "$ignored_file"
@@ -698,13 +696,12 @@ build_provenance_assert_head() {
 # Hashes the complete runtime-producing source surface plus the narrow release
 # recipe in a deterministic, path-sensitive format. Timestamps, ownership and
 # permissions are excluded; file/symlink identity and bytes are included. The
-# vendored runtime inputs are deliberately the two profile-specific dylibs the
-# product links (qube-ffi + codescribe-ffi), not the whole Vendor tree; smoke
-# harnesses are deliberately not recipe inputs.
+# profile-specific Codescribe dylib is the only vendored runtime input. Smoke
+# harnesses are outside the release recipe.
 build_provenance_runtime_input_digest() {
     local repo_root="$1"
     local ffi_profile="$2"
-    local package_root sources_root resources_root package_scripts_root ffi_path codescribe_ffi_path
+    local package_root sources_root resources_root package_scripts_root codescribe_ffi_path
     local work_dir paths_file records_file path relative digest
     local package_resolved checkouts_root pin_count pin_index pin_identity pin_location pin_revision
     local checkout candidate candidate_revision candidate_origin expected_origin matches checkout_digest
@@ -725,7 +722,6 @@ build_provenance_runtime_input_digest() {
     sources_root="$package_root/Sources"
     resources_root="$package_root/Resources"
     package_scripts_root="$package_root/scripts"
-    ffi_path="$package_root/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib"
     codescribe_ffi_path="$package_root/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib"
     package_resolved="$package_root/Package.resolved"
     checkouts_root="$package_root/.build/checkouts"
@@ -740,7 +736,6 @@ build_provenance_runtime_input_digest() {
         "$repo_root/scripts/lib/build-provenance.sh" \
         "$repo_root/scripts/lib/landing-page.sh" \
         "$repo_root/scripts/lib/rpath-hygiene.sh" \
-        "$ffi_path" \
         "$codescribe_ffi_path"
     do
         [[ -f "$path" ]] || {
@@ -771,7 +766,6 @@ build_provenance_runtime_input_digest() {
             "$repo_root/scripts/lib/build-provenance.sh" \
             "$repo_root/scripts/lib/landing-page.sh" \
             "$repo_root/scripts/lib/rpath-hygiene.sh" \
-            "$ffi_path" \
             "$codescribe_ffi_path"
         /usr/bin/find "$sources_root" "$resources_root" "$package_scripts_root" \
             ! -name .DS_Store \( -type f -o -type l \) -print0
@@ -781,7 +775,7 @@ build_provenance_runtime_input_digest() {
         return 1
     fi
 
-    printf 'pensieve-runtime-input-v2\0' >"$records_file"
+    printf 'pensieve-runtime-input-v3\0' >"$records_file"
     while IFS= read -r -d '' path; do
         relative="${path#"$repo_root"/}"
         if ! build_provenance_append_path_record \
@@ -956,7 +950,6 @@ build_provenance_commit_runtime_input_digest() (
         Pensieve/Sources \
         Pensieve/Resources \
         Pensieve/scripts \
-        "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" \
         "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" \
         scripts/build-release.sh \
         scripts/lib/bundle-identity.sh \
@@ -1067,7 +1060,7 @@ build_provenance_assert_payload_shapes() {
     }
     [[ -f "$ffi_macho" && ! -L "$ffi_macho" && -r "$ffi_macho" ]] || {
         build_provenance_error \
-            "embedded qube-ffi is not a regular, readable dylib: $ffi_macho"
+            "embedded codescribe-ffi is not a regular, readable dylib: $ffi_macho"
         return 1
     }
 }
@@ -1354,7 +1347,7 @@ build_provenance_bundle_auxiliary_digest() {
         return 1
     }
     ffi_macho="$(/bin/realpath "$ffi_macho" 2>/dev/null)" || {
-        build_provenance_error "embedded qube-ffi is not readable: $ffi_macho"
+        build_provenance_error "embedded codescribe-ffi is not readable: $ffi_macho"
         return 1
     }
     contents="$app_bundle/Contents"
@@ -1439,7 +1432,7 @@ build_provenance_write_manifest() {
         "$info_plist" 2>/dev/null)" || return 1
     [[ -n "$executable" && "$executable" != */* ]] || return 1
     main_macho="$app_bundle/Contents/MacOS/$executable"
-    ffi_macho="$app_bundle/Contents/Frameworks/libqube_ffi.dylib"
+    ffi_macho="$app_bundle/Contents/Frameworks/libcodescribe_ffi.dylib"
     build_provenance_assert_payload_shapes "$main_macho" "$ffi_macho" || return 1
     auxiliary_digest="$(build_provenance_bundle_auxiliary_digest \
         "$app_bundle" "$main_macho" "$ffi_macho")" || return 1
@@ -1469,8 +1462,8 @@ build_provenance_write_manifest() {
         || ! /usr/bin/plutil -insert Commit -string "$commit" "$partial" \
         || ! /usr/bin/plutil -insert RuntimeInputSHA256 -string "$input_digest" "$partial" \
         || ! /usr/bin/plutil -insert FFIProfile -string "$ffi_profile" "$partial" \
-        || ! /usr/bin/plutil -insert FFILibraryName -string "libqube_ffi.dylib" "$partial" \
-        || ! /usr/bin/plutil -insert FFIInputRelativePath -string "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" "$partial" \
+        || ! /usr/bin/plutil -insert FFILibraryName -string "libcodescribe_ffi.dylib" "$partial" \
+        || ! /usr/bin/plutil -insert FFIInputRelativePath -string "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" "$partial" \
         || ! /usr/bin/plutil -insert BuildConfiguration -string "$configuration" "$partial" \
         || ! /usr/bin/plutil -insert Architecture -string "$architecture" "$partial" \
         || ! /usr/bin/plutil -insert MainExecutableNormalizedSHA256 -string "$main_payload_digest" "$partial" \
@@ -1569,9 +1562,9 @@ build_provenance_verify_manifest() {
     build_provenance_expect_manifest_value "$manifest" RuntimeInputSHA256 \
         "$expected_input_digest" || return 1
     build_provenance_expect_manifest_value "$manifest" FFIProfile "$expected_ffi_profile" || return 1
-    build_provenance_expect_manifest_value "$manifest" FFILibraryName "libqube_ffi.dylib" || return 1
+    build_provenance_expect_manifest_value "$manifest" FFILibraryName "libcodescribe_ffi.dylib" || return 1
     build_provenance_expect_manifest_value "$manifest" FFIInputRelativePath \
-        "Pensieve/Vendor/qube-ffi/$expected_ffi_profile/libqube_ffi.dylib" || return 1
+        "Pensieve/Vendor/codescribe-ffi/$expected_ffi_profile/libcodescribe_ffi.dylib" || return 1
     build_provenance_expect_manifest_value "$manifest" BuildConfiguration \
         "$expected_configuration" || return 1
     build_provenance_expect_manifest_value "$manifest" Architecture \
@@ -1620,7 +1613,7 @@ build_provenance_verify_manifest() {
         return 1
     }
     [[ "$actual_ffi_payload" == "$expected_ffi_payload" ]] || {
-        build_provenance_error "embedded qube-ffi payload does not match the manifest"
+        build_provenance_error "embedded codescribe-ffi payload does not match the manifest"
         return 1
     }
 
@@ -1680,7 +1673,7 @@ build_provenance_verify_manifest() {
         || return 1
     no_entitlements="$(build_provenance_no_entitlements_digest)" || return 1
     [[ "$actual_ffi_entitlements" == "$no_entitlements" ]] || {
-        build_provenance_error "embedded qube-ffi unexpectedly carries entitlements"
+        build_provenance_error "embedded codescribe-ffi unexpectedly carries entitlements"
         return 1
     }
     actual_main_hardened="$(build_provenance_hardened_runtime_value "$main_macho")" \
@@ -1692,7 +1685,7 @@ build_provenance_verify_manifest() {
         return 1
     }
     [[ "$actual_ffi_hardened" == "$expected_ffi_hardened" ]] || {
-        build_provenance_error "embedded qube-ffi hardened-runtime flag does not match the manifest"
+        build_provenance_error "embedded codescribe-ffi hardened-runtime flag does not match the manifest"
         return 1
     }
     if [[ "$team_policy" == "staged" ]]; then
@@ -1824,7 +1817,7 @@ build_provenance_verify_bundle_against_source() {
         return 1
     fi
     main_macho="$app_bundle/Contents/MacOS/$executable"
-    ffi_macho="$app_bundle/Contents/Frameworks/libqube_ffi.dylib"
+    ffi_macho="$app_bundle/Contents/Frameworks/libcodescribe_ffi.dylib"
     build_provenance_assert_payload_shapes "$main_macho" "$ffi_macho" || return 1
     bundle_commit="$(/usr/libexec/PlistBuddy -c 'Print :PensieveBuildCommit' "$info_plist" 2>/dev/null)" || {
         build_provenance_error "bundle has no PensieveBuildCommit: $app_bundle"

@@ -161,9 +161,10 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
   @Published private(set) var rendered: String
   @Published private(set) var isRecording: Bool
   @Published private(set) var isPreparingRecording: Bool = false
+  @Published private(set) var isStoppingRecording: Bool = false
   @Published private(set) var isFormatting: Bool
   @Published private(set) var lastLanguage: String?
-  @Published private(set) var lastStatus: VistaStatusSignal?
+  @Published private(set) var lastStatus: DictationStatusSignal?
   @Published private(set) var lastError: String?
   @Published private(set) var dispatchStatus: String?
   /// Record-ready means BOTH ends of the capture path are green: microphone
@@ -172,8 +173,7 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
   /// via `refreshCaptureReadiness()`; starts false, never assumed.
   @Published private(set) var isCaptureReady: Bool = false
 
-  /// Production dictation factory. Tests inject a fake; nothing on this path
-  /// constructs `VistaEngine`.
+  /// Production dictation factory. Tests inject their own engine.
   nonisolated static let productionEngineFactory: EngineFactory = { CodescribeSTTEngine() }
 
   private let engineFactory: EngineFactory
@@ -187,7 +187,6 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
   private var cadenceCommitTask: Task<Void, Never>?
   private var errorCleanupTask: Task<Void, Never>?
   private var startRecordingTask: Task<Void, Never>?
-  private var isStoppingRecording = false
   private var lastRawPreview: String = ""
   private var promotedPreviewPrefix: String?
 
@@ -238,7 +237,8 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
   }
 
   func startRecording(language: String? = nil) {
-    guard !isRecording, !isPreparingRecording else { return }
+    guard !isRecording, !isPreparingRecording, !isStoppingRecording, startRecordingTask == nil
+    else { return }
     let engine = activeEngine()
     isPreparingRecording = true
     lastError = nil
@@ -246,13 +246,19 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
     let microphonePermissionRequester = self.microphonePermissionRequester
     startRecordingTask = Task {
       [weak self, requiresMicrophonePermission, microphonePermissionRequester] in
+      defer {
+        self?.startRecordingTask = nil
+        if Task.isCancelled {
+          self?.isStoppingRecording = false
+        }
+      }
       do {
         if requiresMicrophonePermission(engine) {
           try await microphonePermissionRequester()
         }
         try Task.checkCancellation()
       } catch {
-        guard let self, !(error is CancellationError) else { return }
+        guard let self, !Task.isCancelled else { return }
         self.isPreparingRecording = false
         self.lastError = error.localizedDescription
         return
@@ -271,7 +277,7 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
         if engine.isRecording() {
           var staleStopError: Error?
           do {
-            _ = try engine.stopRecording()
+            _ = try await engine.stopRecording()
           } catch {
             staleStopError = error
           }
@@ -286,19 +292,20 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
           }
         }
         if !engine.isModelLoaded() {
-          try engine.initModel()
+          try await engine.initModel()
         }
         // Owner torn down while the model was loading: never start capture.
         try Task.checkCancellation()
         guard let listener = self else { throw CancellationError() }
         engine.setEventListener(listener: listener)
         do {
-          try engine.startRecording(language: language)
+          try await engine.startRecording(language: language)
         } catch {
           if engine.isRecording() {
-            _ = try? engine.stopRecording()
+            await Self.discardRecording(engine)
+          } else {
+            engine.removeEventListener()
           }
-          engine.removeEventListener()
           throw error
         }
       }
@@ -311,21 +318,26 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
         guard let self, !Task.isCancelled else {
           // Capture already started but the owner went away mid-await: stop
           // the engine so the microphone is not left running unowned.
-          Task.detached {
-            _ = try? engine.stopRecording()
-            engine.removeEventListener()
-          }
+          await Self.discardRecording(engine)
           return
         }
         self.isPreparingRecording = false
         self.isRecording = true
         self.startCadenceCommitLoop()
       } catch {
-        guard let self, !(error is CancellationError) else { return }
+        guard let self, !Task.isCancelled else { return }
         self.isPreparingRecording = false
         self.lastError = error.localizedDescription
       }
     }
+  }
+
+  private nonisolated static func discardRecording(_ engine: DictationEngine) async {
+    // Rollback must finish even when the capture owner's task is cancelled.
+    await Task.detached {
+      _ = try? await engine.stopRecording()
+      engine.removeEventListener()
+    }.value
   }
 
   /// Cancels an in-flight preparation (model load / capture start) so the
@@ -334,20 +346,21 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
   /// already began, the prepare task's rollback stops the engine.
   func cancelPreparation() {
     guard isPreparingRecording else { return }
+    isStoppingRecording = true
     startRecordingTask?.cancel()
-    startRecordingTask = nil
     isPreparingRecording = false
   }
 
   @discardableResult
-  func stopRecording() throws -> String {
+  func stopRecording() async throws -> String {
+    guard !isPreparingRecording, !isStoppingRecording else { return rendered }
     isStoppingRecording = true
+    stopCadenceCommitLoop()
     // Always clear recording state, even when engine.stopRecording() throws;
     // otherwise the UI stays in "Recording" and the cadence loop never stops.
     defer {
       isRecording = false
       isStoppingRecording = false
-      stopCadenceCommitLoop()
     }
 
     guard let engine else {
@@ -355,7 +368,7 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
     }
 
     defer { engine.removeEventListener() }
-    let finalText = try engine.stopRecording()
+    let finalText = try await engine.stopRecording()
     if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       commitActivePreviewForCadence()
     } else {
@@ -431,7 +444,7 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
   }
 
   private static func formattingFailureMessage(for error: Error) -> String {
-    if case VistaError.ModelError(let message) = error {
+    if case AIModelError.modelError(let message) = error {
       for prefix in ["completion request failed: ", "completion response parse failed: "]
       where message.hasPrefix(prefix) {
         return "AI action failed: \(message.dropFirst(prefix.count))"
@@ -462,7 +475,7 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
     }
   }
 
-  nonisolated func onStatusChanged(signal: VistaStatusSignal) {
+  nonisolated func onStatusChanged(signal: DictationStatusSignal) {
     Task { @MainActor [weak self] in
       self?.lastStatus = signal
     }
@@ -478,27 +491,22 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
     lastError = message
     guard !isStoppingRecording else { return }
 
-    let wasPreparing = isPreparingRecording
-    let wasRecording = isRecording
-    isPreparingRecording = false
-    isRecording = false
-    stopCadenceCommitLoop()
-
-    if wasPreparing {
-      // The preparation task owns its detached capture attempt. Cancellation
-      // drives its existing rollback path without racing a second stop call.
-      startRecordingTask?.cancel()
-      startRecordingTask = nil
+    if isPreparingRecording {
+      cancelPreparation()
       return
     }
 
+    let wasRecording = isRecording
+    isRecording = false
+    stopCadenceCommitLoop()
+
     guard wasRecording, let engine else { return }
-    errorCleanupTask?.cancel()
+    isStoppingRecording = true
     errorCleanupTask = Task.detached(priority: .userInitiated) { [weak self] in
       // Error callbacks can arrive before the engine publishes its final
       // transcript. Stop is the drain barrier; failure still must detach the
       // listener and leave the UI idle.
-      let finalText = (try? engine.stopRecording()) ?? ""
+      let finalText = (try? await engine.stopRecording()) ?? ""
       engine.removeEventListener()
       await self?.finishEngineErrorCleanup(finalText: finalText)
     }
@@ -506,6 +514,7 @@ final class TranscriptionService: ObservableObject, DictationEventListener {
 
   private func finishEngineErrorCleanup(finalText: String) {
     errorCleanupTask = nil
+    defer { isStoppingRecording = false }
     if finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
       commitActivePreviewForCadence()
     } else {

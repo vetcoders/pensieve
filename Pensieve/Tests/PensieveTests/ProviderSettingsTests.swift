@@ -394,9 +394,9 @@ final class ProviderSettingsTests: XCTestCase {
 
   func testSavingSettingsClearsTypedUnavailableLatchForNextRequest() async throws {
     let attempts = ProviderAttemptCounter()
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       if attempts.incrementAndGet() == 1 {
-        throw VistaError.ModelError(msg: "completion LLM unavailable: set LLM_ENDPOINT")
+        throw AIModelError.modelError(msg: "completion LLM unavailable: set LLM_ENDPOINT")
       }
       return " next"
     })

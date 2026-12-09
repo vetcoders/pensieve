@@ -245,7 +245,7 @@ isolated_app_verify_embedded_provenance() {
   executable="$(isolated_app_plist_value "$info_plist" CFBundleExecutable)" || return 1
   [[ -n "$executable" && "$executable" != */* ]] || return 1
   main_macho="$bundle/Contents/MacOS/$executable"
-  ffi_macho="$bundle/Contents/Frameworks/libqube_ffi.dylib"
+  ffi_macho="$bundle/Contents/Frameworks/libcodescribe_ffi.dylib"
   [[ -f "$main_macho" && -f "$ffi_macho" ]] || {
     isolated_app_error "bundle is missing a provenance-pinned runtime payload: $bundle"
     return 1
@@ -301,7 +301,6 @@ isolated_app_runtime_input_status() {
     Pensieve/Sources \
     Pensieve/Resources \
     Pensieve/scripts \
-    "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" \
     "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" 2>/dev/null
 }
 

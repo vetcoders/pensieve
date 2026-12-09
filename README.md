@@ -57,8 +57,7 @@ Custom rewrite instructions use a single-line field. Rewrite sends the entire
 selection (or the current paragraph when nothing is selected) in one provider
 request, without input chunking or a context-budget preflight. Selecting a large
 document can exceed provider limits; staged file opening does not prevent this.
-Dictation currently uses the Vista/qube-ffi capture engine; integration of the
-CodeScribe engine remains separate work.
+Dictation uses the bundled Codescribe capture engine.
 
 ## Word and PDF transfer
 

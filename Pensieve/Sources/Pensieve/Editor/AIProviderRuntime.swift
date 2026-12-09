@@ -1,5 +1,16 @@
 import Foundation
 
+enum AIModelError: LocalizedError, Equatable, Sendable {
+  case modelError(msg: String)
+
+  var errorDescription: String? {
+    switch self {
+    case .modelError(let message):
+      return message
+    }
+  }
+}
+
 protocol AITextResponding: Sendable {
   var isConfigured: Bool { get }
   func respond(input: String, instructions: String) async throws -> String
@@ -229,7 +240,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     }
 
     throw lastError
-      ?? VistaError.ModelError(msg: "completion LLM unavailable: endpoint and model are required")
+      ?? AIModelError.modelError(msg: "completion LLM unavailable: endpoint and model are required")
   }
 
   func respond(input: String, instructions: String) async throws -> String {
@@ -252,7 +263,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
       }
     }
     throw lastError
-      ?? VistaError.ModelError(msg: "completion LLM unavailable: endpoint and model are required")
+      ?? AIModelError.modelError(msg: "completion LLM unavailable: endpoint and model are required")
   }
 
   func rewrite(
@@ -299,7 +310,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     }
 
     throw lastError
-      ?? VistaError.ModelError(msg: "completion LLM unavailable: endpoint and model are required")
+      ?? AIModelError.modelError(msg: "completion LLM unavailable: endpoint and model are required")
   }
 
   private func request(
@@ -356,7 +367,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
             previousResponseID: previousResponseID))
       case .anthropicMessages:
         guard let apiKey = resolvedAPIKey else {
-          throw VistaError.ModelError(
+          throw AIModelError.modelError(
             msg: "completion LLM unavailable: Anthropic API key is required")
         }
         request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
@@ -369,10 +380,10 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
               session.acceptedTurns, currentInput: input),
             maxTokens: maxTokens ?? 4096))
       }
-    } catch let error as VistaError {
+    } catch let error as AIModelError {
       throw error
     } catch {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: could not encode the provider request")
     }
 
@@ -385,7 +396,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     } catch let error as URLError where error.code == .cancelled || Task.isCancelled {
       throw CancellationError()
     } catch {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: \(Self.singleLine(error.localizedDescription))")
     }
 
@@ -399,7 +410,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
       {
         throw RuntimeError.invalidContinuation
       }
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: HTTP \(response.statusCode): \(detail)")
     }
 
@@ -408,11 +419,11 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
       case .openAIResponses:
         let decoded = try JSONDecoder().decode(ResponsesResponse.self, from: data)
         if let status = decoded.status, status != "completed" {
-          throw VistaError.ModelError(
+          throw AIModelError.modelError(
             msg: "completion request failed: provider response is \(status)")
         }
         guard let completion = decoded.completionText else {
-          throw VistaError.ModelError(
+          throw AIModelError.modelError(
             msg: "completion response parse failed: response did not contain output text")
         }
         return ProviderResult(text: completion, responseID: decoded.id)
@@ -420,21 +431,21 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
         let decoded = try JSONDecoder().decode(AnthropicResponse.self, from: data)
         let text = decoded.content.compactMap(\.text).joined()
         guard !text.isEmpty else {
-          throw VistaError.ModelError(
+          throw AIModelError.modelError(
             msg: "completion response parse failed: response did not contain text content")
         }
         if decoded.stopReason == "refusal" {
-          throw VistaError.ModelError(
+          throw AIModelError.modelError(
             msg: "completion request failed: provider refused the request")
         }
         // Anthropic msg_* identifiers are response identifiers, not continuation
         // tokens. Messages continuity is always the explicit accepted ledger.
         return ProviderResult(text: text, responseID: nil)
       }
-    } catch let error as VistaError {
+    } catch let error as AIModelError {
       throw error
     } catch {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion response parse failed: \(Self.singleLine(error.localizedDescription))")
     }
   }
@@ -482,7 +493,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
 
     guard (200..<300).contains(response.statusCode) else {
       let detail = Self.providerErrorMessage(from: data)
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: HTTP \(response.statusCode): \(detail)")
     }
 
@@ -490,14 +501,14 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     case .openAIResponses, .xAIResponses:
       let parsed = try OAuthAccountRuntime.parseCodexOrResponsesOutput(from: data)
       guard !parsed.text.isEmpty else {
-        throw VistaError.ModelError(
+        throw AIModelError.modelError(
           msg: "completion response parse failed: response did not contain output text")
       }
       return ProviderResult(text: parsed.text, responseID: nil)
     case .googleGemini:
       let text = try OAuthAccountRuntime.parseGoogleCCAResponse(from: data)
       guard !text.isEmpty else {
-        throw VistaError.ModelError(
+        throw AIModelError.modelError(
           msg: "completion response parse failed: response did not contain output text")
       }
       return ProviderResult(text: text, responseID: nil)
@@ -552,7 +563,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     } catch let error as URLError where error.code == .cancelled || Task.isCancelled {
       throw CancellationError()
     } catch {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: \(Self.singleLine(error.localizedDescription))")
     }
   }
@@ -574,10 +585,10 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
       throw CancellationError()
     } catch let error as URLError where error.code == .cancelled || Task.isCancelled {
       throw CancellationError()
-    } catch let error as VistaError {
+    } catch let error as AIModelError {
       throw error
     } catch {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: \(Self.singleLine(error.localizedDescription))")
     }
   }
@@ -628,7 +639,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     }
 
     var explicitCandidate: Configuration?
-    var explicitError: VistaError?
+    var explicitError: AIModelError?
     let rawEndpoint = firstNonEmptyValue(for: ProviderSettings.endpointEnvironmentKeys)
     let rawModel = firstNonEmptyValue(for: ProviderSettings.modelEnvironmentKeys)
     if let rawEndpoint, let rawModel {
@@ -645,7 +656,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
           model: rawModel,
           auth: .lazyKeychainOrEnv(shape: shape))
       } else {
-        explicitError = VistaError.ModelError(
+        explicitError = AIModelError.modelError(
           msg: "completion LLM unavailable: endpoint is invalid")
       }
     }
@@ -738,7 +749,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
       if let explicitError {
         throw explicitError
       }
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion LLM unavailable: endpoint and model are required")
     }
     return chain
@@ -787,7 +798,8 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
         selection: context.text,
         customInstruction: intent.customInstruction))
     guard let value = String(data: data, encoding: .utf8) else {
-      throw VistaError.ModelError(msg: "completion request failed: could not encode rewrite input")
+      throw AIModelError.modelError(
+        msg: "completion request failed: could not encode rewrite input")
     }
     return value
   }

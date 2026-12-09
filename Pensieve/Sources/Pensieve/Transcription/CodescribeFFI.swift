@@ -2,27 +2,26 @@ import CodescribeBridge
 import Foundation
 import Synchronization
 
-/// Engine-neutral dictation callbacks. This is the seam `TranscriptionService`
-/// conforms to; it replaces the Vista-specific `VistaEventListener` on the
-/// dictation path. The status signal type stays `VistaStatusSignal` because the
-/// HUD panel binds to that published shape.
+enum DictationStatusSignal: Equatable, Sendable {
+  case thinking
+  case error
+}
+
+/// Engine-neutral callbacks consumed by `TranscriptionService`.
 protocol DictationEventListener: AnyObject, Sendable {
   func onTranscriptionPreview(text: String)
   func onTranscriptionFinal(text: String, language: String)
-  func onStatusChanged(signal: VistaStatusSignal)
+  func onStatusChanged(signal: DictationStatusSignal)
   func onError(msg: String)
 }
 
-/// The slice of engine behaviour dictation actually uses. Kept synchronous on
-/// purpose: `TranscriptionService.stopRecording()` is a main-actor UI action,
-/// and the codescribe FFI futures are bridged inside `CodescribeSTTEngine`
-/// rather than pushing async up into the panel contract.
+/// Capture and model operations suspend while the engine does its work.
 protocol DictationEngine: AnyObject, Sendable {
   func isRecording() -> Bool
   func isModelLoaded() -> Bool
-  func initModel() throws
-  func startRecording(language: String?) throws
-  func stopRecording() throws -> String
+  func initModel() async throws
+  func startRecording(language: String?) async throws
+  func stopRecording() async throws -> String
   func setEventListener(listener: DictationEventListener)
   func removeEventListener()
   func isFormattingAvailable() -> Bool
@@ -85,28 +84,22 @@ final class CodescribeSTTEngine: DictationEngine, @unchecked Sendable {
     state.withLock { $0.prepared }
   }
 
-  func initModel() throws {
+  func initModel() async throws {
     // `prewarmRecording` front-loads the shared recorder/model setup without
     // opening a capture stream — the codescribe counterpart of a model load.
-    try Self.blockingAwait { [hotkeys] in
-      try await hotkeys.prewarmRecording()
-    }
+    try await hotkeys.prewarmRecording()
     state.withLock { $0.prepared = true }
   }
 
-  func startRecording(language: String?) throws {
+  func startRecording(language: String?) async throws {
     // Recognition language is codescribe-settings-owned; the FFI start takes
     // no per-take language in this cut.
-    try Self.blockingAwait { [hotkeys] in
-      try await hotkeys.startRecording()
-    }
+    try await hotkeys.startRecording()
     state.withLock { $0.recording = true }
   }
 
-  func stopRecording() throws -> String {
-    try Self.blockingAwait { [hotkeys] in
-      try await hotkeys.stopRecording()
-    }
+  func stopRecording() async throws -> String {
+    try await hotkeys.stopRecording()
     state.withLock { $0.recording = false }
     return ""
   }
@@ -133,27 +126,6 @@ final class CodescribeSTTEngine: DictationEngine, @unchecked Sendable {
     throw DictationEngineError.formattingUnavailable
   }
 
-  /// Runs one async FFI call to completion on the cooperative pool while the
-  /// caller blocks. Callers are the service's detached prepare task and the
-  /// main-actor stop action; the Rust future never needs the blocked thread.
-  private static func blockingAwait<T: Sendable>(
-    _ operation: @escaping @Sendable () async throws -> T
-  ) throws -> T {
-    let semaphore = DispatchSemaphore(value: 0)
-    let outcome = Mutex<Result<T, Error>?>(nil)
-    Task.detached {
-      let result: Result<T, Error>
-      do {
-        result = .success(try await operation())
-      } catch {
-        result = .failure(error)
-      }
-      outcome.withLock { $0 = result }
-      semaphore.signal()
-    }
-    semaphore.wait()
-    return try outcome.withLock { $0! }.get()
-  }
 }
 
 /// Forwards the codescribe reducer projections onto the engine-neutral

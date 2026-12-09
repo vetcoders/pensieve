@@ -142,7 +142,7 @@ pensieve_install_receipt() {
     done
     /usr/bin/shasum -a 256 \
         "$bundle/Contents/MacOS/Pensieve" \
-        "$bundle/Contents/Frameworks/libqube_ffi.dylib" || return 1
+        "$bundle/Contents/Frameworks/libcodescribe_ffi.dylib" || return 1
 }
 
 pensieve_install_built_app() (

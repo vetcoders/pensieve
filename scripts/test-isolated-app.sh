@@ -477,9 +477,9 @@ make_source_fixture() {
   printf '%s\n' 'int main(void) { return 0; }' \
     | /usr/bin/clang -x c -o "$SOURCE_APP/Contents/MacOS/Pensieve" - \
     || fail "could not compile the synthetic Mach-O fixture"
-  printf '%s\n' 'int qube_fixture(void) { return 1; }' \
+  printf '%s\n' 'int codescribe_fixture(void) { return 1; }' \
     | /usr/bin/clang -dynamiclib -x c \
-      -o "$SOURCE_APP/Contents/Frameworks/libqube_ffi.dylib" - \
+      -o "$SOURCE_APP/Contents/Frameworks/libcodescribe_ffi.dylib" - \
     || fail "could not compile the synthetic FFI fixture"
   /usr/bin/plutil -create xml1 -- "$plist"
   /usr/bin/plutil -insert CFBundlePackageType -string APPL -- "$plist"
@@ -506,14 +506,14 @@ sign_source_fixture() {
     "$SOURCE_APP/Contents/MacOS/Pensieve" >/dev/null 2>&1 \
     || fail "could not sign the main source fixture"
   /usr/bin/codesign --force --sign "$identity" --timestamp=none --options runtime \
-    "$SOURCE_APP/Contents/Frameworks/libqube_ffi.dylib" >/dev/null 2>&1 \
+    "$SOURCE_APP/Contents/Frameworks/libcodescribe_ffi.dylib" >/dev/null 2>&1 \
     || fail "could not sign the source FFI fixture"
   input_digest="$(build_provenance_runtime_input_digest "$PROVENANCE_REPO" release)" \
     || fail "could not refresh the synthetic runtime digest"
   main_digest="$(build_provenance_normalized_macho_digest \
     "$SOURCE_APP/Contents/MacOS/Pensieve")" || fail "could not rehash the main fixture"
   ffi_digest="$(build_provenance_normalized_macho_digest \
-    "$SOURCE_APP/Contents/Frameworks/libqube_ffi.dylib")" \
+    "$SOURCE_APP/Contents/Frameworks/libcodescribe_ffi.dylib")" \
     || fail "could not rehash the FFI fixture"
   embedded_manifest="$(build_provenance_bundle_manifest_path "$SOURCE_APP")"
   build_provenance_write_manifest \
@@ -1168,7 +1168,6 @@ run_certless_cleanup_tests() {
   "$PROVENANCE_REPO/Pensieve/Sources" \
   "$PROVENANCE_REPO/Pensieve/Resources" \
   "$PROVENANCE_REPO/Pensieve/scripts" \
-  "$PROVENANCE_REPO/Pensieve/Vendor/qube-ffi/release" \
   "$PROVENANCE_REPO/Pensieve/Vendor/codescribe-ffi/release"
 printf '%s\n' '0.0.0' >"$PROVENANCE_REPO/VERSION"
 cat >"$PROVENANCE_REPO/Pensieve/Package.swift" <<'SWIFT'
@@ -1198,10 +1197,6 @@ printf '%s\n' '# build keychain recipe fixture' \
   >"$PROVENANCE_REPO/scripts/lib/build-keychain.sh"
 printf '%s\n' '# rpath recipe fixture' >"$PROVENANCE_REPO/scripts/lib/rpath-hygiene.sh"
 printf '%s\n' '# landing page recipe fixture' >"$PROVENANCE_REPO/scripts/lib/landing-page.sh"
-printf '%s\n' 'int ffi_input(void) { return 1; }' \
-  | /usr/bin/clang -dynamiclib -x c \
-    -o "$PROVENANCE_REPO/Pensieve/Vendor/qube-ffi/release/libqube_ffi.dylib" - \
-  || fail "could not compile the runtime-input FFI fixture"
 printf '%s\n' 'int codescribe_ffi_input(void) { return 1; }' \
   | /usr/bin/clang -dynamiclib -x c \
     -o "$PROVENANCE_REPO/Pensieve/Vendor/codescribe-ffi/release/libcodescribe_ffi.dylib" - \
@@ -1304,12 +1299,12 @@ SOURCE_ALIAS_PARENT="$FIXTURE_ROOT/source-alias"
 SOURCE_AUXILIARY_DIGEST="$(build_provenance_bundle_auxiliary_digest \
   "$SOURCE_APP" \
   "$SOURCE_APP/Contents/MacOS/Pensieve" \
-  "$SOURCE_APP/Contents/Frameworks/libqube_ffi.dylib")" \
+  "$SOURCE_APP/Contents/Frameworks/libcodescribe_ffi.dylib")" \
   || fail "could not hash the canonical source-bundle spelling"
 ALIAS_AUXILIARY_DIGEST="$(build_provenance_bundle_auxiliary_digest \
   "$SOURCE_ALIAS_PARENT/Pensieve.app" \
   "$SOURCE_ALIAS_PARENT/Pensieve.app/Contents/MacOS/Pensieve" \
-  "$SOURCE_ALIAS_PARENT/Pensieve.app/Contents/Frameworks/libqube_ffi.dylib")" \
+  "$SOURCE_ALIAS_PARENT/Pensieve.app/Contents/Frameworks/libcodescribe_ffi.dylib")" \
   || fail "could not hash the aliased source-bundle spelling"
 [[ "$ALIAS_AUXILIARY_DIGEST" == "$SOURCE_AUXILIARY_DIGEST" ]] \
   || fail "filesystem aliases changed the sealed auxiliary bundle digest"
@@ -1354,6 +1349,19 @@ if isolated_app_verify_embedded_provenance "$WRONG_PAYLOAD_APP" >/dev/null 2>&1;
   fail "copied provenance accepted different executable bytes"
 fi
 pass "copied provenance cannot authenticate a different executable"
+
+WRONG_FFI_APP="$FIXTURE_ROOT/wrong-ffi.app"
+/usr/bin/ditto "$SOURCE_APP" "$WRONG_FFI_APP"
+printf '%s\n' 'int codescribe_fixture(void) { return 9; }' \
+  | /usr/bin/clang -dynamiclib -x c \
+    -o "$WRONG_FFI_APP/Contents/Frameworks/libcodescribe_ffi.dylib" - \
+  || fail "could not replace the copied Codescribe fixture"
+if ffi_verification="$(isolated_app_verify_embedded_provenance "$WRONG_FFI_APP" 2>&1)"; then
+  fail "copied provenance accepted different Codescribe FFI bytes"
+fi
+[[ "$ffi_verification" == *"embedded codescribe-ffi payload does not match the manifest"* ]] \
+  || fail "unexpected error while verifying the substituted Codescribe FFI: $ffi_verification"
+pass "copied provenance cannot authenticate a different Codescribe FFI payload"
 
 NORMALIZED_BEFORE="$(build_provenance_normalized_macho_digest \
   "$SOURCE_APP/Contents/MacOS/Pensieve")"

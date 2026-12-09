@@ -288,7 +288,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       _ = try await backend.complete(
         context: AutocompleteContext(beforeCursor: "prefix", afterCursor: ""), maxTokens: 32)
       XCTFail("expected a typed provider failure")
-    } catch VistaError.ModelError(let message) {
+    } catch AIModelError.modelError(let message) {
       XCTAssertEqual(
         message,
         "completion request failed: HTTP 400: Unsupported parameter: temperature remove it")

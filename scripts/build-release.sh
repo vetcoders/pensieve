@@ -44,7 +44,7 @@
 set -euo pipefail
 
 # The shell that launches this build may carry a finite `ulimit -f` (file-size
-# cap) inherited from its environment. The vendored qube-ffi dylib is ~68 MiB,
+# cap) inherited from its environment. The vendored codescribe-ffi dylib is ~67 MiB,
 # so a 31 MiB cap makes the `cp` into the .app's Frameworks dir die on SIGXFSZ
 # (exit 153, "Filesize limit exceeded") after the whole build otherwise
 # succeeded. Lift it for the build's process tree.
@@ -270,7 +270,7 @@ if (( ! DMG_ONLY )) && [[ "$FFI_PROFILE" != "release" ]]; then
     if (( DO_DMG || DO_NOTARIZE || APPSTORE )); then
         die "Distributable releases require FFI_PROFILE=release; debug FFI is local-only."
     fi
-    warn "FFI_PROFILE=debug — local signed app will contain the debug qube-ffi runtime."
+    warn "FFI_PROFILE=debug — local signed app will contain the debug codescribe-ffi runtime."
 fi
 
 plist_set_string() {
@@ -413,7 +413,6 @@ assert_app_rpath_hygiene() {
     local target
     for target in \
         "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
-        "$APP_BUNDLE/Contents/Frameworks/libqube_ffi.dylib" \
         "$APP_BUNDLE/Contents/Frameworks/libcodescribe_ffi.dylib"
     do
         [[ -f "$target" ]] || continue
@@ -453,7 +452,6 @@ create_release_snapshot() {
         Pensieve/Tests \
         Pensieve/Resources \
         Pensieve/scripts \
-        "Pensieve/Vendor/qube-ffi/$FFI_PROFILE/libqube_ffi.dylib" \
         "Pensieve/Vendor/codescribe-ffi/$FFI_PROFILE/libcodescribe_ffi.dylib" \
         scripts/build-release.sh \
         scripts/lib/bundle-identity.sh \
@@ -485,7 +483,6 @@ create_release_snapshot() {
         "$RELEASE_SNAPSHOT_PKG/Tests" \
         "$RELEASE_SNAPSHOT_PKG/Resources" \
         "$RELEASE_SNAPSHOT_PKG/scripts" \
-        "$RELEASE_SNAPSHOT_PKG/Vendor/qube-ffi/$FFI_PROFILE" \
         "$RELEASE_SNAPSHOT_PKG/Vendor/codescribe-ffi/$FFI_PROFILE" \
         "$RELEASE_SNAPSHOT_PKG/.build/checkouts" \
         || die "Could not make the release snapshot inputs read-only."
@@ -533,11 +530,10 @@ if (( APPSTORE )); then
         die "PENSIEVE_MAS_PROVISIONING_PROFILE points to a missing file: $MAS_PROFILE"
     fi
     log "App Store lane: sandbox entitlements $ENTITLEMENTS"
-    # The pkg embeds Vendor/{qube,codescribe}-ffi/$FFI_PROFILE/ verbatim.
-    # ffi-check pins codescribe-ffi against ../codescribe; qube-ffi is optional.
+    # ffi-check pins the vendored codescribe-ffi against ../codescribe.
     # Warn (not die): local dry-runs must keep working.
     if [[ "$FFI_PROFILE" != "release" ]]; then
-        warn "FFI_PROFILE=$FFI_PROFILE — the pkg will embed the $FFI_PROFILE-profile FFI dylibs."
+        warn "FFI_PROFILE=$FFI_PROFILE — the pkg will embed the $FFI_PROFILE-profile FFI dylib."
         warn "A submittable MAS build needs FFI_PROFILE=release (Pensieve/scripts/build-codescribe-ffi.sh)."
     fi
     CS_PROVENANCE="$PKG_DIR/Vendor/codescribe-ffi/PROVENANCE.txt"
@@ -546,14 +542,6 @@ if (( APPSTORE )); then
         if [[ "$CS_DESCRIBE" == *-dirty ]]; then
             warn "Vendored codescribe-ffi was built from a DIRTY codescribe tree ($CS_DESCRIBE) —"
             warn "its source is untraceable; rebuild from a clean checkout before submitting."
-        fi
-    fi
-    FFI_PROVENANCE="$PKG_DIR/Vendor/qube-ffi/PROVENANCE.txt"
-    if [[ -f "$FFI_PROVENANCE" ]]; then
-        FFI_DESCRIBE="$(awk -F= '$1 == "vista-kernel-describe" { print $2 }' "$FFI_PROVENANCE" 2>/dev/null || true)"
-        if [[ "$FFI_DESCRIBE" == *-dirty ]]; then
-            warn "Vendored qube-ffi was built from a DIRTY vista-kernel tree ($FFI_DESCRIBE) —"
-            warn "its source is untraceable; rebuild from a clean vista-kernel before submitting."
         fi
     fi
 else
@@ -666,7 +654,6 @@ if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
     BUILD_PKG_DIR="$RELEASE_SNAPSHOT_PKG"
     BUILD_INFO_PLIST_SRC="$BUILD_PKG_DIR/Resources/Info.plist"
     BUILD_ICON_SRC="$BUILD_PKG_DIR/Resources/$APP_NAME.icns"
-    BUILD_QUBE_DYLIB_SRC="$BUILD_PKG_DIR/Vendor/qube-ffi/$FFI_PROFILE/libqube_ffi.dylib"
     BUILD_CODESCRIBE_DYLIB_SRC="$BUILD_PKG_DIR/Vendor/codescribe-ffi/$FFI_PROFILE/libcodescribe_ffi.dylib"
     BUILD_ENTITLEMENTS="$RELEASE_SNAPSHOT_ROOT/$ENTITLEMENTS_RELATIVE"
 fi
@@ -789,71 +776,33 @@ ok ".app bundle laid out at $APP_BUNDLE"
 log "Bundle contents:"
 find "$APP_BUNDLE" -maxdepth 3 -print | head -20 | sed 's|'"$APP_BUNDLE"'|  ./|'
 
-# ─── Embed qube-ffi dylib ───────────────────────────────────────────────────
-# The release binary links libqube_ffi.dylib via an ABSOLUTE dev path baked into
-# its load command (the dylib ships from vista-kernel with an absolute install_name
-# and is only ad-hoc signed). An installed hardened-runtime app cannot load it —
-# the dev path is gone and the Team IDs differ — so dyld aborts at launch (build 133
-# crashed exactly here). Embed it in Contents/Frameworks, repoint to @rpath, and
-# re-sign with our identity so it loads from inside the bundle.
-if [[ -f "$BUILD_QUBE_DYLIB_SRC" ]]; then
-    log "Embedding qube-ffi dylib (repoint to @rpath + re-sign)"
-    FRAMEWORKS_DIR="$APP_BUNDLE/Contents/Frameworks"
-    mkdir -p "$FRAMEWORKS_DIR"
-    cp "$BUILD_QUBE_DYLIB_SRC" "$FRAMEWORKS_DIR/libqube_ffi.dylib"
-    chmod u+w "$FRAMEWORKS_DIR/libqube_ffi.dylib"
-    QUBE_OLD_REF="$(otool -L "$APP_BUNDLE/Contents/MacOS/$APP_NAME" | awk '/libqube_ffi\.dylib/{print $1; exit}')"
-    install_name_tool -id "@rpath/libqube_ffi.dylib" "$FRAMEWORKS_DIR/libqube_ffi.dylib"
-    if [[ -n "$QUBE_OLD_REF" ]]; then
-        install_name_tool -change "$QUBE_OLD_REF" "@rpath/libqube_ffi.dylib" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-    fi
-    install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/$APP_NAME" 2>/dev/null || true
+# Embed and sign the only non-system dylib the executable loads.
+[[ -f "$BUILD_CODESCRIBE_DYLIB_SRC" ]] \
+    || die "Missing vendored Codescribe FFI: $BUILD_CODESCRIBE_DYLIB_SRC"
+FRAMEWORKS_DIR="$APP_BUNDLE/Contents/Frameworks"
+EMBEDDED_CODESCRIBE_DYLIB="$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
+APP_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+mkdir -p "$FRAMEWORKS_DIR"
+cp "$BUILD_CODESCRIBE_DYLIB_SRC" "$EMBEDDED_CODESCRIBE_DYLIB"
+chmod u+w "$EMBEDDED_CODESCRIBE_DYLIB"
 
-    [[ -f "$BUILD_CODESCRIBE_DYLIB_SRC" ]] \
-        || die "codescribe-ffi dylib not found at $BUILD_CODESCRIBE_DYLIB_SRC — the app links libcodescribe_ffi.dylib unconditionally. Vendor it under Pensieve/Vendor/codescribe-ffi/$FFI_PROFILE/ and re-run."
-    log "Embedding codescribe-ffi dylib (repoint to @rpath + re-sign)"
-    cp "$BUILD_CODESCRIBE_DYLIB_SRC" "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-    chmod u+w "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-    CODESCRIBE_OLD_REF="$(otool -L "$APP_BUNDLE/Contents/MacOS/$APP_NAME" | awk '/libcodescribe_ffi\.dylib/{print $1; exit}')"
-    install_name_tool -id "@rpath/libcodescribe_ffi.dylib" "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-    if [[ -n "$CODESCRIBE_OLD_REF" ]]; then
-        install_name_tool -change "$CODESCRIBE_OLD_REF" "@rpath/libcodescribe_ffi.dylib" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-    fi
-
-    # …and drop the absolute ones the link step left behind. Package.swift passes
-    # `-Xlinker -rpath -Xlinker <packageRoot>/Vendor/qube-ffi/<profile>` so a bare
-    # `swift build` can find the vendored dylib, and the toolchain adds absolute
-    # search paths of its own. Both survive into the shipped binary, and dyld
-    # searches them BEFORE the @executable_path entry appended just above — so on
-    # any machine that happens to have the builder's Vendor path,
-    # @rpath/libqube_ffi.dylib resolves outside the bundle, to a copy the bundle
-    # signature does not cover. They also publish the builder's home directory in
-    # a downloadable artifact. Nothing here needs them: @rpath/libqube_ffi.dylib
-    # is the only @rpath consumer, and every system/Swift dylib is linked by
-    # absolute install name, which dyld resolves without consulting LC_RPATH.
-    #
-    # ORDER MATTERS: install_name_tool invalidates a code signature, so this must
-    # run before every sign_code call below (the dylib's included).
-    log "Stripping absolute LC_RPATH entries"
-    rpath_strip_absolute "$FRAMEWORKS_DIR/libqube_ffi.dylib" \
-        || die "Could not strip absolute LC_RPATH entries from the embedded qube-ffi dylib."
-    rpath_strip_absolute "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib" \
-        || die "Could not strip absolute LC_RPATH entries from the embedded codescribe-ffi dylib."
-    rpath_strip_absolute "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
-        || die "Could not strip absolute LC_RPATH entries from $APP_NAME."
-    assert_app_rpath_hygiene "Absolute LC_RPATH entries survived the strip — refusing to sign a bundle
-       that can load its dylib from outside itself and leaks the builder's paths.
-       Inspect with: otool -l '$APP_BUNDLE/Contents/MacOS/$APP_NAME' | grep -A2 LC_RPATH"
-    ok "LC_RPATH: loader-relative only"
-
-    # Same identity (= same Team ID) as the main executable: the sandbox's
-    # library validation refuses dylibs signed by another team.
-    sign_code "$FRAMEWORKS_DIR/libqube_ffi.dylib"
-    sign_code "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-    ok "qube-ffi + codescribe-ffi embedded → @rpath, re-signed with $SIGNING_IDENTITY"
-else
-    die "qube-ffi dylib not found at $BUILD_QUBE_DYLIB_SRC — the app binary links libqube_ffi.dylib unconditionally, so a bundle without it aborts in dyld at launch. Run Pensieve/scripts/build-ffi.sh to produce it, then re-run this script."
+CODESCRIBE_OLD_REF="$(otool -L "$APP_EXECUTABLE" | awk '/libcodescribe_ffi\.dylib/{print $1; exit}')"
+[[ -n "$CODESCRIBE_OLD_REF" ]] || die "$APP_NAME does not link the expected Codescribe FFI."
+install_name_tool -id "@rpath/libcodescribe_ffi.dylib" "$EMBEDDED_CODESCRIBE_DYLIB"
+if [[ "$CODESCRIBE_OLD_REF" != "@rpath/libcodescribe_ffi.dylib" ]]; then
+    install_name_tool -change "$CODESCRIBE_OLD_REF" "@rpath/libcodescribe_ffi.dylib" "$APP_EXECUTABLE"
 fi
+install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_EXECUTABLE" 2>/dev/null || true
+
+# Strip build-time lookup paths before signing. Dyld must resolve the library
+# through the bundle on a machine that also has a checkout of this repository.
+rpath_strip_absolute "$EMBEDDED_CODESCRIBE_DYLIB" \
+    || die "Could not strip absolute LC_RPATH entries from the embedded codescribe-ffi dylib."
+rpath_strip_absolute "$APP_EXECUTABLE" \
+    || die "Could not strip absolute LC_RPATH entries from $APP_NAME."
+assert_app_rpath_hygiene "The app cannot prove bundle-local dylib resolution."
+sign_code "$EMBEDDED_CODESCRIBE_DYLIB"
+ok "codescribe-ffi embedded and re-signed with $SIGNING_IDENTITY"
 
 # ─── Sign ─────────────────────────────────────────────────────────────────
 if (( APPSTORE )); then
@@ -905,8 +854,8 @@ MAIN_PAYLOAD_DIGEST="$(
     build_provenance_normalized_macho_digest "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 )" || die "Could not fingerprint the normalized $APP_NAME executable payload."
 FFI_PAYLOAD_DIGEST="$(
-    build_provenance_normalized_macho_digest "$APP_BUNDLE/Contents/Frameworks/libqube_ffi.dylib"
-)" || die "Could not fingerprint the normalized qube-ffi payload."
+    build_provenance_normalized_macho_digest "$EMBEDDED_CODESCRIBE_DYLIB"
+)" || die "Could not fingerprint the normalized codescribe-ffi payload."
 
 build_provenance_write_manifest \
     "$PROVENANCE_MANIFEST" \
@@ -928,7 +877,7 @@ build_provenance_verify_manifest \
     "$BUILD_CONFIGURATION" \
     "$BUILD_ARCHITECTURE" \
     "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
-    "$APP_BUNDLE/Contents/Frameworks/libqube_ffi.dylib" \
+    "$EMBEDDED_CODESCRIBE_DYLIB" \
     || die "The just-written build provenance manifest does not verify."
 ok "Build provenance sealed input + normalized payload identities"
 

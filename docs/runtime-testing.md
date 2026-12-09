@@ -64,7 +64,7 @@ Every smoke lane also fails closed on source provenance. A release build seals
 `PensieveBuildProvenance.plist` inside the signed bundle. It binds the full Git
 commit to a deterministic digest of every runtime-producing source and release
 recipe input, plus canonical runtime-payload SHA-256 identities for the main
-executable and embedded `qube-ffi` payload. The payload canonicalization removes
+executable and embedded `codescribe-ffi` payload. The payload canonicalization removes
 the code-signature blob and non-runtime debug/linkedit bookkeeping; this makes
 the identity stable across Developer ID and smoke-only re-signing without
 ignoring code, data, exports, relocations, or dylib load commands. Staging
@@ -80,9 +80,10 @@ input digest must equal the current runtime inputs, and those inputs must be
 clean. A clean profile running stale or substituted code is not a fresh smoke.
 Historical-bundle and dirty-source experiments require separate, lane-specific
 opt-ins. A historical artifact is accepted only when its sealed runtime digest
-can be reproduced independently from that exact commit; a dirty historical
-artifact is always rejected. The dirty override applies only to an artifact
-labelled with the current `HEAD`, and only when the current compiler-visible
+can be reproduced independently from that exact commit using the current
+provenance schema. Use the matching checkout and harness for a schema v2
+artifact. A dirty historical artifact is always rejected. The dirty override
+applies only to an artifact labelled with the current `HEAD`, and only when the current compiler-visible
 bytes still match its sealed digest. Neither override can bypass the
 Apple-anchored Developer ID policy, exact Team identity, canonical product
 shape, release configuration, architecture, FFI profile, entitlements,

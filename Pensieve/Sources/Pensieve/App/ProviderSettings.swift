@@ -532,8 +532,7 @@ final class ProviderSettings: ObservableObject {
     return host == "localhost" || host == "127.0.0.1" || host == "::1"
   }
 
-  /// Canonicalizes every UI-managed OpenAI-compatible endpoint onto the only
-  /// request shape vista-kernel can safely emit today: OpenAI Responses.
+  /// Canonicalizes UI-managed OpenAI-compatible endpoints to OpenAI Responses.
   nonisolated static func normalizeOpenAIResponsesEndpoint(_ endpoint: String) -> String {
     var base = endpoint.trimmingCharacters(
       in: .whitespacesAndNewlines.union(.init(charactersIn: "/")))

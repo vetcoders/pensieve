@@ -104,12 +104,12 @@ final class TranscriptionAccumulationTests: XCTestCase {
     XCTAssertEqual(service.rendered, "alpha beta gamma")
   }
 
-  func testStopRecordingCommitsTheEngineFinalEvenWithoutAFinalCallback() throws {
+  func testStopRecordingCommitsTheEngineFinalEvenWithoutAFinalCallback() async throws {
     let engine = FakeDictationEngine(stopRecordingHandler: { "confirmed final words" })
     let service = TranscriptionService(engine: engine, cadenceCommitNanoseconds: 0)
 
     service.receivePreview("draft words")
-    let stoppedText = try service.stopRecording()
+    let stoppedText = try await service.stopRecording()
 
     XCTAssertEqual(stoppedText, "confirmed final words")
     XCTAssertEqual(service.committed, "confirmed final words")
@@ -117,17 +117,49 @@ final class TranscriptionAccumulationTests: XCTestCase {
     XCTAssertEqual(service.rendered, "confirmed final words")
   }
 
-  func testStopRecordingDoesNotDuplicateFinalAlreadyDeliveredByCallback() throws {
+  func testStopRecordingDoesNotDuplicateFinalAlreadyDeliveredByCallback() async throws {
     let engine = FakeDictationEngine(stopRecordingHandler: { "confirmed final words" })
     let service = TranscriptionService(engine: engine, cadenceCommitNanoseconds: 0)
     service.receiveFinal("confirmed final words", language: "en")
 
-    let stoppedText = try service.stopRecording()
+    let stoppedText = try await service.stopRecording()
 
     XCTAssertEqual(stoppedText, "confirmed final words")
     XCTAssertEqual(service.committed, "confirmed final words")
     XCTAssertEqual(service.preview, "")
     XCTAssertEqual(service.rendered, "confirmed final words")
+  }
+
+  func testSuspendedStopKeepsMainActorResponsiveAndRejectsOverlappingCapture() async throws {
+    let stopEntered = expectation(description: "engine stop entered")
+    let (release, continuation) = AsyncStream<Void>.makeStream()
+    let events = LockedStringLog()
+    let engine = FakeDictationEngine(
+      startRecordingHandler: { _ in events.append("start") },
+      stopRecordingHandler: {
+        events.append("stop")
+        if events.values == ["stop"] {
+          stopEntered.fulfill()
+          for await _ in release {}
+        }
+        return "confirmed words"
+      }
+    )
+    let service = TranscriptionService(engine: engine, cadenceCommitNanoseconds: 0)
+    let stop = Task { try await service.stopRecording() }
+    await fulfillment(of: [stopEntered], timeout: 2)
+
+    XCTAssertTrue(service.isStoppingRecording)
+    service.receivePreview("live words")
+    XCTAssertEqual(service.rendered, "live words")
+    service.startRecording()
+    _ = try await service.stopRecording()
+    XCTAssertEqual(events.values, ["stop"])
+
+    continuation.finish()
+    _ = try await stop.value
+    XCTAssertFalse(service.isStoppingRecording)
+    XCTAssertEqual(service.rendered, "confirmed words")
   }
 
   @MainActor
@@ -351,13 +383,13 @@ final class TranscriptionAccumulationTests: XCTestCase {
   @MainActor
   func testTeardownDuringPreparationNeverStartsRecording() async {
     let modelLoadStarted = expectation(description: "model load entered")
-    let releaseModelLoad = DispatchSemaphore(value: 0)
+    let (releaseModelLoad, continuation) = AsyncStream<Void>.makeStream()
     let recordingStarted = LockedFlag()
     let engine = FakeDictationEngine(
       modelLoaded: false,
       initModelHandler: {
         modelLoadStarted.fulfill()
-        releaseModelLoad.wait()
+        for await _ in releaseModelLoad {}
       },
       startRecordingHandler: { _ in recordingStarted.set() }
     )
@@ -370,7 +402,7 @@ final class TranscriptionAccumulationTests: XCTestCase {
     // Tear the owner down while the detached model load is still running;
     // deinit cancels the preparation, which must reach the detached task.
     service = nil
-    releaseModelLoad.signal()
+    continuation.finish()
 
     // Give the detached task time to run past the cancellation check.
     try? await Task.sleep(nanoseconds: 300_000_000)
@@ -382,13 +414,13 @@ final class TranscriptionAccumulationTests: XCTestCase {
   @MainActor
   func testCancelPreparationLeavesPreparingAndNeverStartsRecording() async {
     let modelLoadStarted = expectation(description: "model load entered")
-    let releaseModelLoad = DispatchSemaphore(value: 0)
+    let (releaseModelLoad, continuation) = AsyncStream<Void>.makeStream()
     let recordingStarted = LockedFlag()
     let engine = FakeDictationEngine(
       modelLoaded: false,
       initModelHandler: {
         modelLoadStarted.fulfill()
-        releaseModelLoad.wait()
+        for await _ in releaseModelLoad {}
       },
       startRecordingHandler: { _ in recordingStarted.set() }
     )
@@ -401,7 +433,7 @@ final class TranscriptionAccumulationTests: XCTestCase {
     XCTAssertFalse(
       service.isPreparingRecording,
       "cancel must leave the Preparing state immediately")
-    releaseModelLoad.signal()
+    continuation.finish()
 
     try? await Task.sleep(nanoseconds: 300_000_000)
     XCTAssertFalse(
@@ -431,7 +463,7 @@ final class TranscriptionAccumulationTests: XCTestCase {
     XCTAssertFalse(service.isPreparingRecording)
   }
 
-  func testFormatCompositionUsesVistaEngineFormatterWhenAvailable() async {
+  func testFormatCompositionUsesEngineFormatterWhenAvailable() async {
     let engine = FakeDictationEngine(
       formattingAvailable: true,
       formattingHandler: { text, assistive in

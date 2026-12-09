@@ -2,15 +2,14 @@ import Foundation
 
 @testable import Pensieve
 
-/// Dictation-only test double. Autocomplete keeps `MockVistaAutocompleteEngine`
-/// on the Vista completion path; this cut must not extend that mock.
+/// Dictation-only test double.
 final class FakeDictationEngine: DictationEngine, @unchecked Sendable {
   typealias FormattingHandler = @Sendable (String, Bool) async throws -> String
-  typealias InitModelHandler = @Sendable () throws -> Void
+  typealias InitModelHandler = @Sendable () async throws -> Void
   typealias IsRecordingHandler = @Sendable () -> Bool
   typealias RemoveEventListenerHandler = @Sendable () -> Void
-  typealias StartRecordingHandler = @Sendable (String?) throws -> Void
-  typealias StopRecordingHandler = @Sendable () throws -> String
+  typealias StartRecordingHandler = @Sendable (String?) async throws -> Void
+  typealias StopRecordingHandler = @Sendable () async throws -> String
 
   private let formattingAvailable: Bool
   private let formattingHandler: FormattingHandler
@@ -43,9 +42,9 @@ final class FakeDictationEngine: DictationEngine, @unchecked Sendable {
 
   func isRecording() -> Bool { isRecordingHandler() }
   func isModelLoaded() -> Bool { modelLoaded }
-  func initModel() throws { try initModelHandler() }
-  func startRecording(language: String?) throws { try startRecordingHandler(language) }
-  func stopRecording() throws -> String { try stopRecordingHandler() }
+  func initModel() async throws { try await initModelHandler() }
+  func startRecording(language: String?) async throws { try await startRecordingHandler(language) }
+  func stopRecording() async throws -> String { try await stopRecordingHandler() }
   func setEventListener(listener: DictationEventListener) {}
   func removeEventListener() { removeEventListenerHandler() }
   func isFormattingAvailable() -> Bool { formattingAvailable }

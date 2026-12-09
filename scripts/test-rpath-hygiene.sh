@@ -39,7 +39,7 @@ trap cleanup EXIT
 
 # Deliberately synthetic builder paths: they must not resemble any real checkout
 # on the machine running the suite, or a stale rpath could pass by accident.
-ABS_VENDOR="/Users/fixture-builder/checkout/Pensieve/Vendor/qube-ffi/release"
+ABS_VENDOR="/Users/fixture-builder/checkout/Pensieve/Vendor/codescribe-ffi/release"
 ABS_TOOLCHAIN="/Fixtures/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-9.9/macosx"
 # A space in an rpath is the shape that breaks naive `awk '{print $2}'` parsing.
 ABS_SPACED="/Users/fixture builder/Vendor with space"
@@ -166,7 +166,7 @@ assert_eq "a binary whose rpaths were ALL absolute ends up with none" \
 
 # ── Resolvability after the strip ─────────────────────────────────────────
 # A binary that links @rpath/libfixture.dylib, mirroring how the app links
-# @rpath/libqube_ffi.dylib after the release script repoints it.
+# @rpath/libcodescribe_ffi.dylib after the release script repoints it.
 FRAMEWORKS="$FIXTURE_ROOT/Frameworks"
 mkdir -p "$FRAMEWORKS"
 printf 'int fixture_symbol(void) { return 7; }\n' >"$FIXTURE_ROOT/libfixture.c"

@@ -26,7 +26,7 @@ final class AutocompleteControllerTests: XCTestCase {
   }
 
   func testTypingPauseYieldsSuggestion() async {
-    let engine = MockVistaAutocompleteEngine(completionHandler: { prefix, maxTokens in
+    let engine = StubAutocompleteBackend(completionHandler: { prefix, maxTokens in
       XCTAssertEqual(prefix, "hello")
       XCTAssertEqual(maxTokens, 32)
       return " world"
@@ -45,7 +45,7 @@ final class AutocompleteControllerTests: XCTestCase {
   }
 
   func testNewKeystrokeSuppressesPriorCompletion() async {
-    let engine = MockVistaAutocompleteEngine(completionHandler: { prefix, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { prefix, _ in
       if prefix == "alpha" {
         await nonCancellableSleep(nanoseconds: 150_000_000)
         return " stale"
@@ -70,7 +70,7 @@ final class AutocompleteControllerTests: XCTestCase {
     let staleTaskStarted = expectation(description: "stale completion task started")
     let staleTaskObservedCancellation = expectation(
       description: "stale completion task observed cancellation")
-    let engine = MockVistaAutocompleteEngine(completionHandler: { prefix, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { prefix, _ in
       if prefix == "alpha" {
         staleTaskStarted.fulfill()
         await staleTaskGate.wait()
@@ -111,7 +111,7 @@ final class AutocompleteControllerTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: root) }
     let store = DocumentAISessionStore(fileURL: root.appendingPathComponent("sessions.json"))
     let controller = AutocompleteController(
-      engine: MockVistaAutocompleteEngine(completionHandler: { _, _ in " world" }),
+      engine: StubAutocompleteBackend(completionHandler: { _, _ in " world" }),
       debounceNanoseconds: 1,
       sessionStore: store)
     let surface = MarkdownEditorSurface(
@@ -139,7 +139,7 @@ final class AutocompleteControllerTests: XCTestCase {
       fileURL: FileManager.default.temporaryDirectory
         .appendingPathComponent("dismissed-\(UUID().uuidString).json"))
     let controller = AutocompleteController(
-      engine: MockVistaAutocompleteEngine(completionHandler: { _, _ in " world" }),
+      engine: StubAutocompleteBackend(completionHandler: { _, _ in " world" }),
       debounceNanoseconds: 1,
       sessionStore: store)
     controller.configureDocument(id: "doc-dismiss")
@@ -168,7 +168,7 @@ final class AutocompleteControllerTests: XCTestCase {
         acceptedTurns: [AcceptedAITurn(input: "hello", output: " world")],
         continuation: .openAI(previousResponseID: "resp-committed")))
     let controller = AutocompleteController(
-      engine: MockVistaAutocompleteEngine(), debounceNanoseconds: 1, sessionStore: store)
+      engine: StubAutocompleteBackend(), debounceNanoseconds: 1, sessionStore: store)
     let surface = MarkdownEditorSurface(
       text: "hello world",
       fontSize: 14,
@@ -211,7 +211,7 @@ final class AutocompleteControllerTests: XCTestCase {
         acceptedTurns: [AcceptedAITurn(input: "hello", output: " world")],
         continuation: .openAI(previousResponseID: "resp-committed")))
     let controller = AutocompleteController(
-      engine: MockVistaAutocompleteEngine(), debounceNanoseconds: 1, sessionStore: store)
+      engine: StubAutocompleteBackend(), debounceNanoseconds: 1, sessionStore: store)
     let surface = MarkdownEditorSurface(
       text: "hello world",
       fontSize: 14,
@@ -262,7 +262,7 @@ final class AutocompleteControllerTests: XCTestCase {
         acceptedTurns: [AcceptedAITurn(input: "hello", output: " world")],
         continuation: .openAI(previousResponseID: "resp-committed")))
     let controller = AutocompleteController(
-      engine: MockVistaAutocompleteEngine(), debounceNanoseconds: 1, sessionStore: store)
+      engine: StubAutocompleteBackend(), debounceNanoseconds: 1, sessionStore: store)
     let surface = MarkdownEditorSurface(
       text: "hello world",
       fontSize: 14,
@@ -492,33 +492,12 @@ final class AutocompleteControllerTests: XCTestCase {
     XCTAssertEqual(controller.lastError, AutocompleteController.engineUnavailableMessage)
   }
 
-  func testCompletionPathNeverTouchesSttModelInit() async {
-    // complete() is an HTTP call to the LLM endpoint; initModel() loads the
-    // whisper STT model. The completion path must not couple to STT: with the
-    // model "not loaded", a suggestion must still arrive and init must never run.
-    let engine = MockVistaAutocompleteEngine(
-      completionHandler: { _, _ in " suggestion" },
-      modelLoaded: false,
-      initModelHandler: {
-        XCTFail("completion path must not init the STT model")
-      })
-    let controller = AutocompleteController(engine: engine, debounceNanoseconds: 1)
-
-    controller.textDidChange(prefix: "hello")
-    for _ in 0..<200 where controller.suggestion == nil {
-      try? await Task.sleep(nanoseconds: 10_000_000)
-    }
-
-    XCTAssertEqual(controller.suggestion, " suggestion")
-    XCTAssertNil(controller.lastError)
-  }
-
   func testEngineFactoryIsInvokedLazilyAndOnce() async {
     let factoryCalls = AttemptCounter()
     let controller = AutocompleteController(
-      engineFactory: {
+      completionFactory: {
         factoryCalls.increment()
-        return MockVistaAutocompleteEngine(completionHandler: { _, _ in " world" })
+        return StubAutocompleteBackend(completionHandler: { _, _ in " world" })
       },
       debounceNanoseconds: 10_000_000)
 
@@ -537,18 +516,17 @@ final class AutocompleteControllerTests: XCTestCase {
   func testProductionDefaultSurfaceHasEngineSource() {
     // Guards the EditorView wiring: the default MarkdownEditorSurface (the
     // production path through EditorRepresentable.makeNSView) must own a
-    // controller with a real engine source. The factory is lazy, so this
-    // never constructs a VistaEngine.
+    // controller with a configured backend factory.
     let surface = MarkdownEditorSurface(text: "hello", fontSize: 14)
     XCTAssertTrue(surface.autocompleteController.hasEngineSource)
   }
 
   func testTypedUnavailableLatchesAcrossKeystrokes() async {
     let attempts = AttemptCounter()
-    let unavailable = VistaError.ModelError(
+    let unavailable = AIModelError.modelError(
       msg: "completion LLM unavailable: set LLM_ENDPOINT, LLM_ASSISTIVE_ENDPOINT, "
         + "or LLM_FORMATTING_ENDPOINT")
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       attempts.increment()
       throw unavailable
     })
@@ -576,9 +554,9 @@ final class AutocompleteControllerTests: XCTestCase {
 
   func testTransientCompletionErrorDoesNotLatch() async {
     let attempts = AttemptCounter()
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       attempts.increment()
-      throw VistaError.ModelError(msg: "completion request failed: connection reset")
+      throw AIModelError.modelError(msg: "completion request failed: connection reset")
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 10_000_000)
 
@@ -602,9 +580,9 @@ final class AutocompleteControllerTests: XCTestCase {
 
   func testCancelResetsUnavailableLatch() async {
     let attempts = AttemptCounter()
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       attempts.increment()
-      throw VistaError.ModelError(msg: "completion LLM unavailable: set LLM_ENDPOINT")
+      throw AIModelError.modelError(msg: "completion LLM unavailable: set LLM_ENDPOINT")
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 10_000_000)
 
@@ -633,12 +611,12 @@ final class AutocompleteControllerTests: XCTestCase {
   func testCancelIgnoresUnavailableErrorFromCancelledRequest() async {
     let attempts = AttemptCounter()
     let firstRequestStarted = expectation(description: "first request reached the engine")
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       attempts.increment()
       if attempts.value == 1 {
         firstRequestStarted.fulfill()
         await nonCancellableSleep(nanoseconds: 100_000_000)
-        throw VistaError.ModelError(
+        throw AIModelError.modelError(
           msg: "completion LLM unavailable: set LLM_ENDPOINT")
       }
       return " fresh"
@@ -665,7 +643,7 @@ final class AutocompleteControllerTests: XCTestCase {
   func testControllerDeinitCancelsInFlightRequest() async {
     let requestStarted = expectation(description: "request reached the engine")
     let requestCancelled = expectation(description: "deinit cancelled the request")
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       requestStarted.fulfill()
       do {
         try await Task.sleep(nanoseconds: 10_000_000_000)
@@ -690,7 +668,7 @@ final class AutocompleteControllerTests: XCTestCase {
   func testCompositionCancelsInFlightRequestAndSuppressesProviderState() async {
     let attempts = AttemptCounter()
     let firstRequestStarted = expectation(description: "first request reached the engine")
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       attempts.increment()
       if attempts.value == 1 {
         firstRequestStarted.fulfill()
@@ -727,7 +705,7 @@ final class AutocompleteControllerTests: XCTestCase {
       fontSize: 14,
       aiAutocompleteEnabled: true,
       autocompleteController: AutocompleteController(
-        engine: MockVistaAutocompleteEngine(completionHandler: { _, _ in
+        engine: StubAutocompleteBackend(completionHandler: { _, _ in
           attempts.increment()
           return " world"
         }),
@@ -756,7 +734,7 @@ final class AutocompleteControllerTests: XCTestCase {
       fontSize: 14,
       aiAutocompleteEnabled: true,
       autocompleteController: AutocompleteController(
-        engine: MockVistaAutocompleteEngine(completionHandler: { _, _ in
+        engine: StubAutocompleteBackend(completionHandler: { _, _ in
           attempts.increment()
           return " world"
         }),
@@ -787,7 +765,7 @@ final class AutocompleteControllerTests: XCTestCase {
       fontSize: 14,
       aiAutocompleteEnabled: true,
       autocompleteController: AutocompleteController(
-        engine: MockVistaAutocompleteEngine(completionHandler: { _, _ in " world" }),
+        engine: StubAutocompleteBackend(completionHandler: { _, _ in " world" }),
         debounceNanoseconds: 1
       )
     )
@@ -886,7 +864,7 @@ final class AutocompleteControllerTests: XCTestCase {
       fontSize: 14,
       aiAutocompleteEnabled: true,
       autocompleteController: AutocompleteController(
-        engine: MockVistaAutocompleteEngine(completionHandler: { prefix, _ in
+        engine: StubAutocompleteBackend(completionHandler: { prefix, _ in
           capturedLength.record(prefix.utf16.count)
           return " world"
         }),
@@ -964,8 +942,8 @@ final class AutocompleteControllerTests: XCTestCase {
   }
 
   func testUnavailableErrorsUseProviderWordingWithoutKernelDetails() async {
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
-      throw VistaError.ModelError(
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
+      throw AIModelError.modelError(
         msg: "completion LLM unavailable: set LLM_ENDPOINT or LLM_ASSISTIVE_ENDPOINT")
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 1)
@@ -982,8 +960,8 @@ final class AutocompleteControllerTests: XCTestCase {
   }
 
   func testEditorSurfacePublishesAutocompleteFailureToProductStatusSink() async {
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
-      throw VistaError.ModelError(msg: "completion request failed: provider offline")
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
+      throw AIModelError.modelError(msg: "completion request failed: provider offline")
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 1)
     let surface = MarkdownEditorSurface(
@@ -1002,7 +980,7 @@ final class AutocompleteControllerTests: XCTestCase {
   }
 
   func testMultilineCompletionPublishesOnlyFirstLine() async {
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       " world\nnever shown by the single-line ghost"
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 10_000_000)
@@ -1229,7 +1207,7 @@ private func makeSurface(text: String) -> MarkdownEditorSurface {
     asciiSafeTables: false,
     aiAutocompleteEnabled: true,
     autocompleteController: AutocompleteController(
-      engine: MockVistaAutocompleteEngine(),
+      engine: StubAutocompleteBackend(),
       debounceNanoseconds: 1
     )
   )

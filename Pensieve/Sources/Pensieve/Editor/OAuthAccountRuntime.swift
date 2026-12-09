@@ -718,7 +718,7 @@ enum OAuthAccountRuntime {
     timeoutInterval: TimeInterval
   ) throws -> URLRequest {
     guard let url = URL(string: endpoint) else {
-      throw VistaError.ModelError(msg: "completion LLM unavailable: invalid Codex OAuth endpoint")
+      throw AIModelError.modelError(msg: "completion LLM unavailable: invalid Codex OAuth endpoint")
     }
     var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
     request.httpMethod = "POST"
@@ -756,7 +756,7 @@ enum OAuthAccountRuntime {
     timeoutInterval: TimeInterval
   ) throws -> URLRequest {
     guard let url = URL(string: endpoint) else {
-      throw VistaError.ModelError(msg: "completion LLM unavailable: invalid xAI OAuth endpoint")
+      throw AIModelError.modelError(msg: "completion LLM unavailable: invalid xAI OAuth endpoint")
     }
     var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
     request.httpMethod = "POST"
@@ -794,7 +794,8 @@ enum OAuthAccountRuntime {
       fullURLString = "\(base):generateContent"
     }
     guard let url = URL(string: fullURLString) else {
-      throw VistaError.ModelError(msg: "completion LLM unavailable: invalid Google OAuth endpoint")
+      throw AIModelError.modelError(
+        msg: "completion LLM unavailable: invalid Google OAuth endpoint")
     }
 
     let clientID =
@@ -808,7 +809,7 @@ enum OAuthAccountRuntime {
       ?? (antigravity ? OAuthAccountProvider.defaultCCAProjectID : nil)
 
     guard let project, !project.isEmpty else {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: Cloud Code Assist requires a project id")
     }
 
@@ -872,7 +873,7 @@ enum OAuthAccountRuntime {
       return try parseResponsesJSONObject(jsonObject)
     }
     guard let raw = String(data: data, encoding: .utf8) else {
-      throw VistaError.ModelError(msg: "completion response was not valid UTF-8")
+      throw AIModelError.modelError(msg: "completion response was not valid UTF-8")
     }
     var deltas = ""
     var doneText: String?
@@ -940,7 +941,7 @@ enum OAuthAccountRuntime {
     }
 
     if let streamError, deltas.isEmpty, doneText == nil, completedObject == nil {
-      throw VistaError.ModelError(msg: "completion request failed: \(streamError)")
+      throw AIModelError.modelError(msg: "completion request failed: \(streamError)")
     }
     if let completedObject {
       let parsed = try parseResponsesJSONObject(completedObject)
@@ -954,19 +955,20 @@ enum OAuthAccountRuntime {
     guard
       let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
     else {
-      throw VistaError.ModelError(msg: "completion response was not valid JSON")
+      throw AIModelError.modelError(msg: "completion response was not valid JSON")
     }
     let value = (root["response"] as? [String: Any]) ?? root
     if let error = value["error"] as? [String: Any],
       let message = error["message"] as? String
     {
-      throw VistaError.ModelError(msg: "completion request failed: \(message)")
+      throw AIModelError.modelError(msg: "completion request failed: \(message)")
     }
     if let feedback = value["promptFeedback"] as? [String: Any],
       let blockReason = feedback["blockReason"] as? String,
       !blockReason.isEmpty
     {
-      throw VistaError.ModelError(msg: "completion request failed: Google blocked (\(blockReason))")
+      throw AIModelError.modelError(
+        msg: "completion request failed: Google blocked (\(blockReason))")
     }
     guard let candidates = value["candidates"] as? [[String: Any]],
       let first = candidates.first(where: { ($0["index"] as? Int ?? 0) == 0 }) ?? candidates.first,
@@ -996,12 +998,12 @@ enum OAuthAccountRuntime {
       let refreshToken = current.refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines),
       !refreshToken.isEmpty
     else {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: \(provider.rawValue) OAuth token expired")
     }
     let tokenURLString = provider.resolveTokenURL(tokens: current, environment: environment)
     guard let url = URL(string: tokenURLString) else {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: invalid OAuth token refresh URL")
     }
     let clientID = provider.resolveClientID(tokens: current, environment: environment)
@@ -1041,7 +1043,7 @@ enum OAuthAccountRuntime {
 
     let (data, response) = try await sendRequest(request)
     guard (200..<300).contains(response.statusCode) else {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: OAuth refresh HTTP \(response.statusCode)")
     }
     guard
@@ -1050,7 +1052,7 @@ enum OAuthAccountRuntime {
         .trimmingCharacters(in: .whitespacesAndNewlines),
       !newAccess.isEmpty
     else {
-      throw VistaError.ModelError(
+      throw AIModelError.modelError(
         msg: "completion request failed: OAuth refresh response missing access_token")
     }
 
@@ -1089,7 +1091,7 @@ enum OAuthAccountRuntime {
       !status.isEmpty,
       status != "completed"
     {
-      throw VistaError.ModelError(msg: "completion response was \(status)")
+      throw AIModelError.modelError(msg: "completion response was \(status)")
     }
     let responseID = (json["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
     if let output = json["output"] as? [[String: Any]] {

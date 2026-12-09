@@ -21,30 +21,22 @@ final class CodescribeFFIBindingTests: XCTestCase {
     let streaming: any AskAgentStreaming = FakeCodescribeAgent()
     XCTAssertEqual(String(describing: type(of: streaming)), "FakeCodescribeAgent")
     XCTAssertEqual(String(describing: CodescribeSTTEngine.self), "CodescribeSTTEngine")
-    XCTAssertNotEqual(String(describing: CodescribeSTTEngine.self), "VistaEngine")
   }
 
-  func testTranscriptionServiceIsNotAVistaEventListener() {
+  func testTranscriptionServiceImplementsDictationEventListener() {
     let service = TranscriptionService(
       engine: FakeDictationEngine(),
       cadenceCommitNanoseconds: 0)
     let listener: any DictationEventListener = service
     XCTAssertEqual(String(describing: type(of: listener)), "TranscriptionService")
-    XCTAssertFalse(isVistaEventListener(service))
   }
 
-  func testProductionEngineFactoryDefaultIsCodescribeNotVista() {
-    XCTAssertEqual(
-      String(describing: CodescribeSTTEngine.self),
-      "CodescribeSTTEngine")
+  func testInjectedEngineFactorySuppliesTheDictationEngine() {
     let engine = FakeDictationEngine()
     let isolated = TranscriptionService(
       engineFactory: { engine },
       cadenceCommitNanoseconds: 0)
     XCTAssertTrue(isolated.activeEngine() === engine)
-    XCTAssertNotEqual(
-      String(describing: type(of: isolated.activeEngine())),
-      "VistaEngine")
   }
 
   func testCaptureReadyRequiresMicrophoneAndSTTNotProviderOAuth() {
@@ -93,7 +85,7 @@ final class CodescribeFFIBindingTests: XCTestCase {
     XCTAssertTrue(service.isCaptureReady, "flipping OAuth on must not be what enables ready")
   }
 
-  func testFailingSTTFactoryDoesNotConstructVistaEngine() async {
+  func testFailingSTTFactoryReportsErrorWithoutReplacingTheEngine() async {
     let factoryCalls = BindingLockedCounter()
     let failing = FakeDictationEngine(
       modelLoaded: false,
@@ -121,7 +113,6 @@ final class CodescribeFFIBindingTests: XCTestCase {
     XCTAssertFalse(service.isPreparingRecording)
     XCTAssertEqual(factoryCalls.value, 1)
     XCTAssertTrue(service.activeEngine() === failing)
-    XCTAssertNotEqual(String(describing: type(of: service.activeEngine())), "VistaEngine")
   }
 
   func testListenerBridgeForwardsPreviewFinalStatusAndError() {
@@ -177,7 +168,6 @@ final class CodescribeFFIBindingTests: XCTestCase {
     XCTAssertEqual(service.preview, "second utterance extended")
     XCTAssertEqual(service.rendered, "opening thought second utterance extended")
     XCTAssertTrue(service.activeEngine() === engine)
-    XCTAssertNotEqual(String(describing: type(of: service.activeEngine())), "VistaEngine")
   }
 
   private static func projection(text: String, terminal: Bool) -> CsTranscriptProjectionEvent {
@@ -222,14 +212,14 @@ private final class RecordingDictationListener: DictationEventListener, @uncheck
 
   var previews: [String] = []
   var finals: [Final] = []
-  var statuses: [VistaStatusSignal] = []
+  var statuses: [DictationStatusSignal] = []
   var errors: [String] = []
 
   func onTranscriptionPreview(text: String) { previews.append(text) }
   func onTranscriptionFinal(text: String, language: String) {
     finals.append(Final(text: text, language: language))
   }
-  func onStatusChanged(signal: VistaStatusSignal) { statuses.append(signal) }
+  func onStatusChanged(signal: DictationStatusSignal) { statuses.append(signal) }
   func onError(msg: String) { errors.append(msg) }
 }
 
@@ -271,10 +261,6 @@ private final class CollectingAgentListener: CsAgentListener, @unchecked Sendabl
   func onToolResult(name: String, id: String, summary: String, isError: Bool) {}
   func onDone() { finished = true }
   func onError(message: String) {}
-}
-
-private func isVistaEventListener(_ value: Any) -> Bool {
-  value is VistaEventListener
 }
 
 private final class BindingLockedCounter: Sendable {

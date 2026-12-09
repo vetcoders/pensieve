@@ -5,10 +5,9 @@ import Foundation
 import PackageDescription
 
 let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
-let qubeFFIProfile =
+let codescribeFFIProfile =
     ProcessInfo.processInfo.environment["FFI_PROFILE"] == "release" ? "release" : "debug"
-let qubeFFILibraryPath = "\(packageRoot)/Vendor/qube-ffi/\(qubeFFIProfile)"
-let codescribeFFILibraryPath = "\(packageRoot)/Vendor/codescribe-ffi/\(qubeFFIProfile)"
+let codescribeFFILibraryPath = "\(packageRoot)/Vendor/codescribe-ffi/\(codescribeFFIProfile)"
 
 let package = Package(
     name: "Pensieve",
@@ -26,7 +25,6 @@ let package = Package(
         .executableTarget(
             name: "Pensieve",
             dependencies: [
-                "qube_ffiFFI",
                 "CodescribeBridge",
                 .product(name: "Markdown", package: "swift-markdown"),
                 .product(name: "GRDB", package: "GRDB.swift")
@@ -47,10 +45,6 @@ let package = Package(
             ],
             linkerSettings: [
                 .unsafeFlags([
-                    "-L", qubeFFILibraryPath,
-                    "-lqube_ffi",
-                    "-Xlinker", "-rpath",
-                    "-Xlinker", qubeFFILibraryPath,
                     "-L", codescribeFFILibraryPath,
                     "-lcodescribe_ffi",
                     "-Xlinker", "-rpath",
@@ -59,17 +53,11 @@ let package = Package(
             ]
         ),
         .systemLibrary(
-            name: "qube_ffiFFI",
-            path: "Sources/qube_ffiFFI"
-        ),
-        .systemLibrary(
             name: "codescribe_ffiFFI",
             path: "Sources/codescribe_ffiFFI"
         ),
         // Vendored UniFFI bindings for the codescribe engine (hotkeys facade,
-        // transcription listener, agent streaming). Kept in a dedicated module
-        // because two uniffi-generated files in one module redeclare the same
-        // public free functions (startRecording, transcribeFile, ...).
+        // transcription listener, agent streaming).
         .target(
             name: "CodescribeBridge",
             dependencies: ["codescribe_ffiFFI"],

@@ -50,6 +50,7 @@ final class TranscriptionTaflaPanelController: NSObject, NSWindowDelegate {
   /// (TCC microphone AND codescribe STT) and a take is not already live.
   static func recordControlEnabled(for service: TranscriptionService) -> Bool {
     service.isCaptureReady && !service.isRecording && !service.isPreparingRecording
+      && !service.isStoppingRecording
   }
 
   func toggle() {
@@ -240,7 +241,9 @@ private struct TranscriptionTaflaPanelView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .buttonStyle(ThemeControlButtonStyle(tokens: themeManager.skin.tokens))
-        .disabled(service.isRecording || service.isPreparingRecording)
+        .disabled(
+          service.isRecording || service.isPreparingRecording || service.isStoppingRecording
+        )
         .accessibilityLabel("Recognition language")
         .accessibilityIdentifier("pensieve.dictation.language")
       }
@@ -351,7 +354,9 @@ private struct TranscriptionTaflaPanelView: View {
       .buttonStyle(ThemeControlButtonStyle(tokens: themeManager.skin.tokens))
       // Enabled during Preparing too: a slow/hung model load must stay
       // cancellable, otherwise the panel has no control to leave that state.
-      .disabled(!service.isRecording && !service.isPreparingRecording)
+      .disabled(
+        service.isStoppingRecording || (!service.isRecording && !service.isPreparingRecording)
+      )
       .help(service.isPreparingRecording ? "Cancel Preparation" : "Stop Recording")
       .accessibilityIdentifier("pensieve.dictation.stop")
 
@@ -404,6 +409,7 @@ private struct TranscriptionTaflaPanelView: View {
         Label("Clear", systemImage: "arrow.counterclockwise")
       }
       .buttonStyle(ThemeControlButtonStyle(tokens: themeManager.skin.tokens))
+      .disabled(service.isStoppingRecording)
       .help("Reset Transcript")
       .accessibilityIdentifier("pensieve.dictation.reset")
 
@@ -417,7 +423,7 @@ private struct TranscriptionTaflaPanelView: View {
       .buttonStyle(ThemeControlButtonStyle(tokens: themeManager.skin.tokens))
       .disabled(
         !service.hasComposedText || !service.isFormattingAvailable || isFormatting
-          || service.isFormatting
+          || service.isFormatting || service.isStoppingRecording
       )
       .help(formatActionHelp)
       .accessibilityIdentifier("pensieve.dictation.format")
@@ -426,7 +432,7 @@ private struct TranscriptionTaflaPanelView: View {
         Label("Copy", systemImage: "doc.on.doc")
       }
       .buttonStyle(ThemeControlButtonStyle(tokens: themeManager.skin.tokens))
-      .disabled(!service.hasComposedText)
+      .disabled(!service.hasComposedText || service.isStoppingRecording)
       .help("Copy Transcript")
       .accessibilityIdentifier("pensieve.dictation.copy")
 
@@ -438,7 +444,7 @@ private struct TranscriptionTaflaPanelView: View {
           systemImage: routingState.sendTarget.actionSystemImageName)
       }
       .buttonStyle(ThemeControlButtonStyle(tokens: themeManager.skin.tokens, isPrimary: true))
-      .disabled(!service.hasComposedText)
+      .disabled(!service.hasComposedText || service.isStoppingRecording)
       .help(routingState.sendTarget.actionHelp)
       .accessibilityIdentifier("pensieve.dictation.send")
     }
@@ -475,8 +481,14 @@ private struct TranscriptionTaflaPanelView: View {
     if let dispatchStatus = service.dispatchStatus {
       return dispatchStatus
     }
-    let recordingState =
-      service.isPreparingRecording ? "Preparing" : (service.isRecording ? "Recording" : "Idle")
+    let recordingState: String
+    if service.isStoppingRecording {
+      recordingState = "Finishing"
+    } else if service.isPreparingRecording {
+      recordingState = "Preparing"
+    } else {
+      recordingState = service.isRecording ? "Recording" : "Idle"
+    }
     guard let lastStatus = service.lastStatus else { return recordingState }
     return "\(recordingState) - \(lastStatus.label)"
   }
@@ -516,11 +528,13 @@ private struct TranscriptionTaflaPanelView: View {
       controlError = nil
       return
     }
-    do {
-      _ = try service.stopRecording()
-      controlError = nil
-    } catch {
-      controlError = error.localizedDescription
+    Task {
+      do {
+        _ = try await service.stopRecording()
+        controlError = nil
+      } catch {
+        controlError = error.localizedDescription
+      }
     }
   }
 
@@ -555,7 +569,7 @@ private struct TranscriptionTaflaPanelView: View {
   }
 }
 
-extension VistaStatusSignal {
+extension DictationStatusSignal {
   fileprivate var label: String {
     switch self {
     case .thinking:

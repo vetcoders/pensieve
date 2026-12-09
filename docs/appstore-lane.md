@@ -121,18 +121,16 @@ dist/mas/Pensieve.pkg     productbuild, signed if the installer identity was set
 
 ### The FFI dylib has to be a release build
 
-The `.pkg` embeds `Pensieve/Vendor/qube-ffi/$FFI_PROFILE/` and
-`Pensieve/Vendor/codescribe-ffi/$FFI_PROFILE/` verbatim. `FFI_PROFILE`
+The `.pkg` embeds the dylib from `Pensieve/Vendor/codescribe-ffi/$FFI_PROFILE/`
+after normalizing its loader paths and signing it. `FFI_PROFILE`
 defaults to `release` in every release lane, but if you override it the build
 warns rather than dies, so dry-runs keep working — read those warnings before
 submitting.
 
 `make ffi-check` compares vendored `libcodescribe_ffi.dylib` against the sibling
-`../codescribe` checkout (`CODESCRIBE_ROOT`). That is the Ask/STT donor. Missing
-`vista-kernel` is silent unless `VISTA_KERNEL_ROOT` is set; qube-ffi is the
-optional leftover bridge. The check is blind to a dirty source tree unless
-`codescribe-describe` / `vista-kernel-describe` ends in `-dirty`. Rebuild from a
-clean codescribe before submitting:
+`../codescribe` checkout (`CODESCRIBE_ROOT`). That is the Ask/STT donor. The
+check warns if the vendored build recorded a dirty donor tree in
+`codescribe-describe`. Rebuild from a clean Codescribe checkout before submitting.
 
 ```bash
 FFI_PROFILE=release Pensieve/scripts/build-codescribe-ffi.sh

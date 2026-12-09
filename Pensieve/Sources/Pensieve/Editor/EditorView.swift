@@ -579,9 +579,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     aiAutocompleteEnabled: Bool = false,
     documentID: String = "transient",
     scrollSyncDebounce: TimeInterval = 0.04,
-    // Production autocomplete backend. The factory is lazy and resolved only
-    // after the debounce. STT/formatting stay in qube-ffi; editor completion uses
-    // the current provider-safe Responses request contract directly.
+    // The Responses backend is created lazily after the debounce.
     autocompleteController: AutocompleteController = AutocompleteController(
       completionFactory: { OpenAIResponsesAutocompleteBackend() }),
     wrapLines: Bool = WrapPreference.wrapLinesDefault
