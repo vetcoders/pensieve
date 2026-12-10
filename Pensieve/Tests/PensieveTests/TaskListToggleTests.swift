@@ -128,6 +128,10 @@ final class TaskListToggleTests: XCTestCase {
     XCTAssertEqual(
       toggling(0, .open, "same", in: source),
       "| a | b |\n|---|---|\n| 1 | 2 |\nprose\n2. [ ] same\n\n- [x] same\n")
+    // The same document on lone CRs: the page's extra line ending is a CR there.
+    XCTAssertEqual(
+      toggling(0, .open, "t", in: "| a | b |\r|---|---|\r| 1 | 2 |\rprose\r\r- [ ] t\r"),
+      "| a | b |\r|---|---|\r| 1 | 2 |\rprose\r\r- [x] t\r")
   }
 
   @MainActor
@@ -151,7 +155,9 @@ final class TaskListToggleTests: XCTestCase {
     undo.groupsByEvent = false
 
     undo.beginUndoGrouping()
-    controller.togglePreviewTask(.init(index: 1, shown: .inProgress, label: "review"))
+    let buffer = state.documentSession.askThreadID
+    controller.togglePreviewTask(
+      .init(index: 1, shown: .inProgress, label: "review", document: buffer))
     undo.endUndoGrouping()
     XCTAssertEqual(state.documentSession.text, "- [ ] ship\n- [x] review\n")
     XCTAssertTrue(state.documentSession.isDirty)
@@ -160,11 +166,23 @@ final class TaskListToggleTests: XCTestCase {
     XCTAssertEqual(state.documentSession.text, "- [ ] ship\n- [~] review\n")
 
     let token = state.previewRefreshToken
-    controller.togglePreviewTask(.init(index: 0, shown: .done, label: "ship"))
+    controller.togglePreviewTask(.init(index: 0, shown: .done, label: "ship", document: buffer))
     XCTAssertEqual(
       state.documentSession.text, "- [ ] ship\n- [~] review\n",
       "a click made on an outdated render must not edit")
     XCTAssertNotEqual(state.previewRefreshToken, token, "the outdated page is repainted")
+
+    // The pane is reused across documents. A click from another document's page
+    // describes a task this buffer also has, and still must not edit it.
+    for stranger in [UUID(), nil] {
+      let before = state.previewRefreshToken
+      controller.togglePreviewTask(
+        .init(index: 0, shown: .open, label: "ship", document: stranger))
+      XCTAssertEqual(
+        state.documentSession.text, "- [ ] ship\n- [~] review\n",
+        "a click from a page of another buffer must not edit this one")
+      XCTAssertNotEqual(state.previewRefreshToken, before, "the foreign page is repainted")
+    }
   }
 
   @MainActor
@@ -172,13 +190,22 @@ final class TaskListToggleTests: XCTestCase {
     let view = PreviewWebView(frame: .zero, createsWebContent: false)
     var received: [TaskListToggle.Click] = []
     view.onTaskToggle = { received.append($0) }
-    view.handleTaskMessage(["index": 2, "was": "inProgress", "label": "wip"])
+    let buffer = UUID()
+    view.handleTaskMessage([
+      "index": 2, "was": "inProgress", "label": "wip", "document": buffer.uuidString,
+    ])
     view.handleTaskMessage(["index": -1, "was": "open", "label": "a"])
     view.handleTaskMessage(["index": 1, "was": "half", "label": "a"])
     view.handleTaskMessage(["index": 1, "was": "open"])
     view.handleTaskMessage(["index": 1, "was": "open", "label": 7])
     view.handleTaskMessage("index=1")
-    XCTAssertEqual(received, [.init(index: 2, shown: .inProgress, label: "wip")])
+    XCTAssertEqual(
+      received, [.init(index: 2, shown: .inProgress, label: "wip", document: buffer)])
+    // A page that does not say which buffer it shows is reported as such; the
+    // owner of the buffer is the one that refuses it.
+    view.handleTaskMessage(["index": 0, "was": "open", "label": "a", "document": "not-a-uuid"])
+    view.handleTaskMessage(["index": 0, "was": "open", "label": "a", "document": ""])
+    XCTAssertEqual(received.dropFirst().map(\.document), [nil, nil])
   }
 
   /// The real page script in a real WebKit process: a click on a rendered
@@ -204,7 +231,14 @@ final class TaskListToggleTests: XCTestCase {
     let webView = WKWebView(
       frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: configuration)
     let body = MarkdownRenderer().render("- [ ] open \"it\" & go\n- [x] done\n- [~] wip\n").body
-    webView.loadHTMLString("<html><body>\(body)</body></html>", baseURL: nil)
+    let buffer = UUID()
+    let page = PreviewDocument.make(
+      body: body, css: "", fontSize: 14, baseURL: nil, documentID: buffer)
+    XCTAssertFalse(
+      PreviewDocument.make(body: body, css: "", fontSize: 14, baseURL: nil).html
+        .contains(PreviewWebView.documentAttributeName),
+      "a page rendered for no buffer, such as an export, names none")
+    webView.loadHTMLString(page.html, baseURL: nil)
 
     func click(_ index: Int) async throws -> Any? {
       try await webView.evaluateJavaScript(
@@ -228,6 +262,10 @@ final class TaskListToggleTests: XCTestCase {
     XCTAssertEqual(
       sink.bodies.map { $0["label"] as? String }, ["open “it” & go", "done", "wip"],
       "the page must hand back the decoded name, the same string the emitter labelled it with")
+    XCTAssertEqual(
+      sink.bodies.map { $0["document"] as? String },
+      Array(repeating: buffer.uuidString, count: 3),
+      "every click names the buffer its page was rendered from")
     configuration.userContentController.removeScriptMessageHandler(
       forName: PreviewWebView.taskMessageName)
   }

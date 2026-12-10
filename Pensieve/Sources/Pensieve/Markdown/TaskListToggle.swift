@@ -33,11 +33,13 @@ enum TaskListToggle {
   }
 
   /// What the page reports for one click: the checkbox's `data-vc-task` number,
-  /// the state it was showing, and its accessible name.
+  /// the state it was showing, its accessible name, and the buffer the page was
+  /// rendered from (nil when the page does not say).
   struct Click: Equatable, Sendable {
     let index: Int
     let shown: State
     let label: String
+    var document: UUID? = nil
   }
 
   /// The markdown with the clicked task toggled, or nil when the click no

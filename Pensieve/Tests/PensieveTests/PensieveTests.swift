@@ -477,6 +477,36 @@ final class PensieveSmokeTests: XCTestCase {
     XCTAssertEqual(sink.loadedDocuments.count, 2)
   }
 
+  /// Every untitled document has a nil URL. With auto-reload off, a switch
+  /// between two of them looked like typing and was gated, so the pane kept
+  /// showing the previous document over the new buffer.
+  @MainActor
+  func testPreviewAutoReloadOffStillFollowsASwitchBetweenUntitledDocuments() async {
+    let coordinator = PreviewRepresentable.Coordinator(themeManager: ThemeManager())
+    let sink = RecordingPreviewSink()
+    coordinator.pipeline.attach(sink: sink)
+    let first = UUID()
+    let second = UUID()
+    func request(_ markdown: String, _ document: UUID) -> PreviewRenderRequest {
+      PreviewRenderRequest(
+        markdown: markdown, fontSize: 14, theme: .markdown, documentURL: nil,
+        documentID: document)
+    }
+
+    coordinator.submit(request: request("first", first), autoReload: false, initial: true)
+    XCTAssertEqual(sink.loadedDocuments.last?.documentID, first)
+    let switched = expectation(description: "Preview follows the other untitled document")
+    sink.onLoad = { switched.fulfill() }
+    coordinator.submit(request: request("second", second), autoReload: false, initial: false)
+    await fulfillment(of: [switched], timeout: 5)
+
+    XCTAssertEqual(coordinator.pipeline.lastApplied?.markdown, "second")
+    XCTAssertEqual(sink.loadedDocuments.last?.documentID, second)
+    XCTAssertTrue(
+      sink.loadedDocuments.last?.html.contains(
+        "<html \(PreviewWebView.documentAttributeName)=\"\(second.uuidString)\">") ?? false)
+  }
+
   @MainActor
   func testMarkdownEditorTypingMarksDirtyAndRoutesDocumentChanged() {
     var boundText = "before"

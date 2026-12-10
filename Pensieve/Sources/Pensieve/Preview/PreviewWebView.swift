@@ -81,6 +81,8 @@ final class PreviewWebView: NSView {
   var onTaskToggle: ((TaskListToggle.Click) -> Void)?
 
   static let taskMessageName = "vcTask"
+  /// Root-element attribute naming the buffer a page was rendered from.
+  static let documentAttributeName = "data-vc-document"
   /// Delegated at the document, so it keeps working after an in-place update
   /// replaces the rendered body. The checkbox flips at once; the source edit
   /// follows and the next render confirms it.
@@ -96,7 +98,8 @@ final class PreviewWebView: NSView {
       }
       window.webkit.messageHandlers.vcTask.postMessage({
         index: parseInt(box.getAttribute('data-vc-task'), 10), was: was,
-        label: box.getAttribute('aria-label') || ''
+        label: box.getAttribute('aria-label') || '',
+        document: document.documentElement.getAttribute('\(documentAttributeName)') || ''
       });
     }, false);
     """
@@ -109,7 +112,9 @@ final class PreviewWebView: NSView {
       let state = (payload["was"] as? String).flatMap(TaskListToggle.State.init(rawValue:)),
       let label = payload["label"] as? String
     else { return }
-    onTaskToggle?(TaskListToggle.Click(index: index, shown: state, label: label))
+    let document = (payload["document"] as? String).flatMap(UUID.init(uuidString:))
+    onTaskToggle?(
+      TaskListToggle.Click(index: index, shown: state, label: label, document: document))
   }
 
   override convenience init(frame frameRect: NSRect) {
@@ -1870,11 +1875,16 @@ private struct PreviewLoadIdentity: Equatable {
   let baseURL: URL?
   let sourceURL: URL?
   let refreshToken: Int
+  /// Part of the identity so another buffer always gets a full page load: an
+  /// in-place update swaps the body but leaves the root element, and with it
+  /// the `data-vc-document` the page answers clicks with.
+  let documentID: UUID?
 
   init(document: PreviewDocument) {
     baseURL = document.baseURL
     sourceURL = document.sourceURL
     refreshToken = document.refreshToken
+    documentID = document.documentID
   }
 }
 
