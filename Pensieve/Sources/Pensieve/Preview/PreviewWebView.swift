@@ -74,10 +74,11 @@ final class PreviewWebView: NSView {
   // Test seam: observes the in-place update script without a live WebContent process.
   var inPlaceUpdateObserver: ((String) -> Void)?
   var updateScriptEvaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
-  /// A task checkbox was clicked: its `data-vc-task` number and the state the
-  /// page showed before the click. The preview only reports; the owner of the
-  /// document buffer decides whether the source changes.
-  var onTaskToggle: ((Int, TaskListToggle.State) -> Void)?
+  /// A task checkbox was clicked: its `data-vc-task` number, the state the
+  /// page showed before the click, and the name it was drawn with. The preview
+  /// only reports; the owner of the document buffer decides whether the source
+  /// changes.
+  var onTaskToggle: ((TaskListToggle.Click) -> Void)?
 
   static let taskMessageName = "vcTask"
   /// Delegated at the document, so it keeps working after an in-place update
@@ -94,19 +95,21 @@ final class PreviewWebView: NSView {
         box.removeAttribute('aria-checked');
       }
       window.webkit.messageHandlers.vcTask.postMessage({
-        index: parseInt(box.getAttribute('data-vc-task'), 10), was: was
+        index: parseInt(box.getAttribute('data-vc-task'), 10), was: was,
+        label: box.getAttribute('aria-label') || ''
       });
     }, false);
     """
 
   /// Decodes a page message. The page is rendered from arbitrary markdown, so
-  /// nothing here is trusted beyond "task N was shown as S".
+  /// nothing here is trusted beyond "task N, named L, was shown as S".
   func handleTaskMessage(_ body: Any) {
     guard !isInvalidated, let payload = body as? [String: Any],
       let index = payload["index"] as? Int, index >= 0,
-      let state = (payload["was"] as? String).flatMap(TaskListToggle.State.init(rawValue:))
+      let state = (payload["was"] as? String).flatMap(TaskListToggle.State.init(rawValue:)),
+      let label = payload["label"] as? String
     else { return }
-    onTaskToggle?(index, state)
+    onTaskToggle?(TaskListToggle.Click(index: index, shown: state, label: label))
   }
 
   override convenience init(frame frameRect: NSRect) {

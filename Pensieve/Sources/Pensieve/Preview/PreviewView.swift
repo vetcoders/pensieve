@@ -38,8 +38,8 @@ struct PreviewView: View {
       autoReload: appState.previewAutoReload,
       refreshToken: appState.previewRefreshToken,
       scrollSyncCoordinator: scrollSyncCoordinator,
-      onTaskToggle: { [weak controller] index, state in
-        controller?.togglePreviewTask(index: index, shownAs: state)
+      onTaskToggle: { [weak controller] click in
+        controller?.togglePreviewTask(click)
       }
     )
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -66,7 +66,7 @@ struct PreviewRepresentable: NSViewRepresentable {
   let autoReload: Bool
   let refreshToken: Int
   let scrollSyncCoordinator: ScrollSyncCoordinator?
-  var onTaskToggle: ((Int, TaskListToggle.State) -> Void)? = nil
+  var onTaskToggle: ((TaskListToggle.Click) -> Void)? = nil
 
   /// Base URL for relative resource resolution inside the preview WebView.
   /// File-first markdown: relative images/links belong to the note's folder.

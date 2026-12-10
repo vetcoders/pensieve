@@ -2124,10 +2124,10 @@ final class AppController: ObservableObject {
   /// and recovery notification as typing. A late tool cannot target a new tab.
   /// A task checkbox clicked in the preview edits the source the preview was
   /// rendered from: same buffer, same dirty flag and undo stack as typing.
-  func togglePreviewTask(index: Int, shownAs state: TaskListToggle.State) {
+  func togglePreviewTask(_ click: TaskListToggle.Click) {
     guard appState.documentHasEditableBuffer else { return }
     let text = appState.documentSession.text
-    guard let toggled = TaskListToggle.toggling(task: index, shownAs: state, in: text) else {
+    guard let toggled = TaskListToggle.toggling(click, in: text) else {
       // The page was a render behind the buffer. Repaint it from the buffer so
       // the optimistic tick the click left behind does not linger.
       appState.previewRefreshToken &+= 1
