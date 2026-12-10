@@ -8,6 +8,11 @@ struct FindBar: View {
   // "3 of 12" while navigating, "12 found" before the first jump, "No results"
   // when the query matches nothing — shown inline in the bar's search area.
   private var findCountLabel: String {
+    if appState.findOptions.useRegex,
+      (try? appState.findOptions.expression(for: appState.findQuery)) == nil
+    {
+      return "Invalid pattern"
+    }
     let total = appState.findMatchCount
     if total == 0 { return "No results" }
     if let active = appState.findActiveMatchIndex {
@@ -74,6 +79,21 @@ struct FindBar: View {
         .help("Whole Words")
         .accessibilityLabel("Whole Words")
         .accessibilityIdentifier("pensieve.find.wholeWords")
+
+        Toggle(isOn: $appState.findOptions.useRegex) {
+          Text(".*")
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
+            .background(
+              appState.findOptions.useRegex
+                ? Color(themeManager.skin.tokens.legibleAccent).opacity(0.16) : .clear,
+              in: RoundedRectangle(cornerRadius: 4))
+        }
+        .toggleStyle(.button)
+        .buttonStyle(.borderless)
+        .help("Regular Expression")
+        .accessibilityLabel("Regular Expression")
+        .accessibilityIdentifier("pensieve.find.useRegex")
 
         if !appState.findQuery.isEmpty {
           Text(findCountLabel)

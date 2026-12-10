@@ -24,6 +24,41 @@ final class DocumentFindOptionsTests: XCTestCase {
     XCTAssertTrue(hits("anything", "", .init()).isEmpty)
   }
 
+  @MainActor
+  func testRegexRemovesMultilineExportHeadersWithEmptyReplacement() {
+    let pattern =
+      #"^(?:#{1,6}[ \t]+)?(?:Prompt|Response):[ \t]*\r?\n\d{1,2}/\d{1,2}/\d{4},[ \t]+\d{1,2}:\d{2}:\d{2}[ \t]+[AP]M(?:[ \t]*·[^\r\n]*)?[ \t]*\r?\n(?:[ \t]*\r?\n)?"#
+    for newline in ["\n", "\r\n"] {
+      let text = [
+        "Prompt:", "12/4/2026, 4:16:38 PM", "", "Pytanie 🐕", "",
+        "## Response:", "12/4/2026, 4:16:41 PM · gpt-6-2", "",
+        "Odpowiedź", "", "Drugi akapit.",
+      ].joined(separator: newline)
+      let surface = MarkdownEditorSurface(text: text, fontSize: 14)
+      surface.updateFind(query: pattern, visible: true, options: .init(useRegex: true))
+      surface.replaceAllFindMatches(query: pattern, replacement: "")
+      XCTAssertEqual(
+        surface.textStorage.string,
+        ["Pytanie 🐕", "", "Odpowiedź", "", "Drugi akapit."].joined(separator: newline))
+    }
+  }
+
+  func testRegexRespectsFindOptionsAndSkipsInvalidOrEmptyMatches() {
+    let options = DocumentFindOptions(matchCase: true, wholeWords: true, useRegex: true)
+    XCTAssertEqual(hits("Kot kot kotek 🐕kot", "k.t", options), ["kot", "kot"])
+    XCTAssertTrue(hits("abc", "[", options).isEmpty)
+    XCTAssertTrue(hits("abc", "^", options).isEmpty)
+  }
+
+  @MainActor
+  func testFindSelectionIsLiteralInRegexMode() {
+    let surface = MarkdownEditorSurface(text: "a.b axb", fontSize: 14)
+    surface.updateFind(query: "", visible: true, options: .init(useRegex: true))
+    surface.textView.setSelectedRange(NSRange(location: 0, length: 3))
+    surface.replaceAllFindMatches(query: surface.selectedTextForFind(), replacement: "ok")
+    XCTAssertEqual(surface.textStorage.string, "ok axb")
+  }
+
   func testUnicodeWordBoundariesAndUTF16Offsets() {
     let text = "😀kot kotek kot_ kot2 kot\u{301} 𐐀kot kot𐐀 żkot kotż kot‿ kot."
     let source = text as NSString

@@ -1798,7 +1798,8 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     guard range.length > 0, NSMaxRange(range) <= (textStorage.string as NSString).length else {
       return ""
     }
-    return (textStorage.string as NSString).substring(with: range)
+    let selection = (textStorage.string as NSString).substring(with: range)
+    return findOptions.useRegex ? NSRegularExpression.escapedPattern(for: selection) : selection
   }
 
   private func refreshFindMatches() {
