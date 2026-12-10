@@ -20,6 +20,13 @@
       "max_count": 1,
       "decision": "Store the provider API key in the file-based login keychain without SecAccessControl user-auth gating.",
       "rationale": "SecAccessControl(.biometryCurrentSet) routes the item to the macOS data-protection keychain, which requires provisioning-profile-backed keychain entitlements the Developer ID release signature does not carry; every save failed with errSecMissingEntitlement (-34018), blocking cloud autocomplete, and biometry gating excluded Macs without Touch ID. Silent access to the login-keychain item remains bound to the app's code signature."
+    },
+    {
+      "rule_id": "swift.insecure-communication.ats.ats-pinning.ATS-consider-pinning",
+      "path": "Pensieve/MLXService/Info.plist",
+      "max_count": 1,
+      "decision": "Use App Transport Security and system TLS trust for model downloads.",
+      "rationale": "The service keeps ATS defaults and downloads from Hugging Face and its rotating CDN hosts. Pinning static CDN certificate keys would break valid downloads."
     }
   ]
 }
