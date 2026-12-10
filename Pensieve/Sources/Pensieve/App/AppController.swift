@@ -2269,7 +2269,7 @@ final class AppController: ObservableObject {
     let indexDatabase = indexDatabase
     let appState = appState
     indexDatabase.scheduleIndexWrite {
-      _ = await indexDatabase.reindexInBackground(documents: [ref], appState: appState)
+      _ = await indexDatabase.indexCreatedDocumentInBackground(ref, appState: appState)
     }
   }
 

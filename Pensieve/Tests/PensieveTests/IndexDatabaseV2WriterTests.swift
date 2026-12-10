@@ -248,6 +248,60 @@ final class IndexDatabaseV2WriterTests: XCTestCase {
     XCTAssertEqual(row.body, "bbbb", "a same-size edit within the read's second is re-read")
   }
 
+  /// What `AppController.reindexCreatedDocument(at:)` does after a document is created inside an
+  /// already indexed workspace, driven through the same `IndexDatabase` call with the ref built
+  /// by `appState.documentRef(for:)` for a file inside the mounted root. The new file is indexed
+  /// AND its three siblings keep their rows and stay searchable. It used to go through
+  /// `reindexInBackground(documents: [ref])`, which replaces the workspace and left only the new
+  /// file in the index; with that call this test finds one row and no sibling.
+  func testIndexingACreatedDocumentKeepsItsSiblingsIndexedAndSearchable() async throws {
+    let folder = try makeTemporaryFolder()
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let databaseURL = folder.appendingPathComponent("index.db", isDirectory: false)
+    let root = folder.appendingPathComponent("workspace", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    for name in ["alpha", "beta", "gamma"] {
+      try "siblingtoken \(name)only".write(
+        to: root.appendingPathComponent("\(name).md"), atomically: true, encoding: .utf8)
+    }
+
+    // The workspace commit path, as a normal open runs it: rows under the per-root workspace id.
+    let database = IndexDatabase(databaseURL: databaseURL)
+    let identity = WorkspaceIdentity.make(rootURL: root, bookmarkData: nil)
+    try await writeCurrentScan(
+      root: root, database: database, identity: identity, lastSeenAt: Date())
+    XCTAssertEqual(
+      try readDocuments(at: databaseURL).map(\.path), ["alpha.md", "beta.md", "gamma.md"],
+      "fixture precondition: the three siblings are indexed")
+
+    let createdURL = root.appendingPathComponent("Untitled.md").standardizedFileURL
+    try "createdtoken".write(to: createdURL, atomically: true, encoding: .utf8)
+    let appState = AppState()
+    appState.workspaceRoots = [WorkspaceRoot(id: root.standardizedFileURL)]
+    let ref = appState.documentRef(for: createdURL)
+    XCTAssertFalse(ref.isAdHoc, "fixture precondition: the created file is a workspace document")
+    XCTAssertEqual(ref.rootURL?.standardizedFileURL, root.standardizedFileURL)
+
+    let didWrite = await database.indexCreatedDocumentInBackground(ref, appState: appState)
+    XCTAssertTrue(didWrite, "fixture precondition: the created document's index write committed")
+    XCTAssertNil(appState.lastError)
+
+    XCTAssertEqual(
+      try readDocuments(at: databaseURL).map(\.path),
+      ["Untitled.md", "alpha.md", "beta.md", "gamma.md"],
+      "the created file is indexed and no sibling row is tombstoned")
+    let scope =
+      WorkspaceScanner.build(rootURLs: [root.standardizedFileURL], exclusions: [])
+      .flatMap(\.documents)
+    func names(_ query: String) -> Set<String> {
+      Set(database.search(query: query, documents: scope).map(\.document.url.lastPathComponent))
+    }
+    XCTAssertEqual(names("createdtoken"), ["Untitled.md"])
+    XCTAssertEqual(
+      names("siblingtoken"), ["alpha.md", "beta.md", "gamma.md"],
+      "creating a document must not drop its siblings from search")
+  }
+
   // MARK: - Helpers
 
   private func writeCurrentScan(

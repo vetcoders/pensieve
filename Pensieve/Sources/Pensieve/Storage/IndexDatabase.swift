@@ -1199,6 +1199,21 @@ final class IndexDatabase {
   /// `true`, so a failed delta never advances the persisted cross-launch baseline. Discardable for
   /// non-persisting callers.
   @discardableResult
+  /// Indexes ONE document that was just created, and touches no other row.
+  ///
+  /// Deliberately not `reindexInBackground(documents: [document])`. A reindex REPLACES the
+  /// workspaces its documents belong to: it is handed a workspace's whole document set and
+  /// tombstones every row of that workspace it was not handed. Given a single new file it
+  /// therefore removed every sibling from the index, and search found nothing but the new file
+  /// until the refresh that follows a create re-read the whole workspace from disk and wrote it
+  /// back. A created document is an addition, so it goes through the incremental path.
+  func indexCreatedDocumentInBackground(
+    _ document: DocumentRef, appState: AppState? = nil
+  ) async -> Bool {
+    await updateSearchIndexInBackground(
+      upserting: [document], deletingPaths: [], appState: appState)
+  }
+
   func updateSearchIndexInBackground(
     upserting documents: [DocumentRef],
     deletingPaths: [String],
