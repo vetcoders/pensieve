@@ -42,34 +42,10 @@ public final class DictationPCMConverter {
   /// may ask for several smaller buffers before filling one output buffer.
   public func convert(_ buffer: AVAudioPCMBuffer) throws -> [Float] {
     guard buffer.frameLength > 0 else { return [] }
-    let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
-    guard
-      let slice = AVAudioPCMBuffer(
-        pcmFormat: buffer.format, frameCapacity: buffer.frameLength)
-    else { throw DictationAudioError.conversion }
-
-    var cursor: AVAudioFrameCount = 0
+    let input = try ConverterInput(buffer: buffer)
     inputFrames += Int(buffer.frameLength)
     let samples = try drain { requested, status in
-      let length = min(requested, buffer.frameLength - cursor)
-      guard length > 0 else {
-        status.pointee = .noDataNow
-        return nil
-      }
-      slice.frameLength = length
-      let target = UnsafeMutableAudioBufferListPointer(slice.mutableAudioBufferList)
-      let stride = Int(buffer.format.streamDescription.pointee.mBytesPerFrame)
-      for index in source.indices {
-        guard let from = source[index].mData, let to = target[index].mData else {
-          status.pointee = .noDataNow
-          return nil
-        }
-        to.copyMemory(
-          from: from.advanced(by: Int(cursor) * stride), byteCount: Int(length) * stride)
-      }
-      cursor += length
-      status.pointee = .haveData
-      return slice
+      input.next(requested, status: status)
     }
     return trimConverterPadding(samples)
   }
@@ -90,7 +66,7 @@ public final class DictationPCMConverter {
     return count == samples.count ? samples : Array(samples.prefix(count))
   }
 
-  private func drain(_ input: AVAudioConverterInputBlock) throws -> [Float] {
+  private func drain(_ input: @escaping AVAudioConverterInputBlock) throws -> [Float] {
     var samples: [Float] = []
     while true {
       var failure: NSError?
@@ -107,6 +83,52 @@ public final class DictationPCMConverter {
       case .error: throw DictationAudioError.conversion
       @unknown default: throw DictationAudioError.conversion
       }
+    }
+  }
+}
+
+/// AVAudioConverter requests input during conversion. The source buffer is
+/// borrowed for that call, and the lock serializes reads and cursor updates
+/// behind the SDK's Sendable input callback.
+private final class ConverterInput: @unchecked Sendable {
+  private let buffer: AVAudioPCMBuffer
+  private let slice: AVAudioPCMBuffer
+  private let lock = NSLock()
+  private var cursor: AVAudioFrameCount = 0
+
+  init(buffer: AVAudioPCMBuffer) throws {
+    guard
+      let slice = AVAudioPCMBuffer(
+        pcmFormat: buffer.format, frameCapacity: buffer.frameLength)
+    else { throw DictationAudioError.conversion }
+    self.buffer = buffer
+    self.slice = slice
+  }
+
+  func next(
+    _ requested: AVAudioPacketCount, status: UnsafeMutablePointer<AVAudioConverterInputStatus>
+  ) -> AVAudioBuffer? {
+    lock.withLock {
+      let length = min(requested, buffer.frameLength - cursor)
+      guard length > 0 else {
+        status.pointee = .noDataNow
+        return nil
+      }
+      slice.frameLength = length
+      let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+      let target = UnsafeMutableAudioBufferListPointer(slice.mutableAudioBufferList)
+      let stride = Int(buffer.format.streamDescription.pointee.mBytesPerFrame)
+      for index in source.indices {
+        guard let from = source[index].mData, let to = target[index].mData else {
+          status.pointee = .noDataNow
+          return nil
+        }
+        to.copyMemory(
+          from: from.advanced(by: Int(cursor) * stride), byteCount: Int(length) * stride)
+      }
+      cursor += length
+      status.pointee = .haveData
+      return slice
     }
   }
 }
