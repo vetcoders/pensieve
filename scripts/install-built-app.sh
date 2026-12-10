@@ -83,7 +83,15 @@ pensieve_install_resolve_package() {
 }
 
 pensieve_install_prepare_dependencies() {
-    local package="$1/Pensieve" pin_before pin_after
+    local package="$1/Pensieve"
+    pensieve_install_prepare_package "$package" || return 1
+    if [[ -f "$package/MLXService/Package.swift" ]]; then
+        pensieve_install_prepare_package "$package/MLXService" || return 1
+    fi
+}
+
+pensieve_install_prepare_package() {
+    local package="$1" pin_before pin_after
     [[ -d "$package/.build/checkouts" ]] && return 0
     [[ -f "$package/Package.resolved" ]] || {
         pensieve_install_error 'cannot restore dependencies without Package.resolved'
