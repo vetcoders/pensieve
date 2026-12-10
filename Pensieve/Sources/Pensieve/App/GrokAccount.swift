@@ -11,59 +11,12 @@ import Synchronization
 protocol CodescribeAccountBridging: Sendable {
   func availableProviders() -> [CsProviderOption]
   func assistiveLane() -> CsRuntimeLlmLane
-  func startAccountLogin(providerId: String) throws -> CsAccountLoginResult
-  func awaitAccountLogin(providerId: String, timeoutSeconds: UInt64) throws
+  func startAccountLogin(providerId: String) async throws -> CsAccountLoginResult
+  func awaitAccountLogin(providerId: String, timeoutSeconds: UInt64) async throws
     -> CsAccountLoginResult
   func cancelAccountLogin()
   func signOutAccount(providerId: String) throws
   func setLaneProvider(lane: CsLlmLane, providerId: String) throws
-}
-
-/// The vendored codescribe FFI. `CodescribeConfig()` is not a pure allocation —
-/// it seeds the recorder's audio-input selector and resumes persisted run
-/// monitors — so the handle is built on first use, never at launch and never
-/// by merely rendering a view that holds this bridge.
-final class LiveCodescribeAccountBridge: CodescribeAccountBridging {
-  private let handle = Mutex<CodescribeConfig?>(nil)
-
-  private var config: CodescribeConfig {
-    handle.withLock { slot in
-      if let existing = slot { return existing }
-      let created = CodescribeConfig()
-      slot = created
-      return created
-    }
-  }
-
-  func availableProviders() -> [CsProviderOption] {
-    config.availableProviders()
-  }
-
-  func assistiveLane() -> CsRuntimeLlmLane {
-    runtimeLlmLane(lane: .assistive)
-  }
-
-  func startAccountLogin(providerId: String) throws -> CsAccountLoginResult {
-    try config.startAccountLogin(providerId: providerId)
-  }
-
-  func awaitAccountLogin(providerId: String, timeoutSeconds: UInt64) throws
-    -> CsAccountLoginResult
-  {
-    try config.awaitAccountLogin(providerId: providerId, timeoutSeconds: timeoutSeconds)
-  }
-
-  func cancelAccountLogin() {
-    config.cancelAccountLogin()
-  }
-
-  func signOutAccount(providerId: String) throws {
-    try config.signOutAccount(providerId: providerId)
-  }
-
-  func setLaneProvider(lane: CsLlmLane, providerId: String) throws {
-    try config.setLaneProvider(lane: lane, providerId: providerId)
-  }
 }
 
 /// What an XCTest host gets from `GrokAccount.shared`: no providers, no lane,
@@ -376,7 +329,9 @@ final class GrokAccount: ObservableObject {
 
     let started: CsAccountLoginResult
     do {
-      started = try await Self.offMain { try bridge.startAccountLogin(providerId: providerID) }
+      started = try await Task.detached(priority: .userInitiated) {
+        try await bridge.startAccountLogin(providerId: providerID)
+      }.value
     } catch {
       isStartInFlight = false
       if current == attempt { phase = .failed(.classify(error)) }
@@ -402,9 +357,9 @@ final class GrokAccount: ObservableObject {
     let outcome: Result<CsAccountLoginResult, any Error>
     do {
       outcome = .success(
-        try await Self.offMain {
-          try bridge.awaitAccountLogin(providerId: providerID, timeoutSeconds: timeout)
-        })
+        try await Task.detached(priority: .userInitiated) {
+          try await bridge.awaitAccountLogin(providerId: providerID, timeoutSeconds: timeout)
+        }.value)
     } catch {
       outcome = .failure(error)
     }

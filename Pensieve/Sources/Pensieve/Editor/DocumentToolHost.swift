@@ -1,4 +1,3 @@
-import CodescribeBridge
 import CryptoKit
 import Foundation
 import Synchronization
@@ -29,7 +28,7 @@ struct AskDocumentSnapshot: Sendable {
 
 /// The editor buffer is the sole authority. Tools never infer a target from
 /// desktop focus or a file path, and edits never write directly to disk.
-final class DocumentToolHost: CsDocumentToolHost, Sendable {
+final class DocumentToolHost: AskToolHosting, Sendable {
   private let documentID: UUID
   private let snapshot: @MainActor @Sendable () -> AskDocumentSnapshot?
   private let replace: @MainActor @Sendable (String, String) -> Bool
@@ -49,21 +48,10 @@ final class DocumentToolHost: CsDocumentToolHost, Sendable {
 
   func invalidate() { active.withLock { $0 = false } }
 
-  private func onMain<Value: Sendable>(
-    _ body: @MainActor @Sendable () throws -> Value
-  ) rethrows -> Value {
-    if Thread.isMainThread {
-      return try MainActor.assumeIsolated { try body() }
-    }
-    return try DispatchQueue.main.sync {
-      try MainActor.assumeIsolated { try body() }
-    }
-  }
-
-  func execute(name: String, argumentsJson arguments: String) throws -> String {
-    // Rust calls this on its blocking pool. Only capturing/applying editor
-    // state hops to MainActor; searching, hashing and encoding stay off it.
-    let document = try onMain {
+  @concurrent
+  func execute(name: String, argumentsJson arguments: String) async throws -> String {
+    try Task.checkCancellation()
+    let document = try await MainActor.run {
       guard active.withLock({ $0 }), let document = snapshot(), document.id == documentID else {
         throw failure("This document session is no longer active.")
       }
@@ -149,7 +137,8 @@ final class DocumentToolHost: CsDocumentToolHost, Sendable {
       var updated = document.text
       updated.replaceSubrange(range, with: request.newText)
       let replacement = updated
-      let current = try onMain {
+      let current = try await MainActor.run {
+        try Task.checkCancellation()
         guard active.withLock({ $0 }), let live = snapshot(), live.id == documentID,
           live.text == document.text, replace(document.text, replacement), let current = snapshot(),
           current.id == documentID, current.text == replacement
@@ -166,7 +155,7 @@ final class DocumentToolHost: CsDocumentToolHost, Sendable {
   /// with its offset and length so the rest can be read normally.
   private static let selectionPreviewLimit = 8000
 
-  private func failure(_ message: String) -> CsError { .Agent(msg: message) }
+  private func failure(_ message: String) -> AskAgentError { .failure(msg: message) }
 
   private func json(_ value: [String: Any]) throws -> String {
     String(

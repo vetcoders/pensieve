@@ -1,5 +1,4 @@
 import AppKit
-import CodescribeBridge
 import XCTest
 
 @testable import Pensieve
@@ -35,69 +34,67 @@ final class DocumentToolHostTests: XCTestCase {
     }
   }
 
-  private func invoke(_ host: DocumentToolHost, _ name: String, _ args: [String: Any]) throws
+  private func invoke(_ host: DocumentToolHost, _ name: String, _ args: [String: Any]) async throws
     -> [String: Any]
   {
     let json = String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
-    let output = try host.execute(name: name, argumentsJson: json)
+    let output = try await host.execute(name: name, argumentsJson: json)
     return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
   }
 
-  func testReadsLiveUnsavedTextAndUnicodeOffsets() throws {
+  func testReadsLiveUnsavedTextAndUnicodeOffsets() async throws {
     let buffer = Buffer()
     let host = buffer.host()
     buffer.text = "🧠 Now changed"
-    let first = try invoke(host, "document_read", ["offset": 0, "limit": 2])
+    let first = try await invoke(host, "document_read", ["offset": 0, "limit": 2])
     XCTAssertEqual(first["text"] as? String, "🧠 ")
     XCTAssertEqual(first["next_offset"] as? Int, 2)
-    let tail = try invoke(host, "document_read", ["offset": 2, "limit": 8000])
+    let tail = try await invoke(host, "document_read", ["offset": 2, "limit": 8000])
     XCTAssertEqual(tail["text"] as? String, "Now changed")
     XCTAssertTrue(tail["next_offset"] is NSNull)
   }
 
-  func testReadReportsTheEditorSelectionInDocumentToolUnits() throws {
+  func testReadReportsTheEditorSelectionInDocumentToolUnits() async throws {
     let id = UUID()
     let text = "Unsaved 🧠 decision"
     // The editor reports UTF-16 units; the emoji is two of them, so the word
     // "decision" starts at UTF-16 offset 11 but Character offset 10.
-    func read(_ selection: NSRange) throws -> [String: Any] {
+    func read(_ selection: NSRange) async throws -> [String: Any] {
       let host = DocumentToolHost(
         documentID: id,
         snapshot: {
           AskDocumentSnapshot(id: id, title: "Draft", text: text, selectionUTF16: selection)
         },
         replace: { _, _ in false })
-      return try invoke(host, "document_read", ["offset": 0, "limit": 100])
+      return try await invoke(host, "document_read", ["offset": 0, "limit": 100])
     }
-    let reported = try XCTUnwrap(
-      read(NSRange(location: 11, length: 8))["user_selection"] as? [String: Any])
+    let selected = try await read(NSRange(location: 11, length: 8))
+    let reported = try XCTUnwrap(selected["user_selection"] as? [String: Any])
     XCTAssertEqual(reported["text"] as? String, "decision")
     XCTAssertEqual(reported["offset"] as? Int, 10)
     XCTAssertEqual(reported["characters"] as? Int, 8)
     XCTAssertEqual(reported["truncated"] as? Bool, false)
-    XCTAssertTrue(
-      try read(NSRange(location: 11, length: 0))["user_selection"] is NSNull,
-      "a bare caret is not a selection")
-    XCTAssertTrue(
-      try read(NSRange(location: 400, length: 5))["user_selection"] is NSNull,
-      "an out-of-range selection is dropped")
+    let caret = try await read(NSRange(location: 11, length: 0))
+    let invalid = try await read(NSRange(location: 400, length: 5))
+    XCTAssertTrue(caret["user_selection"] is NSNull, "a bare caret is not a selection")
+    XCTAssertTrue(invalid["user_selection"] is NSNull, "an out-of-range selection is dropped")
   }
 
-  func testRevisionCheckedEditAndStaleOrAmbiguousEditsAreRejected() throws {
+  func testRevisionCheckedEditAndStaleOrAmbiguousEditsAreRejected() async throws {
     let buffer = Buffer()
     let host = buffer.host()
-    let read = try invoke(host, "document_read", ["offset": 0, "limit": 8000])
+    let read = try await invoke(host, "document_read", ["offset": 0, "limit": 8000])
     let revision = try XCTUnwrap(read["revision"] as? String)
     let args: [String: Any] = ["revision": revision, "old_text": "decision", "new_text": "result"]
-    let receipt = try invoke(host, "document_replace", args)
+    let receipt = try await invoke(host, "document_replace", args)
     XCTAssertEqual(buffer.text, "Unsaved 🧠 result")
     XCTAssertEqual(receipt["direct_file_write"] as? Bool, false)
-    XCTAssertThrowsError(try invoke(host, "document_replace", args))
+    await assertAsyncThrows(try await invoke(host, "document_replace", args))
     XCTAssertEqual(buffer.edits, 1)
     buffer.text = "same same"
-    let current = try invoke(host, "document_read", ["offset": 0, "limit": 8000])
-    XCTAssertThrowsError(
-      try invoke(
+    let current = try await invoke(host, "document_read", ["offset": 0, "limit": 8000])
+    await assertAsyncThrows(
+      try await invoke(
         host, "document_replace",
         [
           "revision": try XCTUnwrap(current["revision"]), "old_text": "same", "new_text": "changed",
@@ -105,28 +102,28 @@ final class DocumentToolHostTests: XCTestCase {
     XCTAssertEqual(buffer.edits, 1)
   }
 
-  func testCancellationAndDifferentDocumentRefuseAccess() throws {
+  func testCancellationAndDifferentDocumentRefuseAccess() async throws {
     let buffer = Buffer()
     let host = buffer.host()
     buffer.id = UUID()
-    XCTAssertThrowsError(try invoke(host, "document_read", ["offset": 0, "limit": 20]))
+    await assertAsyncThrows(try await invoke(host, "document_read", ["offset": 0, "limit": 20]))
     let current = buffer.host()
     current.invalidate()
-    XCTAssertThrowsError(try invoke(current, "document_search", ["query": "decision"]))
+    await assertAsyncThrows(try await invoke(current, "document_search", ["query": "decision"]))
   }
 
-  func testEmptyDocumentCanBeWrittenAndSearchFindsTail() throws {
+  func testEmptyDocumentCanBeWrittenAndSearchFindsTail() async throws {
     let buffer = Buffer()
     buffer.text = ""
     let host = buffer.host()
-    let read = try invoke(host, "document_read", ["offset": 0, "limit": 8000])
-    _ = try invoke(
+    let read = try await invoke(host, "document_read", ["offset": 0, "limit": 8000])
+    _ = try await invoke(
       host, "document_replace",
       [
         "revision": try XCTUnwrap(read["revision"]), "old_text": "",
         "new_text": String(repeating: "a", count: 20_000) + "needle",
       ])
-    let result = try invoke(host, "document_search", ["query": "needle"])
+    let result = try await invoke(host, "document_search", ["query": "needle"])
     let matches = try XCTUnwrap(result["matches"] as? [[String: Any]])
     XCTAssertEqual(matches.first?["offset"] as? Int, 20_000)
   }
@@ -135,7 +132,7 @@ final class DocumentToolHostTests: XCTestCase {
     let buffer = Buffer()
     let host = buffer.host()
     let result = try await Task.detached {
-      try host.execute(name: "document_read", argumentsJson: "{\"offset\":0,\"limit\":8000}")
+      try await host.execute(name: "document_read", argumentsJson: "{\"offset\":0,\"limit\":8000}")
     }.value
     XCTAssertTrue(result.contains("Unsaved"))
   }
@@ -145,12 +142,13 @@ final class DocumentToolHostTests: XCTestCase {
     buffer.text = String(repeating: "common line\n", count: 191_000) + "FINAL_SENTINEL 🧠"
     let host = buffer.host()
     let first = try await Task.detached {
-      try host.execute(name: "document_search", argumentsJson: #"{"query":"common","limit":2}"#)
+      try await host.execute(
+        name: "document_search", argumentsJson: #"{"query":"common","limit":2}"#)
     }.value
     let page = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(first.utf8)) as? [String: Any])
     let next = try XCTUnwrap(page["next_offset"] as? Int)
     let second = try await Task.detached {
-      try host.execute(
+      try await host.execute(
         name: "document_search",
         argumentsJson: "{\"query\":\"common\",\"offset\":\(next),\"limit\":2}")
     }.value
@@ -159,7 +157,7 @@ final class DocumentToolHostTests: XCTestCase {
     let matches = try XCTUnwrap(later["matches"] as? [[String: Any]])
     XCTAssertGreaterThanOrEqual(try XCTUnwrap(matches.first?["offset"] as? Int), next)
     let tail = try await Task.detached {
-      try host.execute(
+      try await host.execute(
         name: "document_read", argumentsJson: #"{"offset":20,"limit":20,"from_end":true}"#)
     }.value
     let excerpt = try XCTUnwrap(
@@ -169,7 +167,7 @@ final class DocumentToolHostTests: XCTestCase {
     XCTAssertTrue(excerpt["next_offset"] is NSNull)
   }
 
-  func testControllerEditIsDirtyUndoableAndBoundToDocument() throws {
+  func testControllerEditIsDirtyUndoableAndBoundToDocument() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let state = AppState()
@@ -218,5 +216,19 @@ final class DocumentToolHostTests: XCTestCase {
     XCTAssertEqual(isolated.keychainService, "test.agent.service")
     let testHost = PensieveEngineHost.identity(environment: [:], isTestProcess: true)
     XCTAssertNotEqual(testHost.keychainService, production.keychainService)
+  }
+}
+
+@MainActor
+func assertAsyncThrows<Value>(
+  _ operation: @autoclosure () async throws -> Value,
+  file: StaticString = #filePath, line: UInt = #line,
+  _ verify: (any Error) -> Void = { _ in }
+) async {
+  do {
+    _ = try await operation()
+    XCTFail("Expected failure", file: file, line: line)
+  } catch {
+    verify(error)
   }
 }

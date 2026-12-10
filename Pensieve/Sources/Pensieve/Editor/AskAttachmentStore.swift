@@ -1,9 +1,8 @@
-import CodescribeBridge
 import Combine
 import Foundation
 
 /// One pending Ask attachment. Path-based on purpose: the embedded engine
-/// reads and validates the file on the Rust side (core's single vision-loading
+/// reads and validates the file on the provider side (the image validation
 /// path), so Swift never marshals raw image bytes across the FFI.
 struct AskAttachment: Equatable, Identifiable, Sendable {
   enum Origin: Equatable, Sendable {
@@ -51,12 +50,10 @@ extension AskAttachmentError: LocalizedError {
 /// Attachment capability over Ask's single workspace streaming seam.
 protocol AskAgentAttachmentStreaming: AskAgentStreaming {
   func streamWorkspaceWithAttachments(
-    text: String, threadId: String, attachments: [CsAttachment], workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, attachments: [AskImageAttachment], workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String
 }
-
-extension CodescribeAgent: AskAgentAttachmentStreaming {}
 
 /// The pending attachment set of one Ask thread, plus the Pensieve-owned
 /// staging area for clipboard images. Staged copies live under the app's own
@@ -191,7 +188,7 @@ final class AskAttachmentStore: ObservableObject {
     _ attachments: [AskAttachment], fileManager: FileManager = .default
   ) throws {
     guard !Thread.isMainThread else {
-      throw CsError.Agent(msg: "Attachment validation must run off the main thread.")
+      throw AskAgentError.failure(msg: "Attachment validation must run off the main thread.")
     }
     guard attachments.count <= maximumAttachments else {
       throw AskAttachmentError.tooMany(

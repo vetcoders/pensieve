@@ -193,7 +193,9 @@ final class CodexAccount: ObservableObject {
 
     let started: CsAccountLoginResult
     do {
-      started = try await Self.offMain { try bridge.startAccountLogin(providerId: providerID) }
+      started = try await Task.detached(priority: .userInitiated) {
+        try await bridge.startAccountLogin(providerId: providerID)
+      }.value
     } catch {
       isStartInFlight = false
       if current == attempt { phase = .failed(.classify(error)) }
@@ -219,9 +221,9 @@ final class CodexAccount: ObservableObject {
     let outcome: Result<CsAccountLoginResult, any Error>
     do {
       outcome = .success(
-        try await Self.offMain {
-          try bridge.awaitAccountLogin(providerId: providerID, timeoutSeconds: timeout)
-        })
+        try await Task.detached(priority: .userInitiated) {
+          try await bridge.awaitAccountLogin(providerId: providerID, timeoutSeconds: timeout)
+        }.value)
     } catch {
       outcome = .failure(error)
     }

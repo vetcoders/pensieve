@@ -10,16 +10,13 @@ import XCTest
 /// so these tests stay on type-level proofs plus `DictationEngine` doubles.
 @MainActor
 final class CodescribeFFIBindingTests: XCTestCase {
-  func testUniffiSeamExposesHotkeysTranscriptionListenerAndStreamReply() {
+  func testUniffiSeamExposesHotkeysAndTranscriptionListener() {
     let hotkeysType: CodescribeHotkeysProtocol.Type = CodescribeHotkeys.self
     XCTAssertEqual(String(describing: hotkeysType), "CodescribeHotkeys")
 
     let listenerType: CsTranscriptionListener.Type = CodescribeListenerBridge.self
     XCTAssertEqual(String(describing: listenerType), "CodescribeListenerBridge")
 
-    XCTAssertEqual(String(describing: CodescribeAgent.self), "CodescribeAgent")
-    let streaming: any AskAgentStreaming = FakeCodescribeAgent()
-    XCTAssertEqual(String(describing: type(of: streaming)), "FakeCodescribeAgent")
     XCTAssertEqual(String(describing: CodescribeSTTEngine.self), "CodescribeSTTEngine")
   }
 
@@ -136,26 +133,6 @@ final class CodescribeFFIBindingTests: XCTestCase {
     XCTAssertEqual(stopped.value, 1)
   }
 
-  func testStreamReplySeamForwardsDeltasWithoutASecondPipe() async throws {
-    let agent = FakeCodescribeAgent()
-    let collector = CollectingAgentListener()
-
-    let final = try await agent.streamWorkspace(
-      text: "Say hello in exactly three words.",
-      threadId: "ask-thread-1",
-      workspace: WorkspaceToolHost(
-        search: { _, _ in #"{"matches":[]}"# }, containsPath: { _ in false },
-        readFile: { _ in throw CsError.Agent(msg: "no files in this fixture") }), provider: nil,
-      listener: collector)
-
-    XCTAssertEqual(agent.lastText, "Say hello in exactly three words.")
-    XCTAssertEqual(agent.lastThreadId, "ask-thread-1")
-    XCTAssertEqual(collector.deltas, ["Hel", "lo"])
-    XCTAssertEqual(collector.doneText, "Hello there now")
-    XCTAssertTrue(collector.finished)
-    XCTAssertEqual(final, "Hello there now")
-  }
-
   func testAccumulationCadenceWorksAgainstCodescribeEngineFake() {
     let engine = FakeDictationEngine()
     let service = TranscriptionService(engine: engine, cadenceCommitNanoseconds: 0)
@@ -221,46 +198,6 @@ private final class RecordingDictationListener: DictationEventListener, @uncheck
   }
   func onStatusChanged(signal: DictationStatusSignal) { statuses.append(signal) }
   func onError(msg: String) { errors.append(msg) }
-}
-
-private final class FakeCodescribeAgent: AskAgentStreaming, @unchecked Sendable {
-  var lastText: String?
-  var lastThreadId: String?
-
-  func cancelTurn(threadId: String) -> Bool { true }
-  func resolveToolApproval(
-    sessionId: String, threadId: String, callId: String, approved: Bool, remember: Bool
-  ) -> Bool { false }
-
-  func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost, provider: CsDocumentProvider?,
-    listener: CsAgentListener
-  ) async throws
-    -> String
-  {
-    lastText = text
-    lastThreadId = threadId
-    listener.onTextDelta(delta: "Hel")
-    listener.onTextDelta(delta: "lo")
-    listener.onTextDone(text: "Hello there now")
-    listener.onDone()
-    return "Hello there now"
-  }
-}
-
-private final class CollectingAgentListener: CsAgentListener, @unchecked Sendable {
-  var deltas: [String] = []
-  var doneText: String?
-  var finished = false
-
-  func onTextDelta(delta: String) { deltas.append(delta) }
-  func onTextDone(text: String) { doneText = text }
-  func onReasoningDelta(delta: String) {}
-  func onToolExecuting(name: String, id: String) {}
-  func onToolApprovalRequested(request: CsToolApprovalRequest) {}
-  func onToolResult(name: String, id: String, summary: String, isError: Bool) {}
-  func onDone() { finished = true }
-  func onError(message: String) {}
 }
 
 private final class BindingLockedCounter: Sendable {

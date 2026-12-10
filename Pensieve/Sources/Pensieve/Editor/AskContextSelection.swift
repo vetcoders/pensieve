@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Foundation
 
 /// Selection is sampled only when a conversation is created, never on submit.
@@ -50,7 +49,7 @@ enum AskContextSelection {
     _ ref: DocumentRef, context: AskContext, controller: AppController,
     registry: DocumentWindowRegistry = .shared, isActive: @escaping @Sendable () -> Bool
   ) async throws -> DocumentToolHost {
-    guard isActive() else { throw CsError.Agent(msg: "The Ask request was stopped.") }
+    guard isActive() else { throw AskAgentError.failure(msg: "The Ask request was stopped.") }
     let path = ref.url.standardizedFileURL.resolvingSymlinksInPath().path
     if context.files.contains(where: { $0.url.path == path }) {
       return try await controller.openAgentDocument(ref, context: context, isActive: isActive)
@@ -60,7 +59,7 @@ enum AskContextSelection {
         && WorkspaceScanner.contains(URL(fileURLWithPath: path), in: root)
     }
     guard !roots.isEmpty else {
-      throw CsError.Agent(msg: "The file is outside this thread's context.")
+      throw AskAgentError.failure(msg: "The file is outside this thread's context.")
     }
     let selectedRoots = Set(roots.map(\.path))
     for owner in [controller] + registry.liveDocumentControllers() {
@@ -72,7 +71,7 @@ enum AskContextSelection {
       else { continue }
       return try await owner.openAgentDocument(mounted, context: context, isActive: isActive)
     }
-    throw CsError.Agent(
+    throw AskAgentError.failure(
       msg: "The workspace for this thread is closed. Open it again or start a new thread.")
   }
 

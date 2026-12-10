@@ -45,3 +45,16 @@ executable with a 16 kHz mono float32 little-endian PCM fixture, the Hugging Fac
 ID, and the LLM repo ID. The probe requires non-empty text followed by a real transcription
 after audio preemption, verifies both requests ran in one PID, cancels after a fresh text chunk,
 and verifies a new NSXPC connection. The probe does not open the editor or use its profile.
+
+## Ask
+
+The app's native Ask runtime invokes the six scoped document and workspace tools. Cloud
+Responses and Anthropic Messages use SSE. For Codex and stateless Responses endpoints,
+Ask replays the call and result together inside the current turn. xAI Responses can carry
+the result by response ID. An edit waits for the user's per-call confirmation, and the
+editor rechecks the document revision before applying it.
+
+For a development bundle containing the XPC, set `PENSIEVE_ASK_MLX_MODEL` to a Hugging Face
+repo ID. Ask uses this route when no cloud route is ready or when the first Responses
+request reports that the machine is offline. The XPC uses guided JSON to select document
+tools and streams the final answer as text. Use a VLM checkpoint for images.

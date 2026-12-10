@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Synchronization
 import XCTest
 
@@ -204,8 +203,8 @@ private final class RecordingAskAgent: AskAgentStreaming, @unchecked Sendable {
   ) -> Bool { false }
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost, provider: CsDocumentProvider?,
-    listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting, provider: AskProviderConfiguration?,
+    listener: AskAgentListening
   ) async throws
     -> String
   {
@@ -213,7 +212,7 @@ private final class RecordingAskAgent: AskAgentStreaming, @unchecked Sendable {
       $0.texts.append(text)
       $0.threadIDs.append(threadId)
     }
-    let read = try workspace.execute(
+    let read = try await workspace.execute(
       name: "document_read", argumentsJson: "{\"offset\":0,\"limit\":8000}")
     state.withLock { $0.documentReads.append(read) }
     listener.onTextDelta(delta: "Hel")
@@ -226,7 +225,7 @@ private final class RecordingAskAgent: AskAgentStreaming, @unchecked Sendable {
 
 private final class SuspendedAskAgent: AskAgentStreaming, Sendable {
   private struct State: Sendable {
-    var listener: CsAgentListener?
+    var listener: AskAgentListening?
     var completion: CheckedContinuation<String, Never>?
     var cancelledThread: String?
   }
@@ -234,8 +233,8 @@ private final class SuspendedAskAgent: AskAgentStreaming, Sendable {
   var started: Bool { state.withLock { $0.completion != nil } }
   var cancelledThread: String? { state.withLock { $0.cancelledThread } }
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost, provider: CsDocumentProvider?,
-    listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting, provider: AskProviderConfiguration?,
+    listener: AskAgentListening
   ) async throws -> String {
     await withCheckedContinuation { completion in
       state.withLock {

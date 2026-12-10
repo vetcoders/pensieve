@@ -5,6 +5,7 @@ import MLX
 import MLXAudioTTS
 import MLXAudioVAD
 import MLXEmbedders
+import MLXGuidedGeneration
 import MLXHuggingFace
 import MLXLLM
 import MLXLMCommon
@@ -55,9 +56,9 @@ actor ServiceModels {
           words: result.segments.flatMap { segment in
             (segment.words ?? []).map { MLXWord(text: $0.word, start: $0.start, end: $0.end) }
           }))
-    case .generate(let prompt, let imageData, let maxTokens):
+    case .generate(let prompt, let imageData, let maxTokens, let jsonSchema):
       guard !prompt.isEmpty, prompt.utf8.count <= 512_000, (1...4096).contains(maxTokens),
-        imageData.count <= 8
+        imageData.count <= 8, jsonSchema.map({ $0.utf8.count <= 32_000 }) ?? true
       else { throw MLXServiceError.invalidRequest }
       let images = try imageData.map { data in
         guard let image = CIImage(data: data), image.extent.width <= 8192,
@@ -69,7 +70,9 @@ actor ServiceModels {
         case .language(let model) = try await load(
           request.model, kind: images.isEmpty ? .language : .vision)
       else { throw MLXServiceError.modelUnavailable }
-      try await generate(model, prompt: prompt, images: images, maxTokens: maxTokens, emit: emit)
+      try await generate(
+        model, prompt: prompt, images: images, maxTokens: maxTokens, jsonSchema: jsonSchema,
+        emit: emit)
     case .embed(let text):
       guard !text.isEmpty, text.utf8.count <= 32_000 else { throw MLXServiceError.invalidRequest }
       guard case .embedding(let model) = try await load(request.model, kind: .embedding) else {
@@ -159,12 +162,44 @@ actor ServiceModels {
 
   private func generate(
     _ model: ModelContainer, prompt: String, images: sending [UserInput.Image], maxTokens: Int,
-    emit: @Sendable (MLXEvent) -> Void
+    jsonSchema: String?, emit: @Sendable (MLXEvent) -> Void
   ) async throws {
     let input = try await model.prepare(input: UserInput(prompt: prompt, images: images))
     try Task.checkCancellation()
     var parameters = MLXLMCommon.GenerateParameters(maxTokens: maxTokens, temperature: 0)
     parameters.kvBits = 8
+    if let jsonSchema {
+      let tokenizer = await model.tokenizer
+      let configuration = await model.configuration
+      guard let eos = tokenizer.eosTokenId, let grammarEOS = Int32(exactly: eos) else {
+        throw MLXServiceError.modelUnavailable
+      }
+      var stops = Set([eos])
+      stops.formUnion(configuration.eosTokenIds)
+      for token in configuration.extraEOSTokens {
+        if let stop = tokenizer.convertTokenToId(token) { stops.insert(stop) }
+      }
+      let vocabulary = TokenizerVocabExtractor.extractForGrammar(from: tokenizer)
+      let grammarTokenizer = try GrammarTokenizer(
+        vocab: vocabulary.vocab, vocabType: vocabulary.vocabType,
+        eosTokenId: grammarEOS, stopTokenIds: stops.sorted())
+      let constraint = try GrammarConstraint(
+        tokenizer: grammarTokenizer, jsonSchema: jsonSchema, anyWhitespace: false)
+      try await model.perform(nonSendable: input) { context, prepared in
+        try Task.checkCancellation()
+        defer { Stream.defaultStream.synchronize() }
+        _ = try GuidedGenerationLoop.run(
+          input: prepared, context: context, constraint: constraint, maxTokens: maxTokens,
+          vocabSize: grammarTokenizer.vocabSize, kvBits: 8
+        ) { chunk in
+          guard !Task.isCancelled else { return false }
+          emit(.text(chunk))
+          return true
+        }
+      }
+      try Task.checkCancellation()
+      return
+    }
     let (stream, producer) = try await model.generateTask(input: input, parameters: parameters)
     try await withTaskCancellationHandler {
       for await event in stream {

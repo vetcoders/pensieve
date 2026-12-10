@@ -1,4 +1,3 @@
-import CodescribeBridge
 import XCTest
 
 @testable import Pensieve
@@ -211,7 +210,7 @@ final class AskAttachmentLifecycleTests: XCTestCase {
   func testValidateForSendRefusesTheMainThread() {
     XCTAssertTrue(Thread.isMainThread)
     XCTAssertThrowsError(try AskAttachmentStore.validateForSend([])) { error in
-      guard case CsError.Agent(let message) = error else {
+      guard case AskAgentError.failure(let message) = error else {
         return XCTFail("expected a main-thread refusal, got \(error)")
       }
       XCTAssertTrue(message.contains("off the main thread"), message)

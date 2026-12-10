@@ -55,7 +55,7 @@ struct Smoke {
         defer { text.cancel() }
         var started = first.stream.makeAsyncIterator()
         guard
-          try await withTaskCancellationHandler(
+          await withTaskCancellationHandler(
             operation: {
               await started.next()
             }, onCancel: { text.cancel() }) == ping
@@ -88,13 +88,32 @@ struct Smoke {
         }
         var chunks = receiving.stream.makeAsyncIterator()
         defer { cancelled.cancel() }
-        _ = await chunks.next()
+        guard
+          await withTaskCancellationHandler(
+            operation: {
+              await chunks.next()
+            }, onCancel: { cancelled.cancel() }) != nil
+        else { throw Failure.emptyResult }
         cancelled.cancel()
         _ = await cancelled.result
         let reconnect = try await pid()
         guard reconnect == ping else { throw Failure.wrongProcess }
+        let guided = MLXRequest(
+          operation: .generate(
+            prompt: "Return an object with ready set to true.", images: [], maxTokens: 64,
+            jsonSchema:
+              #"{"type":"object","properties":{"ready":{"const":true}},"required":["ready"],"additionalProperties":false}"#
+          ),
+          model: args[3], residencyHint: .evictAfter)
+        var json = ""
+        for try await event in client.events(for: guided) {
+          if case .text(let token) = event { json += token }
+        }
+        let payload = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Bool]
+        guard payload == ["ready": true] else { throw Failure.emptyResult }
         print(
-          "PASS on PID \(ping): audio preemption, mid-stream cancellation, fresh XPC connection")
+          "PASS on PID \(ping): audio preemption, mid-stream cancellation, fresh XPC connection and guided JSON"
+        )
       }
       defer { tasks.cancelAll() }
       try await tasks.next()

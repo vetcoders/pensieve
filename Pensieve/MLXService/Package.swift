@@ -5,7 +5,7 @@ let package = Package(
   name: "PensieveMLXService",
   platforms: [.macOS(.v15)],
   dependencies: [
-    .package(path: "../MLXContract"),
+    .package(path: "../Sources/MLXContract"),
     .package(path: "Dependencies/mlx-swift-lm"),
     .package(
       url: "https://github.com/LibraxisAI/mlx-audio-swift.git",

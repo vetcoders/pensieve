@@ -448,6 +448,7 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
   }
 
   private let state = Mutex(CacheState())
+  private static let nativeStoreLock = Mutex(())
   private let allowSystemKeychain: Bool
   private let keychainReader: @Sendable (String, String) -> String?
   private let cacheTTL: TimeInterval
@@ -491,6 +492,13 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
     for provider: OAuthAccountProvider,
     environment: any ProviderEnvironmentManaging
   ) -> OAuthAccountTokens? {
+    let nativeStore = nativeKeychain(provider, environment)
+    if allowSystemKeychain, let native = keychainReader(nativeStore.service, nativeStore.account) {
+      if native == "signed-out" { return nil }
+      if let value = OAuthAccountTokens.decode(from: native, defaultProvider: provider.rawValue) {
+        return value
+      }
+    }
     if let rawEnv = environment.value(forKey: provider.tokenEnvironmentKey),
       let decoded = OAuthAccountTokens.decode(from: rawEnv, defaultProvider: provider.rawValue),
       decoded.hasUsableCredentials
@@ -562,6 +570,15 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
     for provider: OAuthAccountProvider,
     environment: any ProviderEnvironmentManaging
   ) {
+    if allowSystemKeychain {
+      Self.nativeStoreLock.withLock { _ in
+        let keychain = nativeKeychain(provider, environment)
+        if let prior = keychainReader(keychain.service, keychain.account) {
+          guard prior != "signed-out", let data = try? JSONEncoder().encode(tokens) else { return }
+          try? keychain.storeAPIKey(String(decoding: data, as: UTF8.self))
+        }
+      }
+    }
     state.withLock { state in
       state.cachedTokens[provider] = tokens
       state.refreshedTokens[provider] = tokens
@@ -597,6 +614,27 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
         }
       }
     }
+  }
+
+  func persistNative(
+    _ tokens: OAuthAccountTokens?, for provider: OAuthAccountProvider,
+    environment: any ProviderEnvironmentManaging
+  ) throws {
+    let value =
+      try tokens.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+      ?? "signed-out"
+    try Self.nativeStoreLock.withLock { _ in
+      try nativeKeychain(provider, environment).storeAPIKey(value)
+    }
+    invalidateCache()
+  }
+
+  private func nativeKeychain(
+    _ provider: OAuthAccountProvider, _ environment: any ProviderEnvironmentManaging
+  ) -> KeychainProviderAPIKeyStore {
+    let service = environment.value(forKey: KeychainProviderAPIKeyStore.serviceEnvironmentKey)
+    return KeychainProviderAPIKeyStore(
+      service: service, account: "pensieve.oauth." + provider.rawValue)
   }
 
   private func loadFromSystemKeychain(
@@ -1117,7 +1155,7 @@ enum OAuthAccountRuntime {
     return ("", responseID?.isEmpty == true ? nil : responseID)
   }
 
-  private static func urlFormEncode(_ string: String) -> String {
+  static func urlFormEncode(_ string: String) -> String {
     var allowed = CharacterSet.alphanumerics
     allowed.insert(charactersIn: "-._~")
     return string.addingPercentEncoding(withAllowedCharacters: allowed) ?? string

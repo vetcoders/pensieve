@@ -1,5 +1,4 @@
 import AppKit
-import CodescribeBridge
 import Combine
 import CoreGraphics
 import Foundation
@@ -1630,7 +1629,7 @@ final class AppController: ObservableObject {
   func openAgentDocument(
     _ ref: DocumentRef, context: AskContext? = nil, isActive: @escaping @Sendable () -> Bool
   ) async throws -> DocumentToolHost {
-    guard isActive() else { throw CsError.Agent(msg: "The Ask request was stopped.") }
+    guard isActive() else { throw AskAgentError.failure(msg: "The Ask request was stopped.") }
     let canonical = ref.url.standardizedFileURL.resolvingSymlinksInPath()
     let availableRef = appState.allDocuments.first {
       $0.url.standardizedFileURL.resolvingSymlinksInPath() == canonical
@@ -1654,7 +1653,7 @@ final class AppController: ObservableObject {
         }
       } ?? true
     guard explicit || (inWorkspace && contextAllowsWorkspace) else {
-      throw CsError.Agent(msg: "The file is outside this thread's context.")
+      throw AskAgentError.failure(msg: "The file is outside this thread's context.")
     }
     if let availableRef {
       openDocumentWindow(id: availableRef.id)
@@ -1671,12 +1670,12 @@ final class AppController: ObservableObject {
       if let owner, !owner.hasPendingDocumentLoad {
         guard owner.appState.documentSession.identity?.standardized == identity.standardized,
           owner.appState.documentHasEditableBuffer
-        else { throw CsError.Agent(msg: "The document could not be opened for editing.") }
+        else { throw AskAgentError.failure(msg: "The document could not be opened for editing.") }
         return owner.makeAgentDocumentHost()
       }
       try await Task.sleep(for: .milliseconds(20))
     }
-    throw CsError.Agent(
+    throw AskAgentError.failure(
       msg: isActive()
         ? "The document did not finish opening." : "The workspace request was stopped.")
   }

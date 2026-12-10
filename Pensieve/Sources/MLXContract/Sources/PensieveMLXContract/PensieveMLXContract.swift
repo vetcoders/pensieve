@@ -11,7 +11,7 @@ public enum MLXPriority: String, Codable, Sendable {
 
 public enum MLXOperation: Codable, Sendable {
   case transcribe(pcm16kMono: [Float], language: String?, hotwords: [String])
-  case generate(prompt: String, images: [Data], maxTokens: Int)
+  case generate(prompt: String, images: [Data], maxTokens: Int, jsonSchema: String? = nil)
   case embed(text: String)
   case detectSpeech(pcm16kMono: [Float])
   case synthesize(text: String, voice: String?)

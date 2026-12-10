@@ -32,10 +32,13 @@ final class AskAccountState {
     self.bridge =
       bridge
       ?? (AppSupportLocation.isRunningTests()
-        ? InertCodescribeAccountBridge() : LiveCodescribeAccountBridge())
+        ? InertCodescribeAccountBridge() : NativeOAuthAccountBridge())
     self.defaults = defaults
     self.environment = environment
     apiKeySelected = GrokAccount.apiKeyLaneIsPinned(defaults)
+    if bridge == nil, !apiKeySelected, let pinned = GrokAccount.pinnedAccountProvider(defaults) {
+      try? self.bridge.setLaneProvider(lane: .assistive, providerId: pinned)
+    }
   }
 
   func refresh() async {

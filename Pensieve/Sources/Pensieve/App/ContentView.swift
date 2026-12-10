@@ -1,5 +1,4 @@
 import AppKit
-import CodescribeBridge
 import Combine
 import SwiftUI
 import UniformTypeIdentifiers
@@ -652,12 +651,22 @@ private struct AskSurfaceHost: View {
     grokAccount.snapshot.askUsesGrok || codexAccount.snapshot.askUsesCodex
   }
   private var provider: AskProvider {
-    grokAccount.snapshot.askUsesGrok
+    if !usesAccountProvider,
+      !AskReadiness.isReady(.apiKey(providerSettings.apiKey), context: readinessContext),
+      let model = ProcessInfo.processInfo.environment["PENSIEVE_ASK_MLX_MODEL"],
+      !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      (try? Bundle.main.bundleURL.appendingPathComponent(
+        "Contents/XPCServices/PensieveMLXService.xpc"
+      ).checkResourceIsReachable()) == true
+    {
+      return .onDevice
+    }
+    return grokAccount.snapshot.askUsesGrok
       ? grokAccount.snapshot.askProvider(apiKey: providerSettings.apiKey)
       : codexAccount.snapshot.askProvider(apiKey: providerSettings.apiKey)
   }
-  private var apiConfiguration: CsDocumentProvider {
-    CsDocumentProvider(
+  private var apiConfiguration: AskProviderConfiguration {
+    AskProviderConfiguration(
       wire: providerSettings.providerShape.rawValue,
       endpoint: providerSettings.providerShape.normalizeEndpoint(providerSettings.endpoint),
       model: providerSettings.model, apiKey: providerSettings.apiKey)
@@ -686,7 +695,25 @@ private struct AskSurfaceHost: View {
       }
     } composer: {
       if let thread {
-        AskThreadObservation(thread: thread) { observed in composer(observed).composer }
+        AskThreadObservation(thread: thread) { observed in
+          VStack(spacing: 4) {
+            if let request = observed.pendingApproval {
+              GroupBox("Allow this document edit?") {
+                VStack(alignment: .leading) {
+                  ScrollView {
+                    Text(request.summary).textSelection(.enabled).frame(
+                      maxWidth: .infinity, alignment: .leading)
+                  }.frame(maxHeight: 125)
+                  HStack {
+                    Button("Decline") { observed.resolveApproval(request, approved: false) }
+                    Button("Allow once") { observed.resolveApproval(request, approved: true) }
+                  }
+                }
+              }
+            }
+            composer(observed).composer
+          }
+        }
       }
     }
     .task {
@@ -721,7 +748,7 @@ private struct AskSurfaceHost: View {
           provider: provider, configuration: usesAccountProvider ? nil : apiConfiguration,
           initialDocument: seed,
           openDocument: { [weak controller] ref, isActive in
-            guard let controller else { throw CsError.Agent(msg: "The window was closed.") }
+            guard let controller else { throw AskAgentError.failure(msg: "The window was closed.") }
             return try await AskContextSelection.openDocument(
               ref, context: thread.context, controller: controller, isActive: isActive)
           })

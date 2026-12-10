@@ -1,5 +1,4 @@
 import AppKit
-import CodescribeBridge
 import Darwin
 import Foundation
 import Synchronization
@@ -229,7 +228,7 @@ final class AskContextToolTests: XCTestCase {
     }
     let host = try await source.openAgentDocument(ref, isActive: { true })
     let read = try await Task.detached {
-      try host.execute(name: "document_read", argumentsJson: #"{"offset":0,"limit":8000}"#)
+      try await host.execute(name: "document_read", argumentsJson: #"{"offset":0,"limit":8000}"#)
     }.value
     XCTAssertTrue(read.contains("TARGET_UNSAVED"))
     XCTAssertFalse(read.contains("SOURCE_UNSAVED"))
@@ -347,7 +346,8 @@ final class AskContextToolTests: XCTestCase {
   {
     let json = String(
       decoding: try JSONSerialization.data(withJSONObject: arguments), as: UTF8.self)
-    let result = try await Task.detached { try host.execute(name: name, argumentsJson: json) }.value
+    let result = try await Task.detached { try await host.execute(name: name, argumentsJson: json) }
+      .value
     return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.utf8)) as? [String: Any])
   }
 
@@ -540,20 +540,26 @@ final class AskContextToolTests: XCTestCase {
     for path in [link.path, outside.path] {
       let args = String(
         decoding: try JSONSerialization.data(withJSONObject: ["path": path]), as: UTF8.self)
-      XCTAssertThrowsError(try host.execute(name: "workspace_read", argumentsJson: args))
+      do {
+        _ = try await host.execute(name: "workspace_read", argumentsJson: args)
+        XCTFail("An out-of-context path was read")
+      } catch {}
     }
-    XCTAssertThrowsError(try host.execute(name: "document_replace", argumentsJson: "{}"))
+    do {
+      _ = try await host.execute(name: "document_replace", argumentsJson: "{}")
+      XCTFail("An unselected document was edited")
+    } catch {}
     XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "private")
   }
 
-  func testSearchRefusesMainThreadInsteadOfBlockingTheUI() async throws {
+  func testSearchSuspendsWhenCalledFromTheMainActor() async throws {
     let fixture = try Fixture()
     defer { fixture.cleanup() }
     let database = IndexDatabase(databaseURL: fixture.base.appendingPathComponent("index.db"))
     let thread = AskThread(context: AskContext(roots: [fixture.root]))
     let host = await thread.makeHost(documents: [], database: database)
-    XCTAssertThrowsError(
-      try host.execute(name: "workspace_search", argumentsJson: #"{"query":"alpha"}"#))
+    let result = try await invoke(host, "workspace_search", ["query": "alpha"])
+    XCTAssertEqual(result["count"] as? Int, 0)
   }
 
   func testCancelRevokesHostAndIgnoresLateReply() async throws {
@@ -611,21 +617,22 @@ private final class ToolCallingAgent: AskAgentStreaming, Sendable {
   let readResult = Mutex<String?>(nil)
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     let json = try await Task.detached {
-      try workspace.execute(name: "workspace_search", argumentsJson: #"{"query":"alpha beta"}"#)
+      try await workspace.execute(
+        name: "workspace_search", argumentsJson: #"{"query":"alpha beta"}"#)
     }.value
     searchResult.withLock { $0 = json }
     let payload = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
     guard let matches = payload?["matches"] as? [[String: Any]],
       let path = matches.first?["path"] as? String
-    else { throw CsError.Agent(msg: "Missing bound search result") }
+    else { throw AskAgentError.failure(msg: "Missing bound search result") }
     let args = String(
       decoding: try JSONSerialization.data(withJSONObject: ["path": path]), as: UTF8.self)
     let read = try await Task.detached {
-      try workspace.execute(name: "workspace_read", argumentsJson: args)
+      try await workspace.execute(name: "workspace_read", argumentsJson: args)
     }.value
     let readPayload = try JSONSerialization.jsonObject(with: Data(read.utf8)) as? [String: Any]
     readResult.withLock { $0 = readPayload?["text"] as? String }
@@ -643,8 +650,8 @@ private final class HeldAgent: AskAgentStreaming, Sendable {
   let pending = Mutex<CheckedContinuation<String, any Error>?>(nil)
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     try await withCheckedThrowingContinuation { continuation in
       pending.withLock { $0 = continuation }
