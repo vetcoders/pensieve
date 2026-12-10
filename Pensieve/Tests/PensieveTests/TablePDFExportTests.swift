@@ -21,7 +21,7 @@ final class TablePDFExportTests: XCTestCase {
     }
     let rawCells = String(repeating: "<td>12345678</td>", count: 32)
     tableMarkdown += """
-      <div><section><table><tr>\(rawCells)<td><table><tr><td>RAW-END</td></tr></table></td></tr></table></section></div>
+      <div><section><table><tr>\(rawCells)<td><table><tr><td>RAWCELLEND</td></tr></table></td></tr></table></section></div>
 
       After all tables.
       """
@@ -37,7 +37,7 @@ final class TablePDFExportTests: XCTestCase {
     await fulfillment(of: [complete], timeout: 45)
     if let exportError { throw exportError }
     let pdf = try XCTUnwrap(PDFDocument(url: output))
-    for marker in ["END-16", "END-64", "RAW-END", "After all tables."] {
+    for marker in ["END-16", "END-64", "RAWCELLEND", "After all tables."] {
       let selection = try XCTUnwrap(
         pdf.findString(marker).first,
         "Missing PDF text: \(marker). Page: \(String(describing: pdf.page(at: 0)?.bounds(for: .mediaBox))). Text: \(pdf.string ?? "")"

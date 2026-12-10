@@ -7,8 +7,9 @@ struct HTMLExportLinks {
 
   init?(source: URL?, destination: URL?) {
     guard let source, let destination, source.isFileURL, destination.isFileURL else { return nil }
-    let from = destination.deletingLastPathComponent().standardizedFileURL.pathComponents
-    let to = source.deletingLastPathComponent().standardizedFileURL.pathComponents
+    // Relative references follow browser URL resolution, including the spelling of symlink paths.
+    let from = destination.deletingLastPathComponent().standardized.pathComponents
+    let to = source.deletingLastPathComponent().standardized.pathComponents
     let common = zip(from, to).prefix(while: { $0 == $1 }).count
     guard common < from.count || common < to.count else { return nil }
 

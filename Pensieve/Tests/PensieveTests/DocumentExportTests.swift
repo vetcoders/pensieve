@@ -74,6 +74,20 @@ final class DocumentExportTests: XCTestCase {
     XCTAssertEqual(try Data(contentsOf: movedImage.absoluteURL), Data([1, 2, 3]))
   }
 
+  func testRelativeReferencesResolveFromTheFileURLTheBrowserOpens() throws {
+    // Foundation's filesystem standardization may shorten /private/tmp to /tmp.
+    // Browsers resolve a relative URL against the spelling in their address bar.
+    let temporary = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+    let users = URL(fileURLWithPath: "/Users", isDirectory: true)
+    for (notes, exports) in [(temporary, users), (users, temporary)] {
+      let source = notes.appendingPathComponent("source.md")
+      let destination = exports.appendingPathComponent("export.html")
+      let links = try XCTUnwrap(HTMLExportLinks(source: source, destination: destination))
+      let actual = try XCTUnwrap(URL(string: links.reference("image.png"), relativeTo: destination))
+      XCTAssertEqual(actual.absoluteURL.standardized, notes.appendingPathComponent("image.png"))
+    }
+  }
+
   @MainActor
   func testHTMLSaveRebasesExternalScriptsAndResponsiveImages() throws {
     let source = URL(fileURLWithPath: "/tmp/example/notes/note.md")
