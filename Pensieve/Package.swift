@@ -21,6 +21,7 @@ let package = Package(
       name: "Pensieve",
       dependencies: [
         .product(name: "PensieveMLXContract", package: "MLXContract"),
+        .product(name: "PensieveDictationAudio", package: "MLXContract"),
         .product(name: "Markdown", package: "swift-markdown"),
         .product(name: "GRDB", package: "GRDB.swift"),
       ],

@@ -46,13 +46,13 @@ actor ServiceModels {
         throw MLXServiceError.modelUnavailable
       }
       let options = WhisperTranscriptionOptions(
-        language: language, alignWords: true,
+        language: language.whisperCode, alignWords: true,
         hotwords: hotwords.map { .init(term: $0, boost: 2) })
       let result = try await model.transcribe(pcm16kMono: pcm, options: options)
       try Task.checkCancellation()
       emit(
         .transcription(
-          text: result.text, language: result.detectedLanguage,
+          text: result.text, language: language,
           words: result.segments.flatMap { segment in
             (segment.words ?? []).map { MLXWord(text: $0.word, start: $0.start, end: $0.end) }
           }))
@@ -97,10 +97,11 @@ actor ServiceModels {
       let ranges = try model.getSpeechTimestamps(MLXArray(pcm), sampleRate: 16_000)
       try Task.checkCancellation()
       emit(.speechRanges(ranges.map { Double($0.start) / 16_000..<Double($0.end) / 16_000 }))
-    case .synthesize(let text, let voice):
+    case .synthesize(let text, let voice, let language):
       guard !text.isEmpty, text.utf8.count <= 4000,
-        voice.map({ $0.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") } })
-          ?? true
+        !voice.isEmpty, voice.utf8.count <= 64,
+        voice.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }),
+        !language.isEmpty, language.utf8.count <= 16
       else { throw MLXServiceError.invalidRequest }
       guard case .tts(let model) = try await load(request.model, kind: .tts) else {
         throw MLXServiceError.modelUnavailable
@@ -108,7 +109,7 @@ actor ServiceModels {
       // Await the synthesis itself so cancellation never overlaps another
       // model with still-running audio kernels from a detached stream producer.
       let samples = try await model.generate(
-        text: text, voice: voice, refAudio: nil, refText: nil, language: nil,
+        text: text, voice: voice, refAudio: nil, refText: nil, language: language,
         generationParameters: model.defaultGenerationParameters
       ).asArray(Float.self)
       try Task.checkCancellation()
@@ -132,8 +133,9 @@ actor ServiceModels {
     if let resident, resident.id == id, resident.kind == kind { return resident.model }
     self.resident = nil
     Memory.clearCache()
-    let directory = try await modelDirectory(id)
+    let directory = try await modelDirectory(id, requiresTokenizer: kind == .whisper)
     try Task.checkCancellation()
+    try verifyMemoryBeforeLoad()
     let model: Model
     switch kind {
     case .whisper:
@@ -158,6 +160,24 @@ actor ServiceModels {
     try Task.checkCancellation()
     resident = (id, kind, model)
     return model
+  }
+
+  private func verifyMemoryBeforeLoad() throws {
+    let probe = Process()
+    probe.executableURL = URL(fileURLWithPath: "/usr/bin/memory_pressure")
+    probe.arguments = ["-Q"]
+    let output = Pipe()
+    probe.standardOutput = output
+    probe.standardError = FileHandle.nullDevice
+    do { try probe.run() } catch { throw MLXServiceError.memoryPressure }
+    let report = output.fileHandleForReading.readDataToEndOfFile()
+    probe.waitUntilExit()
+    guard probe.terminationStatus == 0,
+      let percentLine = String(decoding: report, as: UTF8.self).split(separator: "\n")
+        .first(where: { $0.hasPrefix("System-wide memory free percentage: ") }),
+      let percent = Int(percentLine.split(separator: " ").last?.dropLast() ?? ""),
+      percent >= 15
+    else { throw MLXServiceError.memoryPressure }
   }
 
   private func generate(
@@ -213,7 +233,7 @@ actor ServiceModels {
     }
   }
 
-  private func modelDirectory(_ id: String) async throws -> URL {
+  private func modelDirectory(_ id: String, requiresTokenizer: Bool) async throws -> URL {
     guard let repo = Repo.ID(rawValue: id) else { throw MLXServiceError.invalidRequest }
     let cache = HubCache.default
     let hub = HubClient(cache: cache)
@@ -229,13 +249,17 @@ actor ServiceModels {
     let directory = config.deletingLastPathComponent()
     let files = try FileManager.default.contentsOfDirectory(
       at: directory, includingPropertiesForKeys: nil)
-    if cached != nil, files.contains(where: { $0.pathExtension == "safetensors" }) {
+    let hasTokenizer = files.contains { $0.lastPathComponent == "tokenizer.json" }
+    if cached != nil, !requiresTokenizer || hasTokenizer,
+      files.contains(where: { $0.pathExtension == "safetensors" })
+    {
       for file in files where file.pathExtension == "safetensors" { try probe(file) }
       return directory
     }
     let snapshot = try await hub.downloadSnapshot(
       of: repo, matching: ["*.json", "*.safetensors", "*.npz", "*.txt", "*.model", "*.pt"])
     try probe(snapshot.appendingPathComponent("config.json"))
+    if requiresTokenizer { try probe(snapshot.appendingPathComponent("tokenizer.json")) }
     return snapshot
   }
 

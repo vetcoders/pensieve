@@ -22,13 +22,26 @@ messages over a private bundled NSXPC connection. The app does not open model fi
   that. A warning clears the cache. Critical pressure cancels generation, rejects waiting text
   and preserves audio until the queued and active audio work settles, then exits the process.
 - The service checks that the model's config and cached weight files can be read inside XPC.
-  Transcription takes at most 28 seconds of 16 kHz mono samples and accepts a language and
-  hotwords. Whisper DTW output is carried through when the checkpoint provides word timings.
+  Transcription takes at most 28 seconds of 16 kHz mono Float32 samples. Its request requires
+  `pl-PL` or `en-US`, mapped to Whisper's `pl` or `en`. Whisper word timestamps are carried through
+  when alignment exists. The synthesis request carries text, voice, and language.
+- Before a cold model load the service runs `memory_pressure -Q`. It refuses the load when
+  the probe fails or reports under 15% system-wide memory free.
 
 The process and cancellation terminology follows the shared runtime direction in x9bus PR 145.
 Pensieve resolves and downloads models inside XPC. x9bus passes a resolved model directory to
 its worker. Pensieve also uses a single resident model rather than independent audio and text
 Metal streams.
+
+## Dictation Tafla
+
+The microphone button in the editor status bar opens the Tafla. Choose PL or EN and press Start.
+Pensieve captures audio through AVAudioEngine and converts it to 16 kHz mono Float32 PCM in the
+app. The audio-priority request decodes snapshots of the current window as partials. A complete
+24-second window commits once, with word timestamps offset from capture start. Stop removes the
+tap and drains the captured tail. Insert puts the committed text at the Markdown editor's selection
+in the same document. Open-note titles, headings and inline code supply bounded hotwords for
+Whisper's decoder. The default checkpoint is the multilingual `openai/whisper-base`.
 
 ## Build and smoke
 
@@ -36,8 +49,9 @@ Run `scripts/build-mlx-service.sh debug` or `scripts/build-mlx-service.sh releas
 Xcode's Metal toolchain and CMake. SwiftPM uses the published LM and audio revisions in the
 service manifest and the committed resolution. The script builds the AOT Metal library from
 the resolved MLX pin. It stages the XPC bundle and `default.metallib` under the SwiftPM bin path.
-The pinned upstream shader installer builds with the macOS 26.2 deployment target. Verify older
-macOS versions separately before distributing this bundle to them.
+The release builder puts the XPC and Metal library in the signed app and records the service's
+package and pins in provenance. The pinned shader library and on-device feature require macOS
+26.2 or newer. The editor retains its macOS 15 deployment target.
 
 For a headless integration check, stage the built `PensieveMLXSmoke` executable in an
 ad-hoc-signed background-only fixture app, with the XPC in `Contents/XPCServices`. Run its
@@ -45,6 +59,12 @@ executable with a 16 kHz mono float32 little-endian PCM fixture, the Hugging Fac
 ID, and the LLM repo ID. The probe requires non-empty text followed by a real transcription
 after audio preemption, verifies both requests ran in one PID, cancels after a fresh text chunk,
 and verifies a new NSXPC connection. The probe does not open the editor or use its profile.
+
+The same fixture also accepts
+`PensieveMLXSmoke --dictation pl-PL openai/whisper-base results.json input.wav ...`.
+It reads the original WAV or M4A through AVAudioFile, feeds the app's PCM converter and dictation
+pipeline, paces the first three seconds, and writes time to the first non-empty partial,
+word-timing count, and committed text to JSON. Use a private results directory for real audio.
 
 ## Ask
 

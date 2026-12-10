@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
   name: "PensieveMLXService",
-  platforms: [.macOS(.v15)],
+  platforms: [.macOS("26.2")],
   dependencies: [
     .package(path: "../Sources/MLXContract"),
     .package(
@@ -38,6 +38,9 @@ let package = Package(
       ]),
     .executableTarget(
       name: "PensieveMLXSmoke",
-      dependencies: [.product(name: "PensieveMLXContract", package: "MLXContract")]),
+      dependencies: [
+        .product(name: "PensieveMLXContract", package: "MLXContract"),
+        .product(name: "PensieveDictationAudio", package: "MLXContract"),
+      ]),
   ]
 )

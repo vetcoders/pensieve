@@ -395,6 +395,8 @@ create_release_snapshot() {
         VERSION \
         Pensieve/Package.swift \
         Pensieve/Package.resolved \
+        Pensieve/MLXService \
+        scripts/build-mlx-service.sh \
         Pensieve/Sources \
         Pensieve/Tests \
         Pensieve/Resources \
@@ -415,6 +417,11 @@ create_release_snapshot() {
         /usr/bin/tail -25 "$resolve_log" >&2 || true
         die "Could not resolve the snapshot's pinned SwiftPM graph — log: $resolve_log"
     fi
+    if ! swift package --package-path "$RELEASE_SNAPSHOT_PKG/MLXService" \
+        --force-resolved-versions resolve >>"$resolve_log" 2>&1; then
+        /usr/bin/tail -25 "$resolve_log" >&2 || true
+        die "Could not resolve the snapshot's pinned MLX graph — log: $resolve_log"
+    fi
     # Build outputs remain writable under .build, but every package input and
     # resolved checkout becomes read-only BEFORE the snapshot is fingerprinted.
     # A later source mutation cannot affect this build, and the fingerprint can
@@ -429,6 +436,11 @@ create_release_snapshot() {
         "$RELEASE_SNAPSHOT_PKG/Resources" \
         "$RELEASE_SNAPSHOT_PKG/scripts" \
         "$RELEASE_SNAPSHOT_PKG/.build/checkouts" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/Package.swift" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/Package.resolved" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/Info.plist" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/Sources" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/.build/checkouts" \
         || die "Could not make the release snapshot inputs read-only."
 
     snapshot_digest="$(build_provenance_runtime_input_digest \
@@ -576,6 +588,11 @@ if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
         /usr/bin/tail -25 "$SOURCE_RESOLVE_LOG" >&2 || true
         die "Could not resolve the source SwiftPM graph — log: $SOURCE_RESOLVE_LOG"
     fi
+    if ! swift package --package-path "$PKG_DIR/MLXService" \
+        --force-resolved-versions resolve >>"$SOURCE_RESOLVE_LOG" 2>&1; then
+        /usr/bin/tail -25 "$SOURCE_RESOLVE_LOG" >&2 || true
+        die "Could not resolve the source MLX graph — log: $SOURCE_RESOLVE_LOG"
+    fi
     build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" \
         || die "Release provenance requires clean runtime inputs at HEAD."
     create_release_snapshot
@@ -660,6 +677,15 @@ SPM_BUNDLE_DIR="$BUILD_BIN_DIR/${APP_NAME}_${APP_NAME}.bundle"
 ok "SwiftPM resources: $SPM_BUNDLE_DIR"
 # END selected SwiftPM products
 
+# Build from the same immutable snapshot and resolved dependency graph.
+XPC_SNAPSHOT="$RELEASE_SNAPSHOT_ROOT/PensieveMLXService.xpc"
+MLX_BUILD_LOG="$DIST_DIR/swift-build-mlx.log"
+if ! /bin/bash "$RELEASE_SNAPSHOT_ROOT/scripts/build-mlx-service.sh" release "$XPC_SNAPSHOT" \
+    >"$MLX_BUILD_LOG" 2>&1; then
+    /usr/bin/tail -35 "$MLX_BUILD_LOG" >&2 || true
+    die "Bundled MLX service failed to build — log: $MLX_BUILD_LOG"
+fi
+
 # ─── Bundle into .app ─────────────────────────────────────────────────────
 log "Building $APP_NAME.app structure"
 rm -f "$DMG_PATH"
@@ -692,6 +718,17 @@ MERMAID_VERSION="$(sed -n '1s/.*Mermaid v\([0-9][0-9.]*[0-9]\).*/\1/p' "$MERMAID
 [[ -n "$MERMAID_VERSION" ]] || die "Cannot extract Mermaid version from banner of $MERMAID_JS"
 /usr/libexec/PlistBuddy -c "Add :PensieveComponentVersions:Mermaid string $MERMAID_VERSION" "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 cp -R "$SPM_BUNDLE_DIR" "$APP_BUNDLE/Contents/Resources/"
+XPC_BUNDLE="$APP_BUNDLE/Contents/XPCServices/PensieveMLXService.xpc"
+mkdir -p "$(dirname "$XPC_BUNDLE")"
+ditto "$XPC_SNAPSHOT" "$XPC_BUNDLE"
+XPC_EXECUTABLE="$XPC_BUNDLE/Contents/MacOS/PensieveMLXService"
+build_provenance_assert_native_payload "$APP_BUNDLE" "$XPC_EXECUTABLE"
+build_provenance_assert_macho_architecture "$XPC_EXECUTABLE" arm64
+if (( APPSTORE )); then
+    sign_code --entitlements "$BUILD_PKG_DIR/Resources/PensieveMLXService.mas.entitlements" "$XPC_BUNDLE"
+else
+    sign_code "$XPC_BUNDLE"
+fi
 ok ".app bundle laid out at $APP_BUNDLE"
 
 # Sanity: bundle structure

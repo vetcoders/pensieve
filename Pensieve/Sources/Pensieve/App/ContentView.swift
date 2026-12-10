@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import PensieveMLXContract
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -16,6 +17,8 @@ struct ContentView: View {
   private var askPresentation: AskPresentationState { askPanelController.presentation }
   private var ownsAsk: Bool { commandSurface.controller === controller }
   @Binding private var hostWindow: NSWindow?
+  @State private var dictation = DictationTake()
+  @State private var showsDictation = false
   @ObservedObject private var providerSettings: ProviderSettings
 
   @MainActor
@@ -74,7 +77,7 @@ struct ContentView: View {
               Color.clear.frame(height: dockPlaceholder)
             }
             if appState.documentHasEditableBuffer {
-              EditorStatusBar()
+              EditorStatusBar(onDictation: toggleDictation)
                 .environmentObject(askThreads)
                 .environmentObject(askPanelController)
                 .opacity(appState.mode == .focus ? 0.45 : 1)
@@ -106,8 +109,24 @@ struct ContentView: View {
             }
           }
         }
+        .overlay(alignment: .bottomTrailing) {
+          if showsDictation {
+            DictationTafla(
+              take: dictation, theme: themeManager.skin,
+              canStart: appState.documentHasEditableBuffer,
+              canInsert: dictation.target == appState.documentSession.identity
+                && appState.documentHasEditableBuffer,
+              start: startDictation,
+              insert: insertDictation,
+              close: toggleDictation
+            )
+            .padding(.trailing, 16)
+            .padding(.bottom, 40 + dockPlaceholder)
+          }
+        }
       }
     }
+    .onDisappear { dictation.cancel() }
     .task(id: ownsAsk && askPanelController.isVisible) {
       if ownsAsk, askPanelController.isVisible {
         _ = askPanelController.ensureThread(context: AskContextSelection.current(in: appState))
@@ -218,6 +237,34 @@ struct ContentView: View {
         SandboxCapabilities.allowsExternalAgentDispatch()
         ? "Dispatch to Agent"
         : SandboxCapabilities.dispatchUnavailableExplanation)
+  }
+
+  private func toggleDictation() {
+    showsDictation.toggle()
+    if !showsDictation { dictation.cancel() }
+  }
+
+  private func startDictation() {
+    guard appState.documentHasEditableBuffer, let identity = appState.documentSession.identity
+    else { return }
+    dictation.start(
+      target: identity, activeText: appState.activeDocumentText, openNotes: appState.openFiles)
+  }
+
+  private func insertDictation() {
+    guard appState.documentHasEditableBuffer,
+      dictation.target == appState.documentSession.identity,
+      !dictation.transcript.isEmpty
+    else { return }
+    guard let editor = hostWindow?.firstResponder as? MarkdownTextView,
+      editor.isEditable, editor.window === hostWindow
+    else {
+      dictation.requireEditorFocus()
+      return
+    }
+    if editor.insertTextAtSelection(dictation.transcript) {
+      dictation.consumeTranscript()
+    }
   }
 
   private var dispatchIntentBinding: Binding<DispatchIntent?> {
@@ -632,9 +679,7 @@ private struct AskSurfaceHost: View {
       !AskReadiness.isReady(.apiKey(providerSettings.apiKey), context: readinessContext),
       let model = ProcessInfo.processInfo.environment["PENSIEVE_ASK_MLX_MODEL"],
       !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-      (try? Bundle.main.bundleURL.appendingPathComponent(
-        "Contents/XPCServices/PensieveMLXService.xpc"
-      ).checkResourceIsReachable()) == true
+      PensieveMLXClient.bundledServiceAvailable
     {
       return .onDevice
     }

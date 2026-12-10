@@ -467,26 +467,30 @@ build_provenance_git_checkout_digest() {
             return 1
         fi
         if ! /usr/bin/cmp -s "$expected_oids_file" "$actual_oids_file"; then
-            # The slow path runs only on rejection and gives the operator the
-            # first exact file instead of a checkout-wide generic error.
+            # Git checks out paths pinned with eol=crlf as CRLF. Compare their
+            # exact checkout representation to the pinned blob and continue
+            # hashing the compiler-visible bytes. Do not execute Git filters.
             while IFS= read -r -d '' record; do
                 metadata="${record%%$'\t'*}"
                 relative="${record#*$'\t'}"
                 mode="${metadata%% *}"
                 case "$mode" in 100644|100755) ;; *) continue ;; esac
                 object_id="${metadata##* }"
-                actual_object_id="$(/usr/bin/git -C "$checkout" hash-object \
-                    --no-filters -- "$relative" 2>/dev/null)" || actual_object_id=""
+                IFS= read -r actual_object_id <&3 || actual_object_id=""
                 [[ "$actual_object_id" == "$object_id" ]] && continue
+                if [[ "$(/usr/bin/git -C "$checkout" check-attr --source HEAD eol -- "$relative")" == *": eol: crlf" ]] \
+                    && [[ "$(
+                        /usr/bin/git -C "$checkout" cat-file blob "$object_id" \
+                            | /usr/bin/perl -pe 's/(?<!\r)\n/\r\n/g' \
+                            | /usr/bin/git -C "$checkout" hash-object --stdin --no-filters
+                    )" == "$actual_object_id" ]]; then
+                    continue
+                fi
                 /bin/rm -R "$work_dir"
                 build_provenance_error \
                     "SwiftPM checkout file bytes differ from committed blob: $checkout/$relative"
                 return 1
-            done <"$tree_file"
-            /bin/rm -R "$work_dir"
-            build_provenance_error \
-                "SwiftPM checkout file bytes differ from committed tree: $checkout"
-            return 1
+            done <"$tree_file" 3<"$actual_oids_file"
         fi
         printf 'working-tree-object-ids-v1\0' >>"$records_file"
         /bin/cat "$actual_oids_file" >>"$records_file" || {
@@ -608,6 +612,11 @@ build_provenance_runtime_input_status() {
         scripts/lib/landing-page.sh \
         Pensieve/Package.swift \
         Pensieve/Package.resolved \
+        Pensieve/MLXService/Package.swift \
+        Pensieve/MLXService/Package.resolved \
+        Pensieve/MLXService/Info.plist \
+        Pensieve/MLXService/Sources \
+        scripts/build-mlx-service.sh \
         Pensieve/Sources \
         Pensieve/Resources \
         Pensieve/scripts 2>/dev/null
@@ -640,6 +649,11 @@ build_provenance_assert_runtime_inputs_clean() {
         scripts/lib/landing-page.sh \
         Pensieve/Package.swift \
         Pensieve/Package.resolved \
+        Pensieve/MLXService/Package.swift \
+        Pensieve/MLXService/Package.resolved \
+        Pensieve/MLXService/Info.plist \
+        Pensieve/MLXService/Sources \
+        scripts/build-mlx-service.sh \
         Pensieve/Sources \
         Pensieve/Resources \
         Pensieve/scripts \
@@ -693,7 +707,7 @@ build_provenance_assert_head() {
 # Smoke harnesses are outside the release recipe.
 build_provenance_runtime_input_digest() {
     local repo_root="$1"
-    local package_root sources_root resources_root package_scripts_root
+    local package_root sources_root resources_root package_scripts_root mlx_root
     local work_dir paths_file records_file path relative digest
     local package_resolved checkouts_root pin_count pin_index pin_identity pin_location pin_revision
     local checkout candidate candidate_revision candidate_origin expected_origin matches checkout_digest
@@ -706,8 +720,7 @@ build_provenance_runtime_input_digest() {
     sources_root="$package_root/Sources"
     resources_root="$package_root/Resources"
     package_scripts_root="$package_root/scripts"
-    package_resolved="$package_root/Package.resolved"
-    checkouts_root="$package_root/.build/checkouts"
+    mlx_root="$package_root/MLXService"
 
     for path in \
         "$repo_root/VERSION" \
@@ -748,6 +761,11 @@ build_provenance_runtime_input_digest() {
             "$repo_root/scripts/lib/landing-page.sh"
         /usr/bin/find "$sources_root" "$resources_root" "$package_scripts_root" \
             ! -name .DS_Store \( -type f -o -type l \) -print0
+        if [[ -d "$mlx_root" ]]; then
+            printf '%s\0' "$repo_root/scripts/build-mlx-service.sh" \
+                "$mlx_root/Package.swift" "$mlx_root/Package.resolved" "$mlx_root/Info.plist"
+            /usr/bin/find "$mlx_root/Sources" ! -name .DS_Store \( -type f -o -type l \) -print0
+        fi
     } | LC_ALL=C /usr/bin/sort -zu >"$paths_file"; then
         /bin/rm -R "$work_dir"
         build_provenance_error "could not enumerate runtime inputs"
@@ -764,85 +782,91 @@ build_provenance_runtime_input_digest() {
         fi
     done <"$paths_file"
 
-    pin_count="$(/usr/bin/plutil -extract pins raw -n "$package_resolved" 2>/dev/null)" || {
-        /bin/rm -R "$work_dir"
-        build_provenance_error "could not read dependency pins from $package_resolved"
-        return 1
-    }
-    [[ "$pin_count" =~ ^[0-9]+$ ]] || {
-        /bin/rm -R "$work_dir"
-        build_provenance_error "Package.resolved has an invalid pins array"
-        return 1
-    }
-    if (( pin_count > 0 )) && [[ ! -d "$checkouts_root" ]]; then
-        /bin/rm -R "$work_dir"
-        build_provenance_error "SwiftPM checkouts are missing; run 'swift package resolve' first"
-        return 1
-    fi
+    for package_resolved in "$package_root/Package.resolved" "$mlx_root/Package.resolved"; do
+        if [[ "$package_resolved" == "$mlx_root/"* && ! -d "$mlx_root" ]]; then
+            continue
+        fi
+        checkouts_root="${package_resolved%/*}/.build/checkouts"
+        pin_count="$(/usr/bin/plutil -extract pins raw -n "$package_resolved" 2>/dev/null)" || {
+            /bin/rm -R "$work_dir"
+            build_provenance_error "could not read dependency pins from $package_resolved"
+            return 1
+        }
+        [[ "$pin_count" =~ ^[0-9]+$ ]] || {
+            /bin/rm -R "$work_dir"
+            build_provenance_error "Package.resolved has an invalid pins array"
+            return 1
+        }
+        if (( pin_count > 0 )) && [[ ! -d "$checkouts_root" ]]; then
+            /bin/rm -R "$work_dir"
+            build_provenance_error "SwiftPM checkouts are missing; run 'swift package resolve' first"
+            return 1
+        fi
 
-    pin_index=0
-    while (( pin_index < pin_count )); do
-        pin_identity="$(/usr/bin/plutil -extract "pins.$pin_index.identity" raw -n \
-            "$package_resolved" 2>/dev/null)" || {
-            /bin/rm -R "$work_dir"
-            build_provenance_error "Package.resolved pin $pin_index has no identity"
-            return 1
-        }
-        pin_location="$(/usr/bin/plutil -extract "pins.$pin_index.location" raw -n \
-            "$package_resolved" 2>/dev/null)" || {
-            /bin/rm -R "$work_dir"
-            build_provenance_error "Package.resolved pin $pin_identity has no location"
-            return 1
-        }
-        pin_revision="$(/usr/bin/plutil -extract "pins.$pin_index.state.revision" raw -n \
-            "$package_resolved" 2>/dev/null)" || {
-            /bin/rm -R "$work_dir"
-            build_provenance_error "Package.resolved pin $pin_identity has no revision"
-            return 1
-        }
-        [[ "$pin_identity" =~ ^[A-Za-z0-9._-]+$ && "$pin_revision" =~ ^[0-9a-f]{40}$ ]] || {
-            /bin/rm -R "$work_dir"
-            build_provenance_error "Package.resolved contains an unsafe pin identity or revision"
-            return 1
-        }
-        expected_origin="$(build_provenance_normalize_repository_location "$pin_location")" || {
-            /bin/rm -R "$work_dir"
-            return 1
-        }
-        matches=0
-        checkout=""
-        for candidate in "$checkouts_root"/*; do
-            [[ -e "$candidate/.git" ]] || continue
-            candidate_revision="$(/usr/bin/git -C "$candidate" rev-parse HEAD 2>/dev/null)" \
-                || continue
-            [[ "$candidate_revision" == "$pin_revision" ]] || continue
-            candidate_origin="$(build_provenance_checkout_origin "$candidate" 2>/dev/null)" \
-                || continue
-            [[ "$candidate_origin" == "$expected_origin" ]] || continue
-            checkout="$candidate"
-            matches=$((matches + 1))
+        pin_index=0
+        while (( pin_index < pin_count )); do
+            pin_identity="$(/usr/bin/plutil -extract "pins.$pin_index.identity" raw -n \
+                "$package_resolved" 2>/dev/null)" || {
+                /bin/rm -R "$work_dir"
+                build_provenance_error "Package.resolved pin $pin_index has no identity"
+                return 1
+            }
+            pin_location="$(/usr/bin/plutil -extract "pins.$pin_index.location" raw -n \
+                "$package_resolved" 2>/dev/null)" || {
+                /bin/rm -R "$work_dir"
+                build_provenance_error "Package.resolved pin $pin_identity has no location"
+                return 1
+            }
+            pin_revision="$(/usr/bin/plutil -extract "pins.$pin_index.state.revision" raw -n \
+                "$package_resolved" 2>/dev/null)" || {
+                /bin/rm -R "$work_dir"
+                build_provenance_error "Package.resolved pin $pin_identity has no revision"
+                return 1
+            }
+            [[ "$pin_identity" =~ ^[A-Za-z0-9._-]+$ && "$pin_revision" =~ ^[0-9a-f]{40}$ ]] || {
+                /bin/rm -R "$work_dir"
+                build_provenance_error "Package.resolved contains an unsafe pin identity or revision"
+                return 1
+            }
+            expected_origin="$(build_provenance_normalize_repository_location "$pin_location")" || {
+                /bin/rm -R "$work_dir"
+                return 1
+            }
+            matches=0
+            checkout=""
+            for candidate in "$checkouts_root"/*; do
+                [[ -e "$candidate/.git" ]] || continue
+                candidate_revision="$(/usr/bin/git -C "$candidate" rev-parse HEAD 2>/dev/null)" \
+                    || continue
+                [[ "$candidate_revision" == "$pin_revision" ]] || continue
+                candidate_origin="$(build_provenance_checkout_origin "$candidate" 2>/dev/null)" \
+                    || continue
+                [[ "$candidate_origin" == "$expected_origin" ]] || continue
+                checkout="$candidate"
+                matches=$((matches + 1))
+            done
+            if (( matches != 1 )); then
+                /bin/rm -R "$work_dir"
+                build_provenance_error \
+                    "Package.resolved pin $pin_identity@$pin_revision matched $matches exact checkouts"
+                return 1
+            fi
+            checkout_digest="$(build_provenance_git_checkout_digest "$checkout")" || {
+                /bin/rm -R "$work_dir"
+                return 1
+            }
+            printf 'package-pin\0%s\0%s\0%s\0' \
+                "$pin_identity" "$expected_origin" "$pin_revision" >>"$records_file" || {
+                /bin/rm -R "$work_dir"
+                return 1
+            }
+            if ! printf 'package-checkout-sha256\0%s\0%s\0' \
+                "$pin_identity" "$checkout_digest" >>"$records_file"; then
+                /bin/rm -R "$work_dir"
+                return 1
+            fi
+            pin_index=$((pin_index + 1))
         done
-        if (( matches != 1 )); then
-            /bin/rm -R "$work_dir"
-            build_provenance_error \
-                "Package.resolved pin $pin_identity@$pin_revision matched $matches exact checkouts"
-            return 1
-        fi
-        checkout_digest="$(build_provenance_git_checkout_digest "$checkout")" || {
-            /bin/rm -R "$work_dir"
-            return 1
-        }
-        printf 'package-pin\0%s\0%s\0%s\0' \
-            "$pin_identity" "$expected_origin" "$pin_revision" >>"$records_file" || {
-            /bin/rm -R "$work_dir"
-            return 1
-        }
-        if ! printf 'package-checkout-sha256\0%s\0%s\0' \
-            "$pin_identity" "$checkout_digest" >>"$records_file"; then
-            /bin/rm -R "$work_dir"
-            return 1
-        fi
-        pin_index=$((pin_index + 1))
     done
 
     digest="$(build_provenance_sha256_file "$records_file")" || {
@@ -914,6 +938,11 @@ build_provenance_commit_runtime_input_digest() (
     snapshot_package="$snapshot_root/Pensieve"
     resolve_log="$work_dir/swift-resolve.log"
     /bin/mkdir -p "$snapshot_root" || return 1
+    # Older commits and hermetic provenance fixtures predate the service.
+    set --
+    if /usr/bin/git -C "$repo_root" cat-file -e "$commit:Pensieve/MLXService/Package.swift" 2>/dev/null; then
+        set -- Pensieve/MLXService scripts/build-mlx-service.sh
+    fi
     if ! /usr/bin/git -C "$repo_root" archive --format=tar "$commit" -- \
         VERSION \
         Pensieve/Package.swift \
@@ -925,7 +954,7 @@ build_provenance_commit_runtime_input_digest() (
         scripts/lib/bundle-identity.sh \
         scripts/lib/build-keychain.sh \
         scripts/lib/build-provenance.sh \
-        scripts/lib/landing-page.sh \
+        scripts/lib/landing-page.sh "$@" \
         | /usr/bin/tar -xf - -C "$snapshot_root"; then
         build_provenance_error \
             "could not materialize runtime inputs from commit $commit"
@@ -947,6 +976,13 @@ build_provenance_commit_runtime_input_digest() (
             "fresh resolution rewrote Package.resolved from commit $commit"
         return 1
     }
+    if [[ -d "$snapshot_package/MLXService" ]]; then
+        "$swift_executable" package --package-path "$snapshot_package/MLXService" \
+            --force-resolved-versions resolve >"$resolve_log" 2>&1 || {
+            /usr/bin/tail -25 "$resolve_log" >&2 || true
+            return 1
+        }
+    fi
     digest="$(build_provenance_runtime_input_digest "$snapshot_root")" \
         || return 1
     build_provenance_is_sha256 "$digest" || return 1

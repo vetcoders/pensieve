@@ -9,12 +9,24 @@ public enum MLXPriority: String, Codable, Sendable {
   case audio, text
 }
 
+public enum MLXTranscriptionLanguage: String, CaseIterable, Codable, Sendable {
+  case polish = "pl-PL"
+  case english = "en-US"
+
+  public var whisperCode: String {
+    switch self {
+    case .polish: "pl"
+    case .english: "en"
+    }
+  }
+}
+
 public enum MLXOperation: Codable, Sendable {
-  case transcribe(pcm16kMono: [Float], language: String?, hotwords: [String])
+  case transcribe(pcm16kMono: [Float], language: MLXTranscriptionLanguage, hotwords: [String])
   case generate(prompt: String, images: [Data], maxTokens: Int, jsonSchema: String? = nil)
   case embed(text: String)
   case detectSpeech(pcm16kMono: [Float])
-  case synthesize(text: String, voice: String?)
+  case synthesize(text: String, voice: String, language: String)
   case ping
 
   public var priority: MLXPriority {
@@ -57,7 +69,7 @@ public struct MLXWord: Codable, Sendable, Equatable {
 public enum MLXEvent: Codable, Sendable {
   case pid(Int32)
   case text(String)
-  case transcription(text: String, language: String?, words: [MLXWord])
+  case transcription(text: String, language: MLXTranscriptionLanguage, words: [MLXWord])
   case embedding([Float])
   case speechRanges([Range<Double>])
   case pcm(samples: [Float], sampleRate: Int)
@@ -75,7 +87,7 @@ public enum MLXServiceError: String, Codable, LocalizedError, Sendable {
     case .modelUnavailable: "The on-device model could not be opened."
     case .inferenceFailed: "The on-device model could not complete the request."
     case .preempted: "Local text generation stopped to give dictation priority."
-    case .memoryPressure: "Local text generation stopped under critical memory pressure."
+    case .memoryPressure: "The on-device AI service could not continue under memory pressure."
     }
   }
 }
@@ -95,6 +107,13 @@ public protocol OnDeviceMLXSessionProtocol: Sendable {
 
 public struct PensieveMLXClient: OnDeviceMLXSessionProtocol {
   public static let serviceName = "io.vetcoders.pensieve.mlx"
+
+  public static var bundledServiceAvailable: Bool {
+    guard #available(macOS 26.2, *) else { return false }
+    let service = Bundle.main.bundleURL.appendingPathComponent(
+      "Contents/XPCServices/PensieveMLXService.xpc")
+    return FileManager.default.fileExists(atPath: service.path)
+  }
 
   public init() {}
 

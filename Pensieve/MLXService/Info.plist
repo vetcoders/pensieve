@@ -10,6 +10,8 @@
   <string>XPC!</string>
   <key>CFBundleVersion</key>
   <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>26.2</string>
   <key>XPCService</key>
   <dict>
     <key>RunLoopType</key>

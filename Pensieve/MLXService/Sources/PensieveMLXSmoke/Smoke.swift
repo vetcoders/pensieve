@@ -9,8 +9,21 @@ struct Smoke {
 
   static let client = PensieveMLXClient()
 
-  static func main() async throws {
+  static func main() async {
+    do {
+      try await run()
+    } catch {
+      FileHandle.standardError.write(Data("PensieveMLXSmoke: \(error)\n".utf8))
+      exit(EXIT_FAILURE)
+    }
+  }
+
+  private static func run() async throws {
     let args = CommandLine.arguments
+    if args.dropFirst().first == "--dictation" {
+      try await DictationSmoke.run(Array(args.dropFirst(2)))
+      return
+    }
     guard args.count == 4 else {
       print("usage: PensieveMLXSmoke speech-f32le-16k.pcm owner/whisper-model owner/llm-model")
       throw Failure.usage
@@ -62,7 +75,7 @@ struct Smoke {
         else { throw Failure.wrongProcess }
         let audioStart = clock.now
         let speech = MLXRequest(
-          operation: .transcribe(pcm16kMono: pcm, language: "en", hotwords: []),
+          operation: .transcribe(pcm16kMono: pcm, language: .english, hotwords: []),
           model: args[2], residencyHint: .evictAfter)
         var transcript = false
         for try await event in client.events(for: speech) {
