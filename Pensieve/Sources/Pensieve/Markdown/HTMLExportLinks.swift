@@ -38,6 +38,17 @@ struct HTMLExportLinks {
     return original
   }
 
+  /// `reference` for an attribute value as it is spelled in raw HTML, where the
+  /// leading `#` or `?` may be a character reference: the browser decodes
+  /// `href="&#35;here"` to the same fragment-only link as `href="#here"`. Only
+  /// the first character decides, so only the first character is decoded, and
+  /// the author's spelling is kept behind the inserted prefix.
+  private func referencesThisDocument(rawAttributeValue value: String) -> Bool {
+    if reference(value) != value { return true }
+    let range = NSRange(location: 0, length: (value as NSString).length)
+    return Self.leadingFragmentOrQueryReference.firstMatch(in: value, range: range) != nil
+  }
+
   /// Only hyperlinks to this document need editing. Leave all resource
   /// attributes, CSS, script bodies, comments and literal examples verbatim.
   func rawHTML(_ html: String) -> String {
@@ -60,8 +71,7 @@ struct HTMLExportLinks {
             $0.location != NSNotFound
           })
         else { continue }
-        let original = text.substring(with: value)
-        if reference(original) != original {
+        if referencesThisDocument(rawAttributeValue: text.substring(with: value)) {
           output.insert(
             HTMLEmitter.escapeAttribute(documentReference), at: attributes.location + value.location
           )
@@ -75,6 +85,11 @@ struct HTMLExportLinks {
     pattern:
       #"(?is)<!--.*?(?:-->|$)|<(script|style|textarea|title)(?=[\s/>])(?:[^>"']|"[^"]*"|'[^']*')*>.*?(?:</\1\s*>|$)|<([a-z][a-z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*)>"#
   )
+  /// `#` (35, 0x23, `&num;`) or `?` (63, 0x3F, `&quest;`) written as a character
+  /// reference. A numeric reference is decoded without its semicolon too, but
+  /// not when another digit follows: `&#350;` is a different character.
+  private static let leadingFragmentOrQueryReference = try! NSRegularExpression(
+    pattern: #"^&(?:#0*(?:35|63)(?![0-9])|#[xX]0*(?:23|3[fF])(?![0-9a-fA-F])|(?:num|quest);)"#)
   private static let attributes = try! NSRegularExpression(
     pattern: #"(?i)\s+([^\s/="'<>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?"#)
 }

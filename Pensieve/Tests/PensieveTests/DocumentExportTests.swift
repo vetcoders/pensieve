@@ -127,6 +127,30 @@ final class DocumentExportTests: XCTestCase {
     XCTAssertTrue(document.bodyHTML.contains("href=\"./../export/note.html?q=1#here\""))
   }
 
+  /// A browser decodes `&#35;here` to the same fragment-only link as `#here`.
+  /// Under the export's base element both must name the exported document, or
+  /// the link leaves for the source directory.
+  func testFragmentAndQueryLinksSpelledAsCharacterReferencesStayInTheDocument() throws {
+    let links = try XCTUnwrap(
+      HTMLExportLinks(
+        source: URL(fileURLWithPath: "/tmp/example/notes/note.md"),
+        destination: URL(fileURLWithPath: "/tmp/example/export/note.html")))
+    let here = "./../export/note.html"
+    for value in ["&#35;a", "&#035;a", "&#x23;a", "&#X0023;a", "&num;a", "&#35a"] {
+      XCTAssertEqual(
+        links.rawHTML("<a href=\"\(value)\">x</a>"), "<a href=\"\(here)\(value)\">x</a>", value)
+    }
+    for value in ["&#63;q=1", "&#x3f;q", "&#X3F;q", "&quest;q"] {
+      XCTAssertEqual(
+        links.rawHTML("<area href='\(value)'>"), "<area href='\(here)\(value)'>", value)
+    }
+    // Other characters, however similar their spelling, are ordinary paths.
+    for value in ["&#350;.html", "&#x23a;.html", "&#x3fa;.html", "&amp;a", "&num", "&numero;a"] {
+      let html = "<a href=\"\(value)\">x</a>"
+      XCTAssertEqual(links.rawHTML(html), html, value)
+    }
+  }
+
   @MainActor
   func testHTMLSaveInSourceDirectoryAndUntitledBuffersUsesBrowserBase() throws {
     let source = URL(fileURLWithPath: "/tmp/example/note.md")
