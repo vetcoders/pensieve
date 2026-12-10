@@ -1,22 +1,41 @@
 import Foundation
 
-/// Literal document search. Both replacement paths consume these same ranges.
+/// Document search. Both replacement paths consume these same ranges.
 struct DocumentFindOptions: Equatable {
   var matchCase = false
   var wholeWords = false
 
+  var useRegex = false
+
+  func expression(for query: String) throws -> NSRegularExpression {
+    var options: NSRegularExpression.Options = [.anchorsMatchLines]
+    if !matchCase { options.insert(.caseInsensitive) }
+    return try NSRegularExpression(pattern: query, options: options)
+  }
+
+  private func accepts(_ range: NSRange, in text: NSString) -> Bool {
+    !wholeWords
+      || (!Self.isWordScalar(in: text, at: range.location - 1)
+        && !Self.isWordScalar(in: text, at: NSMaxRange(range)))
+  }
+
   func matches(in text: NSString, query: String) -> [NSRange] {
     guard !query.isEmpty else { return [] }
+    if useRegex {
+      guard let expression = try? expression(for: query) else { return [] }
+      let fullRange = NSRange(location: 0, length: text.length)
+      return expression.matches(in: text as String, range: fullRange).compactMap { match in
+        // The editor selects and highlights text spans, so skip empty matches.
+        match.range.length > 0 && accepts(match.range, in: text) ? match.range : nil
+      }
+    }
     let comparison: NSString.CompareOptions = matchCase ? [] : [.caseInsensitive]
     var ranges: [NSRange] = []
     var remaining = NSRange(location: 0, length: text.length)
     while remaining.length > 0 {
       let found = text.range(of: query, options: comparison, range: remaining)
       guard found.location != NSNotFound, found.length > 0 else { break }
-      if !wholeWords
-        || (!Self.isWordScalar(in: text, at: found.location - 1)
-          && !Self.isWordScalar(in: text, at: NSMaxRange(found)))
-      {
+      if accepts(found, in: text) {
         ranges.append(found)
       }
       let next = NSMaxRange(found)
