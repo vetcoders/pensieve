@@ -564,7 +564,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   private var findMatches: [NSRange] = []
   private var findMatchesNeedRefresh = true
   private var regexSearch: Task<Void, Never>?
-  private var pendingFindAction: ((MarkdownEditorSurface) -> Void)?
+  private var pendingFindActions: [(MarkdownEditorSurface) -> Void] = []
   private var findStatus: DocumentFindStatus = .ready
   private var lastNotifiedFindStatus: DocumentFindStatus?
   private var activeFindMatchIndex: Int?
@@ -1720,7 +1720,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   private func cancelRegexSearch() {
     regexSearch?.cancel()
     regexSearch = nil
-    pendingFindAction = nil
+    pendingFindActions.removeAll()
   }
 
   func clearFindHighlights() {
@@ -1739,7 +1739,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
       refreshFindMatches()
     }
     if regexSearch != nil {
-      pendingFindAction = { $0.selectFindMatch(direction: direction) }
+      pendingFindActions.append { $0.selectFindMatch(direction: direction) }
       return
     }
     guard !findMatches.isEmpty else { return }
@@ -1776,7 +1776,9 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   func replaceCurrentFindMatch(query: String, replacement: String) {
     updateFind(query: query, visible: true, options: findOptions)
     if regexSearch != nil {
-      pendingFindAction = { $0.replaceCurrentFindMatch(query: query, replacement: replacement) }
+      pendingFindActions.append {
+        $0.replaceCurrentFindMatch(query: query, replacement: replacement)
+      }
       return
     }
     if activeFindMatchIndex == nil {
@@ -1792,8 +1794,9 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     textStorage.replaceCharacters(in: range, with: replacement)
     textContentStorage.refreshHighlighting()
     textView.setSelectedRange(
-      NSRange(location: range.location, length: (replacement as NSString).length))
+      NSRange(location: range.location + (replacement as NSString).length, length: 0))
     textView.didChangeText()
+    self.activeFindMatchIndex = nil
     refreshFindMatches()
     selectFindMatch(direction: .forward)
   }
@@ -1801,7 +1804,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   func replaceAllFindMatches(query: String, replacement: String) {
     updateFind(query: query, visible: true, options: findOptions)
     if regexSearch != nil {
-      pendingFindAction = { $0.replaceAllFindMatches(query: query, replacement: replacement) }
+      pendingFindActions.append { $0.replaceAllFindMatches(query: query, replacement: replacement) }
       return
     }
     guard !findMatches.isEmpty else { return }
@@ -1857,9 +1860,11 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
         self.regexSearch = nil
         self.findStatus = result.status
         self.publishFindMatches(result.ranges)
-        let action = self.pendingFindAction
-        self.pendingFindAction = nil
-        if result.status == .ready { action?(self) }
+        let actions = self.pendingFindActions
+        self.pendingFindActions.removeAll()
+        if result.status == .ready {
+          for action in actions { action(self) }
+        }
       }
       notifyFindStateChanged()
       return
