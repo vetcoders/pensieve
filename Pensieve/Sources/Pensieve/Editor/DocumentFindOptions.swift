@@ -1,11 +1,70 @@
 import Foundation
 
-/// Literal document search. Both replacement paths consume these same ranges.
-struct DocumentFindOptions: Equatable {
+enum DocumentFindStatus: Sendable {
+  case ready, searching, invalidPattern, timedOut
+}
+
+/// Document search. Both replacement paths consume these same ranges.
+struct DocumentFindOptions: Equatable, Sendable {
   var matchCase = false
   var wholeWords = false
 
-  func matches(in text: NSString, query: String) -> [NSRange] {
+  var useRegex = false
+
+  func expression(for query: String) throws -> NSRegularExpression {
+    var options: NSRegularExpression.Options = [.anchorsMatchLines]
+    if !matchCase { options.insert(.caseInsensitive) }
+    let expression = try NSRegularExpression(pattern: query, options: options)
+    guard wholeWords else { return expression }
+    // Put the constraints inside the expression so alternatives and lazy
+    // quantifiers can backtrack to a match that ends on a word boundary.
+    let word = #"[\p{L}\p{M}\p{N}\p{Pc}]"#
+    return try NSRegularExpression(pattern: "(?<!\(word))(?:\(query))(?!\(word))", options: options)
+  }
+
+  private func accepts(_ range: NSRange, in text: NSString) -> Bool {
+    !wholeWords
+      || (!Self.isWordScalar(in: text, at: range.location - 1)
+        && !Self.isWordScalar(in: text, at: NSMaxRange(range)))
+  }
+
+  struct RegexResult: Sendable {
+    let ranges: [NSRange]
+    let status: DocumentFindStatus
+  }
+
+  /// Progress callbacks allow ICU to stop even between completed matches.
+  /// A partial search must never be presented to either replacement path.
+  @concurrent
+  func regexMatches(in text: String, query: String, budget: Duration = .seconds(1)) async
+    -> RegexResult
+  {
+    let deadline = ContinuousClock.now.advanced(by: budget)
+    guard !Task.isCancelled, ContinuousClock.now < deadline else {
+      return RegexResult(ranges: [], status: .timedOut)
+    }
+    guard let expression = try? expression(for: query) else {
+      return RegexResult(ranges: [], status: .invalidPattern)
+    }
+    var ranges: [NSRange] = []
+    var interrupted = false
+    expression.enumerateMatches(
+      in: text, options: [.reportProgress], range: NSRange(text.startIndex..., in: text)
+    ) { match, flags, stop in
+      if Task.isCancelled || ContinuousClock.now >= deadline || flags.contains(.internalError) {
+        interrupted = true
+        stop.pointee = true
+      } else if let match, match.range.length > 0 {
+        ranges.append(match.range)
+      }
+    }
+    if interrupted || ContinuousClock.now >= deadline || Task.isCancelled {
+      return RegexResult(ranges: [], status: .timedOut)
+    }
+    return RegexResult(ranges: ranges, status: .ready)
+  }
+
+  func literalMatches(in text: NSString, query: String) -> [NSRange] {
     guard !query.isEmpty else { return [] }
     let comparison: NSString.CompareOptions = matchCase ? [] : [.caseInsensitive]
     var ranges: [NSRange] = []
@@ -13,10 +72,7 @@ struct DocumentFindOptions: Equatable {
     while remaining.length > 0 {
       let found = text.range(of: query, options: comparison, range: remaining)
       guard found.location != NSNotFound, found.length > 0 else { break }
-      if !wholeWords
-        || (!Self.isWordScalar(in: text, at: found.location - 1)
-          && !Self.isWordScalar(in: text, at: NSMaxRange(found)))
-      {
+      if accepts(found, in: text) {
         ranges.append(found)
       }
       let next = NSMaxRange(found)

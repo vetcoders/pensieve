@@ -1,28 +1,29 @@
-import CodescribeBridge
 import Foundation
 import Synchronization
 
 /// Workspace membership gates every path. Opening a file selects a live
 /// DocumentToolHost, which remains the authority for revisions and undo.
-final class WorkspaceToolHost: CsDocumentToolHost, Sendable {
+final class WorkspaceToolHost: AskToolHosting, Sendable {
   private static let defaultSearchLimit = 5
   private static let searchLimitRange = 1...20
   private static let maximumReadCharacters = 8000
 
-  private let search: @Sendable (String, Int) throws -> String
+  private let search: @Sendable (String, Int) async throws -> String
   private let containsPath: @Sendable (String) -> Bool
   private let readFile: @Sendable (String) throws -> String
   private let active = Mutex(true)
   private let selectedDocument = Mutex<(path: String, host: DocumentToolHost)?>(nil)
   private let openDocument:
-    (@Sendable (String, @escaping @Sendable () -> Bool) throws -> DocumentToolHost)?
+    (@Sendable (String, @escaping @Sendable () -> Bool) async throws -> DocumentToolHost)?
 
   init(
-    search: @escaping @Sendable (String, Int) throws -> String,
+    search: @escaping @Sendable (String, Int) async throws -> String,
     containsPath: @escaping @Sendable (String) -> Bool,
     readFile: @escaping @Sendable (String) throws -> String,
     initialDocument: (path: String, host: DocumentToolHost)? = nil,
-    openDocument: (@Sendable (String, @escaping @Sendable () -> Bool) throws -> DocumentToolHost)? =
+    openDocument: (
+      @Sendable (String, @escaping @Sendable () -> Bool) async throws -> DocumentToolHost
+    )? =
       nil
   ) {
     self.search = search
@@ -44,7 +45,9 @@ final class WorkspaceToolHost: CsDocumentToolHost, Sendable {
     selected?.host.invalidate()
   }
 
-  func execute(name: String, argumentsJson arguments: String) throws -> String {
+  @concurrent
+  func execute(name: String, argumentsJson arguments: String) async throws -> String {
+    try Task.checkCancellation()
     guard isActive() else { throw failure("This workspace session is no longer active.") }
     let data = Data(arguments.utf8)
     let decoder = JSONDecoder()
@@ -54,7 +57,7 @@ final class WorkspaceToolHost: CsDocumentToolHost, Sendable {
       guard containsPath(request.path), let openDocument else {
         throw failure("The document cannot be opened from this workspace.")
       }
-      let host = try openDocument(request.path, { [weak self] in self?.isActive() == true })
+      let host = try await openDocument(request.path, { [weak self] in self?.isActive() == true })
       guard isActive() else {
         host.invalidate()
         throw failure("This workspace session is no longer active.")
@@ -75,7 +78,7 @@ final class WorkspaceToolHost: CsDocumentToolHost, Sendable {
       guard let host = selectedDocument.withLock({ $0?.host }) else {
         throw failure("Open a workspace document with document_open first.")
       }
-      return try host.execute(name: name, argumentsJson: arguments)
+      return try await host.execute(name: name, argumentsJson: arguments)
     case "workspace_search":
       let request = try decoder.decode(Search.self, from: data)
       let query = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -86,7 +89,7 @@ final class WorkspaceToolHost: CsDocumentToolHost, Sendable {
       guard Self.searchLimitRange.contains(limit) else {
         throw failure("Limit must be from 1 to 20.")
       }
-      return try search(query, limit)
+      return try await search(query, limit)
     case "workspace_read":
       let request = try decoder.decode(Read.self, from: data)
       guard !request.path.isEmpty else {
@@ -101,7 +104,7 @@ final class WorkspaceToolHost: CsDocumentToolHost, Sendable {
         throw failure("Path is outside this workspace.")
       }
       if let selected = selectedDocument.withLock({ $0 }), selected.path == request.path {
-        let live = try selected.host.execute(
+        let live = try await selected.host.execute(
           name: "document_read",
           argumentsJson: try json(["offset": offset, "limit": limit]))
         var payload =
@@ -126,7 +129,7 @@ final class WorkspaceToolHost: CsDocumentToolHost, Sendable {
     }
   }
 
-  private func failure(_ message: String) -> CsError { .Agent(msg: message) }
+  private func failure(_ message: String) -> AskAgentError { .failure(msg: message) }
 
   private func json(_ value: [String: Any]) throws -> String {
     String(

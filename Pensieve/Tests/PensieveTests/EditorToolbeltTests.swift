@@ -156,7 +156,6 @@ final class EditorToolbeltTests: XCTestCase {
         EditorToolbelt.reloadIdentifier,
         EditorToolbelt.autoReloadIdentifier,
         EditorToolbelt.scrollSyncIdentifier,
-        EditorToolbelt.dictationIdentifier,
         EditorToolbelt.autocompleteIdentifier,
         EditorToolbelt.rewriteIdentifier,
       ]
@@ -191,7 +190,6 @@ final class EditorToolbeltTests: XCTestCase {
       EditorToolbelt.reloadIdentifier,
       EditorToolbelt.autoReloadIdentifier,
       EditorToolbelt.scrollSyncIdentifier,
-      EditorToolbelt.dictationIdentifier,
       EditorToolbelt.autocompleteIdentifier,
       EditorToolbelt.rewriteIdentifier,
     ]
@@ -238,7 +236,6 @@ final class EditorToolbeltTests: XCTestCase {
         EditorToolbelt.reloadIdentifier,
         EditorToolbelt.autoReloadIdentifier,
         EditorToolbelt.scrollSyncIdentifier,
-        EditorToolbelt.dictationIdentifier,
         EditorToolbelt.autocompleteIdentifier,
         EditorToolbelt.rewriteIdentifier,
       ])
@@ -252,7 +249,6 @@ final class EditorToolbeltTests: XCTestCase {
         EditorToolbelt.reloadIdentifier,
         EditorToolbelt.autoReloadIdentifier,
         EditorToolbelt.scrollSyncIdentifier,
-        EditorToolbelt.dictationIdentifier,
         EditorToolbelt.autocompleteIdentifier,
         EditorToolbelt.rewriteIdentifier,
       ])

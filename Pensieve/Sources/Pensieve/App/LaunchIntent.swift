@@ -10,7 +10,10 @@ import Foundation
 /// is a property of ONE launch, so it lives on the launch.
 ///
 /// The four cases are the four ways a window with no document of its own comes
-/// into existence; each one answers the restore question below.
+/// into existence. Every one of them rebuilds the workspace (roots, tree,
+/// sidebar) from the persisted bookmarks — the workspace is configuration, not
+/// session. What differs is what comes back WITH it; `AppController.start`
+/// owns that.
 ///
 /// Two things are deliberately NOT questions here. Picking a document is not:
 /// restoration re-selects only what a window already showed and never chooses
@@ -35,14 +38,4 @@ enum LaunchIntent: Equatable, Sendable {
   /// The window exists FOR a specific document (Finder/`open` URL, a document
   /// tab from the registry, a state-restored document scene).
   case explicitDocument
-
-  /// Whether this launch rebuilds the workspace (roots, tree, sidebar) from the
-  /// persisted bookmarks. A window opened for a document shows that document
-  /// and nothing else.
-  var restoresWorkspace: Bool {
-    switch self {
-    case .coldLaunch, .dockReopen, .newUntitledTab: return true
-    case .explicitDocument: return false
-    }
-  }
 }

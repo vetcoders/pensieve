@@ -1,5 +1,3 @@
-import CodescribeBridge
-import Darwin
 import Synchronization
 import XCTest
 
@@ -38,7 +36,7 @@ final class AskAttachmentDeliveryTests: XCTestCase {
     WorkspaceToolHost(
       search: { _, _ in #"{"matches":[]}"# },
       containsPath: { _ in false },
-      readFile: { _ in throw CsError.Agent(msg: "no files in this fixture") })
+      readFile: { _ in throw AskAgentError.failure(msg: "no files in this fixture") })
   }
 
   private func waitUntil(
@@ -135,7 +133,7 @@ final class AskAttachmentDeliveryTests: XCTestCase {
 
   func testProviderFailureKeepsDraftAndAttachments() async throws {
     let agent = RecordingAttachmentAgent()
-    agent.failure = CsError.Agent(msg: "The selected model can't read images.")
+    agent.failure = AskAgentError.failure(msg: "The selected model can't read images.")
     let store = makeStore()
     let thread = makeThread(agent: agent, store: store)
     _ = try await store.stageImage(data: Data([0x89, 0x50]), fileExtension: "png")
@@ -277,26 +275,6 @@ final class AskAttachmentDeliveryTests: XCTestCase {
     XCTAssertEqual(thread.draft, "Pause here.", "Stop keeps the draft")
     XCTAssertEqual(store.attachments.count, 1, "Stop keeps the attachments pending")
   }
-
-  // MARK: Vendored payload
-
-  /// The unified attachment entrypoint must exist in the delivered library,
-  /// independently of any Swift-level test double.
-  func testVendoredLibraryExposesUnifiedAttachmentEntrypoint() throws {
-    let package = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    for profile in ["debug", "release"] {
-      let library = package.appendingPathComponent(
-        "Vendor/codescribe-ffi/\(profile)/libcodescribe_ffi.dylib")
-      let handle = try XCTUnwrap(dlopen(library.path, RTLD_LAZY | RTLD_LOCAL))
-      defer { dlclose(handle) }
-      XCTAssertNotNil(
-        dlsym(
-          handle,
-          "uniffi_codescribe_ffi_fn_method_codescribeagent_stream_workspace_with_attachments"),
-        "workspace attachment entrypoint missing from \(profile) payload")
-    }
-  }
 }
 
 // MARK: - Test doubles
@@ -363,8 +341,8 @@ private final class RecordingAttachmentAgent: AskAgentAttachmentStreaming,
   }
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     state.withLock { $0.plainSends += 1 }
     listener.onTextDone(text: "plain reply")
@@ -373,8 +351,8 @@ private final class RecordingAttachmentAgent: AskAgentAttachmentStreaming,
   }
 
   func streamWorkspaceWithAttachments(
-    text: String, threadId: String, attachments: [CsAttachment], workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, attachments: [AskImageAttachment], workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     state.withLock {
       $0.attachmentSends.append(
@@ -400,8 +378,8 @@ private final class PlainOnlyAgent: AskAgentStreaming, @unchecked Sendable {
   var plainSends: Int { sends.withLock { $0 } }
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     sends.withLock { $0 += 1 }
     return "plain"
@@ -427,8 +405,8 @@ private final class SuspendedAttachmentAgent: AskAgentAttachmentStreaming,
   var attachmentSends: Int { state.withLock { $0.attachmentSends } }
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     await withCheckedContinuation { continuation in
       state.withLock { $0.continuation = continuation }
@@ -436,8 +414,8 @@ private final class SuspendedAttachmentAgent: AskAgentAttachmentStreaming,
   }
 
   func streamWorkspaceWithAttachments(
-    text: String, threadId: String, attachments: [CsAttachment], workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, attachments: [AskImageAttachment], workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     state.withLock { $0.attachmentSends += 1 }
     return await withCheckedContinuation { continuation in

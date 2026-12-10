@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Foundation
 
 enum AskThreadPhase: Equatable, Sendable {
@@ -12,6 +11,7 @@ struct AskTurn: Equatable, Identifiable, Sendable {
   enum Role: Equatable, Sendable {
     case user
     case assistant
+    // Historical transcripts retain this role when restored from disk.
     case dictation
   }
 
@@ -41,6 +41,7 @@ struct AskTurn: Equatable, Identifiable, Sendable {
 enum AskProvider: Equatable, Sendable {
   /// OpenAI / Anthropic: the configured provider's API key (the W5 rule).
   case apiKey(String?)
+  case onDevice
   /// Grok (xAI), authenticated by device-code OAuth — never by an API key field.
   case grok(accountAuthorized: Bool)
   /// Codex (OpenAI account), authenticated by the provider's OAuth sign-in —
@@ -60,7 +61,7 @@ struct AskEndpointContext: Equatable, Sendable {
     self.model = model
   }
 
-  init?(configuration: CsDocumentProvider?) {
+  init?(configuration: AskProviderConfiguration?) {
     guard let configuration else { return nil }
     self.init(endpoint: configuration.endpoint, model: configuration.model)
   }
@@ -82,6 +83,7 @@ enum AskReadiness {
       let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if !key.isEmpty { return true }
       return context.map { isKeylessLoopback(endpoint: $0.endpoint, model: $0.model) } ?? false
+    case .onDevice: return true
     case .grok(let accountAuthorized), .codex(let accountAuthorized):
       return accountAuthorized
     }
@@ -104,6 +106,7 @@ enum AskReadiness {
   static func notReadyMessage(for provider: AskProvider) -> String {
     switch provider {
     case .apiKey: return apiKeyNotReadyMessage
+    case .onDevice: return "Configure an on-device model before asking."
     case .grok: return grokNotReadyMessage
     case .codex: return codexNotReadyMessage
     }
@@ -115,6 +118,7 @@ enum AskReadiness {
     case .apiKey:
       guard isReady(provider, context: context) else { return "Needs API key" }
       return provider.apiKeyPresent ? "Ready" : "Local endpoint ready"
+    case .onDevice: return "On-device MLX"
     case .grok: return isReady(provider) ? "Grok ready" : "Grok: sign in"
     case .codex: return isReady(provider) ? "Codex ready" : "Codex: sign in"
     }

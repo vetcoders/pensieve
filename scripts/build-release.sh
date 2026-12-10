@@ -16,13 +16,15 @@
 #                       latest, so releases/latest/download/Pensieve.dmg is this DMG)
 #
 # Usage:
-#   ./scripts/build-release.sh            # full pipeline
+#   ./scripts/build-release.sh                 # local signed + notarized .app + DMG (publishes nothing)
+#   ./scripts/build-release.sh --publish       # full pipeline + publish (docs/index.html + GitHub Release + shelf)
+#   ./scripts/build-release.sh --publish-only  # publish existing verified notarized .app + DMG for HEAD
 #   ./scripts/build-release.sh --no-notarize   # local-only signed build
-#   ./scripts/build-release.sh --no-publish    # notarized .app + DMG, nothing published
-#   ./scripts/build-release.sh --clean    # nuke dist/ first
-#   ./scripts/build-release.sh --dmg-only # only (re)build DMG from existing stapled .app
-#   ./scripts/build-release.sh --no-dmg   # build + sign the .app only, skip the DMG step
-#   ./scripts/build-release.sh --appstore # Mac App Store lane: sandbox-signed .app + .pkg
+#   ./scripts/build-release.sh --no-publish    # explicit local notarized .app + DMG (default)
+#   ./scripts/build-release.sh --clean         # nuke dist/ first
+#   ./scripts/build-release.sh --dmg-only      # only (re)build DMG from existing stapled .app
+#   ./scripts/build-release.sh --no-dmg        # build + sign the .app only, skip the DMG step
+#   ./scripts/build-release.sh --appstore      # Mac App Store lane: sandbox-signed .app + .pkg
 #
 # App Store lane (--appstore):
 #   Signs with Pensieve.mas.entitlements (App Sandbox) and packages a .pkg via
@@ -40,13 +42,6 @@
 #                                      .pkg is a dry-run artifact, not a submission.
 
 set -euo pipefail
-
-# The shell that launches this build may carry a finite `ulimit -f` (file-size
-# cap) inherited from its environment. The vendored qube-ffi dylib is ~68 MiB,
-# so a 31 MiB cap makes the `cp` into the .app's Frameworks dir die on SIGXFSZ
-# (exit 153, "Filesize limit exceeded") after the whole build otherwise
-# succeeded. Lift it for the build's process tree.
-ulimit -f unlimited 2>/dev/null || true
 
 # ─── Resolve paths ────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,11 +64,6 @@ ICON_RESOURCE="$APP_NAME.icns"
 KEYS_DIR="${HOME}/.keys"
 NOTARY_ENV="$KEYS_DIR/.notary.env"
 SIGNING_IDENTITY_FILE="$KEYS_DIR/signing-identity.txt"
-# Development builds keep Package.swift's debug default. Every release lane
-# defaults to the optimized vendored runtime and exports the choice so the
-# SwiftPM manifest links the same profile that is later embedded in the app.
-FFI_PROFILE="${FFI_PROFILE:-release}"
-export FFI_PROFILE
 BUILD_CONFIGURATION="release"
 BUILD_ARCHITECTURE="arm64"
 TRUSTED_DEVELOPER_TEAM_ID="MW223P3NPX"
@@ -86,18 +76,21 @@ DO_NOTARIZE=1
 DO_CLEAN=0
 DMG_ONLY=0
 DO_DMG=1
-DO_PUBLISH=1
+DO_PUBLISH=0
+PUBLISH_ONLY=0
 APPSTORE=0
 for arg in "$@"; do
     case "$arg" in
-        --no-notarize) DO_NOTARIZE=0 ;;
-        --clean)       DO_CLEAN=1 ;;
-        --dmg-only)    DMG_ONLY=1 ;;
-        --no-dmg)      DO_DMG=0 ;;
-        --no-publish)  DO_PUBLISH=0 ;;
-        --appstore)    APPSTORE=1 ;;
+        --no-notarize)  DO_NOTARIZE=0 ;;
+        --clean)        DO_CLEAN=1 ;;
+        --dmg-only)     DMG_ONLY=1 ;;
+        --no-dmg)       DO_DMG=0 ;;
+        --publish)      DO_PUBLISH=1 ;;
+        --publish-only) DO_PUBLISH=1; PUBLISH_ONLY=1 ;;
+        --no-publish)   DO_PUBLISH=0; PUBLISH_ONLY=0 ;;
+        --appstore)     APPSTORE=1 ;;
         -h|--help)
-            head -48 "$0" | grep -E "^#" | sed 's/^# \?//'
+            head -50 "$0" | grep -E "^#" | sed 's/^# \?//'
             exit 0
             ;;
         *) echo "Unknown arg: $arg" >&2; exit 2 ;;
@@ -108,6 +101,10 @@ if (( DMG_ONLY )) && (( ! DO_DMG )); then
 fi
 if (( APPSTORE )) && (( DMG_ONLY )); then
     echo "Args --appstore and --dmg-only are contradictory (MAS lane has no DMG)" >&2; exit 2
+fi
+if (( PUBLISH_ONLY )) && (( ! DO_DMG || ! DO_NOTARIZE || ! DO_PUBLISH || APPSTORE || DO_CLEAN || DMG_ONLY )); then
+    echo "Arg --publish-only cannot be combined with --no-dmg, --no-notarize, --no-publish, --appstore, --clean, or --dmg-only" >&2
+    exit 2
 fi
 if (( APPSTORE )); then
     # MAS lane: App Review replaces notarization; the product is a .pkg, not a DMG.
@@ -166,6 +163,27 @@ log()  { printf "\033[36m[build]\033[0m %s\n" "$*"; }
 ok()   { printf "\033[32m[ ok ]\033[0m %s\n" "$*"; }
 warn() { printf "\033[33m[warn]\033[0m %s\n" "$*" >&2; }
 die()  { printf "\033[31m[fail]\033[0m %s\n" "$*" >&2; exit 1; }
+
+# Fail in preflight if a publishing run targets a commit that has not been
+# pushed to the GitHub remote yet. Otherwise `gh release create --target
+# "$COMMIT_FULL"` dies with `HTTP 422: Release.target_commitish is invalid`
+# AFTER building, notarizing, and stamping docs/index.html.
+assert_github_release_target_reachable() {
+    local repo
+    (( PUBLISHES_DMG )) || return 0
+    command -v gh >/dev/null 2>&1 \
+        || die "gh is required to publish the notarized DMG. Install GitHub CLI and authenticate it."
+    repo="$(printf '%s\n' "$LANDING_PAGE_ARTIFACT_URL" | sed -n \
+        's#^https://github.com/\([^/]*\)/\([^/]*\)/releases/latest/download/.*#\1/\2#p')"
+    [[ "$repo" == */* ]] \
+        || die "Cannot derive the GitHub repo from $LANDING_PAGE_ARTIFACT_URL"
+    if ! gh api "repos/${repo}/commits/${COMMIT_FULL}" --silent >/dev/null 2>&1; then
+        die "Commit $COMMIT_FULL ($COMMIT_SLUG) is not on GitHub ($repo) yet.
+       GitHub Releases rejects an unpushed target_commitish with HTTP 422.
+       Push your branch or tag to origin first (e.g. make release-push or git push origin HEAD),
+       or run 'make release' for a local notarized build without publishing."
+    fi
+}
 
 # Upload the stapled DMG to the GitHub Release the download page already
 # points at. The page's three artifact links are releases/latest/download/<dmg>,
@@ -229,20 +247,6 @@ publish_notarized_github_release() {
     ok "GitHub release: $GITHUB_RELEASE_URL"
 }
 
-case "$FFI_PROFILE" in
-    debug|release) ;;
-    *) die "FFI_PROFILE must be debug or release, got: $FFI_PROFILE" ;;
-esac
-if (( DMG_ONLY )) && [[ "$FFI_PROFILE" != "release" ]]; then
-    die "--dmg-only only packages a release-profile app; unset FFI_PROFILE or set it to release."
-fi
-if (( ! DMG_ONLY )) && [[ "$FFI_PROFILE" != "release" ]]; then
-    if (( DO_DMG || DO_NOTARIZE || APPSTORE )); then
-        die "Distributable releases require FFI_PROFILE=release; debug FFI is local-only."
-    fi
-    warn "FFI_PROFILE=debug — local signed app will contain the debug qube-ffi runtime."
-fi
-
 plist_set_string() {
     local plist="$1"
     local key="$2"
@@ -272,7 +276,7 @@ source "$SCRIPT_DIR/lib/build-keychain.sh"
 # Hardened Runtime belongs to the Developer ID/notarization lane; the MAS lane
 # relies on the App Sandbox instead (adding `--options runtime` there is at best
 # a no-op and at worst an App Review flag). One funnel keeps the two lanes from
-# drifting apart at each of the three signing sites (dylib, executable, bundle).
+# drifting apart at each of the signing sites.
 sign_code() {
     unlock_build_keychain || true
     if (( APPSTORE )); then
@@ -290,12 +294,6 @@ sign_code() {
 # shellcheck source=scripts/lib/bundle-identity.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/bundle-identity.sh"
-
-# rpath_strip_absolute()/rpath_assert_clean() — the LC_RPATH hygiene pair. Same
-# sourceable-lib arrangement as above, exercised by scripts/test-rpath-hygiene.sh.
-# shellcheck source=scripts/lib/rpath-hygiene.sh
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/lib/rpath-hygiene.sh"
 
 # landing_page_*() — the docs/index.html download-panel checksum pair (stamp +
 # fail-closed verify). Same sourceable-lib arrangement as above, exercised by
@@ -344,7 +342,6 @@ verify_release_bundle_provenance() {
             "$PROVENANCE_VERIFICATION_INPUT_DIGEST" \
             "$BUILD_CONFIGURATION" \
             "$BUILD_ARCHITECTURE" \
-            "$FFI_PROFILE" \
             "$TRUSTED_DEVELOPER_TEAM_ID" \
             "git:$ENTITLEMENTS_RELATIVE" \
             "$EXPECTED_HARDENED_RUNTIME" \
@@ -354,7 +351,7 @@ verify_release_bundle_provenance() {
             "$EXPECTED_SIGNATURE_POLICY" \
             || return 1
     else
-        build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" "$FFI_PROFILE" \
+        build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" \
             || die "Release runtime inputs are dirty before $phase."
         build_provenance_verify_bundle_against_source \
             "$APP_BUNDLE" \
@@ -362,7 +359,6 @@ verify_release_bundle_provenance() {
             "$COMMIT_FULL" \
             "$BUILD_CONFIGURATION" \
             "$BUILD_ARCHITECTURE" \
-            "$FFI_PROFILE" \
             "$TRUSTED_DEVELOPER_TEAM_ID" \
             "git:$ENTITLEMENTS_RELATIVE" \
             "$EXPECTED_HARDENED_RUNTIME" \
@@ -375,32 +371,12 @@ verify_release_bundle_provenance() {
     assert_release_head_unchanged "after $phase"
 }
 
-# Fail the build if anything inside the .app still carries an absolute LC_RPATH.
-# Verification only — it never mutates, so it is safe to call after signing and
-# in the lanes that reuse an already-signed bundle.
-assert_app_rpath_hygiene() {
-    local hint="$1"
-    local target
-    for target in \
-        "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
-        "$APP_BUNDLE/Contents/Frameworks/libqube_ffi.dylib" \
-        "$APP_BUNDLE/Contents/Frameworks/libcodescribe_ffi.dylib"
-    do
-        [[ -f "$target" ]] || continue
-        rpath_assert_clean "$target" || die "$hint"
-    done
-    # The strip is only safe while everything the executable still resolves
-    # through @rpath lives inside the bundle. Check it rather than trust it.
-    rpath_assert_resolvable "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$APP_BUNDLE/Contents/Frameworks" \
-        || die "$hint"
-}
-
 create_release_snapshot() {
     local source_digest_before source_digest_after snapshot_digest resolve_log
 
     assert_release_head_unchanged "before source snapshot"
     source_digest_before="$(build_provenance_runtime_input_digest \
-        "$REPO_ROOT" "$FFI_PROFILE")" \
+        "$REPO_ROOT")" \
         || die "Could not fingerprint the resolved source inputs before snapshotting."
 
     RELEASE_SNAPSHOT_ROOT="$(/usr/bin/mktemp -d \
@@ -419,18 +395,17 @@ create_release_snapshot() {
         VERSION \
         Pensieve/Package.swift \
         Pensieve/Package.resolved \
+        Pensieve/MLXService \
+        scripts/build-mlx-service.sh \
         Pensieve/Sources \
         Pensieve/Tests \
         Pensieve/Resources \
         Pensieve/scripts \
-        "Pensieve/Vendor/qube-ffi/$FFI_PROFILE/libqube_ffi.dylib" \
-        "Pensieve/Vendor/codescribe-ffi/$FFI_PROFILE/libcodescribe_ffi.dylib" \
         scripts/build-release.sh \
         scripts/lib/bundle-identity.sh \
         scripts/lib/build-keychain.sh \
         scripts/lib/build-provenance.sh \
         scripts/lib/landing-page.sh \
-        scripts/lib/rpath-hygiene.sh \
         | /usr/bin/tar -xf - -C "$RELEASE_SNAPSHOT_ROOT"; then
         die "Could not materialize the exact release commit into the source snapshot."
     fi
@@ -441,6 +416,11 @@ create_release_snapshot() {
         >"$resolve_log" 2>&1; then
         /usr/bin/tail -25 "$resolve_log" >&2 || true
         die "Could not resolve the snapshot's pinned SwiftPM graph — log: $resolve_log"
+    fi
+    if ! swift package --package-path "$RELEASE_SNAPSHOT_PKG/MLXService" \
+        --force-resolved-versions resolve >>"$resolve_log" 2>&1; then
+        /usr/bin/tail -25 "$resolve_log" >&2 || true
+        die "Could not resolve the snapshot's pinned MLX graph — log: $resolve_log"
     fi
     # Build outputs remain writable under .build, but every package input and
     # resolved checkout becomes read-only BEFORE the snapshot is fingerprinted.
@@ -455,16 +435,19 @@ create_release_snapshot() {
         "$RELEASE_SNAPSHOT_PKG/Tests" \
         "$RELEASE_SNAPSHOT_PKG/Resources" \
         "$RELEASE_SNAPSHOT_PKG/scripts" \
-        "$RELEASE_SNAPSHOT_PKG/Vendor/qube-ffi/$FFI_PROFILE" \
-        "$RELEASE_SNAPSHOT_PKG/Vendor/codescribe-ffi/$FFI_PROFILE" \
         "$RELEASE_SNAPSHOT_PKG/.build/checkouts" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/Package.swift" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/Package.resolved" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/Info.plist" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/Sources" \
+        "$RELEASE_SNAPSHOT_PKG/MLXService/.build/checkouts" \
         || die "Could not make the release snapshot inputs read-only."
 
     snapshot_digest="$(build_provenance_runtime_input_digest \
-        "$RELEASE_SNAPSHOT_ROOT" "$FFI_PROFILE")" \
+        "$RELEASE_SNAPSHOT_ROOT")" \
         || die "Could not fingerprint the resolved release snapshot."
     source_digest_after="$(build_provenance_runtime_input_digest \
-        "$REPO_ROOT" "$FFI_PROFILE")" \
+        "$REPO_ROOT")" \
         || die "Could not re-fingerprint the source inputs after snapshotting."
     assert_release_head_unchanged "after source snapshot verification"
     if [[ "$source_digest_before" != "$snapshot_digest" \
@@ -503,29 +486,6 @@ if (( APPSTORE )); then
         die "PENSIEVE_MAS_PROVISIONING_PROFILE points to a missing file: $MAS_PROFILE"
     fi
     log "App Store lane: sandbox entitlements $ENTITLEMENTS"
-    # The pkg embeds Vendor/{qube,codescribe}-ffi/$FFI_PROFILE/ verbatim.
-    # ffi-check pins codescribe-ffi against ../codescribe; qube-ffi is optional.
-    # Warn (not die): local dry-runs must keep working.
-    if [[ "$FFI_PROFILE" != "release" ]]; then
-        warn "FFI_PROFILE=$FFI_PROFILE — the pkg will embed the $FFI_PROFILE-profile FFI dylibs."
-        warn "A submittable MAS build needs FFI_PROFILE=release (Pensieve/scripts/build-codescribe-ffi.sh)."
-    fi
-    CS_PROVENANCE="$PKG_DIR/Vendor/codescribe-ffi/PROVENANCE.txt"
-    if [[ -f "$CS_PROVENANCE" ]]; then
-        CS_DESCRIBE="$(awk -F= '$1 == "codescribe-describe" { print $2 }' "$CS_PROVENANCE" 2>/dev/null || true)"
-        if [[ "$CS_DESCRIBE" == *-dirty ]]; then
-            warn "Vendored codescribe-ffi was built from a DIRTY codescribe tree ($CS_DESCRIBE) —"
-            warn "its source is untraceable; rebuild from a clean checkout before submitting."
-        fi
-    fi
-    FFI_PROVENANCE="$PKG_DIR/Vendor/qube-ffi/PROVENANCE.txt"
-    if [[ -f "$FFI_PROVENANCE" ]]; then
-        FFI_DESCRIBE="$(awk -F= '$1 == "vista-kernel-describe" { print $2 }' "$FFI_PROVENANCE" 2>/dev/null || true)"
-        if [[ "$FFI_DESCRIBE" == *-dirty ]]; then
-            warn "Vendored qube-ffi was built from a DIRTY vista-kernel tree ($FFI_DESCRIBE) —"
-            warn "its source is untraceable; rebuild from a clean vista-kernel before submitting."
-        fi
-    fi
 else
     [[ -f "$SIGNING_IDENTITY_FILE" ]] || die "Signing identity file missing at $SIGNING_IDENTITY_FILE"
     SIGNING_IDENTITY="$(head -n1 "$SIGNING_IDENTITY_FILE" | sed -e 's/[[:space:]]*$//')"
@@ -568,7 +528,6 @@ DMG_PATH="$DIST_DIR/$APP_NAME-$BUILD_LABEL.dmg"
 PROVENANCE_MANIFEST="$APP_BUNDLE/Contents/Resources/$PENSIEVE_BUILD_PROVENANCE_RESOURCE"
 PROVENANCE_INPUT_DIGEST_BEFORE=""
 log "Version: $APP_VERSION ($COMMIT_SLUG), build $BUILD_NUMBER"
-log "FFI profile: $FFI_PROFILE"
 
 # The public download page is stamped with this run's DMG checksum further
 # down. Prove NOW that it can carry it — a page that is missing, unreadable,
@@ -576,12 +535,27 @@ log "FFI profile: $FFI_PROFILE"
 # artifact must cost a preflight failure, not a notarization round trip plus an
 # artifact already copied onto the team shelf.
 if (( PUBLISHES_DMG )); then
+    assert_github_release_target_reachable
+    ok "GitHub target commit reachable on origin: $COMMIT_SLUG"
     landing_page_assert_publishable "$LANDING_PAGE" "$APP_VERSION" "$LANDING_PAGE_ARTIFACT_URL" \
         || die "docs/index.html cannot carry this release's checksum (see above) — fix the download page before publishing."
     ok "Landing page ready for stamping: $LANDING_PAGE"
 fi
 
-if (( ! DMG_ONLY )); then
+# When `--publish` is run after `make release`, reuse the already-built,
+# provenance-verified, notarized, and stapled .app + DMG for this exact commit
+# instead of paying for a second compilation and Apple notarization round-trip.
+if (( PUBLISHES_DMG && ! PUBLISH_ONLY && ! DO_CLEAN && ! DMG_ONLY )) \
+    && [[ -d "$APP_BUNDLE" && -f "$DMG_PATH" ]] \
+    && bundle_identity_matches "$APP_BUNDLE" "$APP_VERSION" "$COMMIT_FULL" \
+    && codesign --verify --deep --strict "$APP_BUNDLE" >/dev/null 2>&1 \
+    && codesign --verify --verbose=2 "$DMG_PATH" >/dev/null 2>&1 \
+    && xcrun stapler validate "$APP_BUNDLE" >/dev/null 2>&1 \
+    && xcrun stapler validate "$DMG_PATH" >/dev/null 2>&1; then
+    PUBLISH_ONLY=1
+fi
+
+if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
     if (( DO_CLEAN )); then
         log "Cleaning $DIST_DIR + Pensieve/.build"
         build_provenance_cleanup_dist_directory "$DIST_DIR" \
@@ -591,39 +565,59 @@ if (( ! DMG_ONLY )); then
     fi
     /bin/mkdir -p "$DIST_DIR"
 
+    # BEGIN source build lease
+    # The source package's .build stays a provenance input until the last check:
+    # the final comparison re-fingerprints its resolved checkouts, while swift
+    # build works in the snapshot and holds nothing here. The machine's
+    # free-space sweeper (`cleanup --ensure-free`) keeps a build output only while
+    # some process holds a file inside it, and retired this one mid-release
+    # (2026-11-20: "SwiftPM checkouts are missing" at the final fingerprint). One
+    # open file for the rest of this run declares the build in progress; fd 8 is
+    # inherited by every child and closes with the process, so nothing outlives it.
+    [[ ! -L "$PKG_DIR/.build" ]] \
+        || die "Refusing a symlinked SwiftPM build root: $PKG_DIR/.build"
+    /bin/mkdir -p "$PKG_DIR/.build" \
+        || die "Could not create the source SwiftPM build root: $PKG_DIR/.build"
+    exec 8>>"$PKG_DIR/.build/.vc-build-lease" \
+        || die "Could not hold the source SwiftPM build cache for this release."
+    # END source build lease
+
     log "Resolving the source Package.resolved graph"
     SOURCE_RESOLVE_LOG="$DIST_DIR/swift-resolve-source.log"
     if ! swift package resolve --package-path "$PKG_DIR" >"$SOURCE_RESOLVE_LOG" 2>&1; then
         /usr/bin/tail -25 "$SOURCE_RESOLVE_LOG" >&2 || true
         die "Could not resolve the source SwiftPM graph — log: $SOURCE_RESOLVE_LOG"
     fi
-    build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" "$FFI_PROFILE" \
+    if ! swift package --package-path "$PKG_DIR/MLXService" \
+        --force-resolved-versions resolve >>"$SOURCE_RESOLVE_LOG" 2>&1; then
+        /usr/bin/tail -25 "$SOURCE_RESOLVE_LOG" >&2 || true
+        die "Could not resolve the source MLX graph — log: $SOURCE_RESOLVE_LOG"
+    fi
+    build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" \
         || die "Release provenance requires clean runtime inputs at HEAD."
     create_release_snapshot
 
     BUILD_PKG_DIR="$RELEASE_SNAPSHOT_PKG"
     BUILD_INFO_PLIST_SRC="$BUILD_PKG_DIR/Resources/Info.plist"
     BUILD_ICON_SRC="$BUILD_PKG_DIR/Resources/$APP_NAME.icns"
-    BUILD_QUBE_DYLIB_SRC="$BUILD_PKG_DIR/Vendor/qube-ffi/$FFI_PROFILE/libqube_ffi.dylib"
-    BUILD_CODESCRIBE_DYLIB_SRC="$BUILD_PKG_DIR/Vendor/codescribe-ffi/$FFI_PROFILE/libcodescribe_ffi.dylib"
     BUILD_ENTITLEMENTS="$RELEASE_SNAPSHOT_ROOT/$ENTITLEMENTS_RELATIVE"
 fi
 
-if (( DMG_ONLY )); then
+if (( DMG_ONLY || PUBLISH_ONLY )); then
+    REUSE_FLAG="--dmg-only"
+    (( PUBLISH_ONLY )) && REUSE_FLAG="--publish-only"
     # Reuse an already-built, signed, notarized + stapled .app and only
-    # (re)build/sign/notarize/staple the DMG around it. Lets a disk-full or
-    # transient DMG failure be retried without re-running swift build and a
-    # second Apple notarization of the .app.
-    assert_release_head_unchanged "before --dmg-only source verification"
-    [[ -d "$APP_BUNDLE" ]] || die "--dmg-only: $APP_BUNDLE not found — run a full build first."
-    log "Materializing exact commit runtime inputs for --dmg-only"
+    # (re)build/sign/notarize/staple the DMG around it (or publish existing DMG).
+    assert_release_head_unchanged "before $REUSE_FLAG source verification"
+    [[ -d "$APP_BUNDLE" ]] || die "$REUSE_FLAG: $APP_BUNDLE not found — run 'make release' first."
+    log "Materializing exact commit runtime inputs for $REUSE_FLAG"
     PROVENANCE_VERIFICATION_INPUT_DIGEST="$(
         build_provenance_commit_runtime_input_digest \
-            "$REPO_ROOT" "$COMMIT_FULL" release
-    )" || die "Could not derive --dmg-only provenance from the exact commit tree."
-    ok "DMG-only commit runtime input: $PROVENANCE_VERIFICATION_INPUT_DIGEST"
+            "$REPO_ROOT" "$COMMIT_FULL"
+    )" || die "Could not derive $REUSE_FLAG provenance from the exact commit tree."
+    ok "$REUSE_FLAG commit runtime input: $PROVENANCE_VERIFICATION_INPUT_DIGEST"
     if ! codesign --verify --deep --strict "$APP_BUNDLE" >/dev/null 2>&1; then
-        die "--dmg-only: $APP_BUNDLE signature is invalid — rebuild it before packaging a DMG."
+        die "$REUSE_FLAG: $APP_BUNDLE signature is invalid — rebuild it before packaging or publishing."
     fi
     # A valid signature proves the bundle was not modified after signing. It is
     # NOT proof of identity: a perfectly signed .app from an older VERSION/HEAD
@@ -632,35 +626,26 @@ if (( DMG_ONLY )); then
     # advertise $BUILD_LABEL while shipping that older app. Compare the identity
     # stamped into the bundle at build time before reusing it.
     if ! bundle_identity_matches "$APP_BUNDLE" "$APP_VERSION" "$COMMIT_FULL"; then
-        die "--dmg-only: $APP_BUNDLE was built from a different source than this tree.
-       Packaging it would ship that older app under the label $BUILD_LABEL.
-       Run a full build first: make release-clean (or ./scripts/build-release.sh --clean)."
+        die "$REUSE_FLAG: $APP_BUNDLE was built from a different source than this tree.
+       Packaging or publishing it would ship that older app under the label $BUILD_LABEL.
+       Run a full build first: make release (or make release-clean)."
     fi
-    # The strip below lives in the build lane, which --dmg-only skips. A bundle
-    # produced by an older script (or by a hand-run swift build) therefore still
-    # carries the builder's absolute rpaths, and re-stripping here is not an
-    # option: install_name_tool would break the signature and the staple. Verify
-    # and refuse instead.
-    assert_app_rpath_hygiene "--dmg-only: $APP_BUNDLE still carries absolute LC_RPATH entries.
-       They cannot be stripped from an already-signed bundle without invalidating
-       its signature and notarization ticket. Rebuild it: make release-clean
-       (or ./scripts/build-release.sh --clean)."
-    if ! verify_release_bundle_provenance "--dmg-only provenance verification"; then
-        die "--dmg-only: $APP_BUNDLE has missing, stale, or invalid build provenance.
+    if ! verify_release_bundle_provenance "$REUSE_FLAG provenance verification"; then
+        die "$REUSE_FLAG: $APP_BUNDLE has missing, stale, or invalid build provenance.
        A valid signature and Info.plist commit are not enough to prove which
        runtime inputs and Mach-O payloads are inside it. Run a full build first:
        make release-clean (or ./scripts/build-release.sh --clean)."
     fi
     if (( DO_NOTARIZE )) \
         && ! xcrun stapler validate "$APP_BUNDLE" >/dev/null 2>&1; then
-        die "--dmg-only: $APP_BUNDLE has no valid stapled notarization ticket.
+        die "$REUSE_FLAG: $APP_BUNDLE has no valid stapled notarization ticket.
        The notarized DMG lane only reuses a signed, notarized, and stapled app.
-       Run a full build first: make release-clean (or ./scripts/build-release.sh --clean)."
+       Run a full build first: make release (or make release-clean)."
     fi
-    ok "DMG-only: reusing existing signed .app at $APP_BUNDLE (identity $BUILD_LABEL verified, LC_RPATH clean, skipping build/sign/notarize-app)"
+    ok "$REUSE_FLAG: reusing existing signed .app at $APP_BUNDLE (identity $BUILD_LABEL verified, skipping build/sign/notarize-app)"
 fi
 
-if (( ! DMG_ONLY )); then
+if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
 
 # ─── Build ────────────────────────────────────────────────────────────────
 log "swift build -c release (arm64)"
@@ -677,7 +662,6 @@ tail -8 "$BUILD_LOG"
 # Ask the same compiler/configuration that just built the snapshot. SwiftPM's
 # native and swiftbuild backends use different product layouts; guessing a
 # .build/arm64-apple-macosx path can package stale output from the other backend.
-# FFI_PROFILE remains exported from preflight for this package evaluation too.
 # BEGIN selected SwiftPM products
 BUILD_BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path 2>>"$BUILD_LOG")" \
     || die "Could not resolve SwiftPM release products — full log: $BUILD_LOG"
@@ -693,8 +677,18 @@ SPM_BUNDLE_DIR="$BUILD_BIN_DIR/${APP_NAME}_${APP_NAME}.bundle"
 ok "SwiftPM resources: $SPM_BUNDLE_DIR"
 # END selected SwiftPM products
 
+# Build from the same immutable snapshot and resolved dependency graph.
+XPC_SNAPSHOT="$RELEASE_SNAPSHOT_ROOT/PensieveMLXService.xpc"
+MLX_BUILD_LOG="$DIST_DIR/swift-build-mlx.log"
+if ! /bin/bash "$RELEASE_SNAPSHOT_ROOT/scripts/build-mlx-service.sh" release "$XPC_SNAPSHOT" \
+    >"$MLX_BUILD_LOG" 2>&1; then
+    /usr/bin/tail -35 "$MLX_BUILD_LOG" >&2 || true
+    die "Bundled MLX service failed to build — log: $MLX_BUILD_LOG"
+fi
+
 # ─── Bundle into .app ─────────────────────────────────────────────────────
 log "Building $APP_NAME.app structure"
+rm -f "$DMG_PATH"
 build_provenance_cleanup_app_bundle "$APP_BUNDLE" \
     || die "Could not retire the previous $APP_NAME.app bundle safely."
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
@@ -724,77 +718,22 @@ MERMAID_VERSION="$(sed -n '1s/.*Mermaid v\([0-9][0-9.]*[0-9]\).*/\1/p' "$MERMAID
 [[ -n "$MERMAID_VERSION" ]] || die "Cannot extract Mermaid version from banner of $MERMAID_JS"
 /usr/libexec/PlistBuddy -c "Add :PensieveComponentVersions:Mermaid string $MERMAID_VERSION" "$APP_BUNDLE/Contents/Info.plist" >/dev/null
 cp -R "$SPM_BUNDLE_DIR" "$APP_BUNDLE/Contents/Resources/"
+XPC_BUNDLE="$APP_BUNDLE/Contents/XPCServices/PensieveMLXService.xpc"
+mkdir -p "$(dirname "$XPC_BUNDLE")"
+ditto "$XPC_SNAPSHOT" "$XPC_BUNDLE"
+XPC_EXECUTABLE="$XPC_BUNDLE/Contents/MacOS/PensieveMLXService"
+build_provenance_assert_native_payload "$APP_BUNDLE" "$XPC_EXECUTABLE"
+build_provenance_assert_macho_architecture "$XPC_EXECUTABLE" arm64
+if (( APPSTORE )); then
+    sign_code --entitlements "$BUILD_PKG_DIR/Resources/PensieveMLXService.mas.entitlements" "$XPC_BUNDLE"
+else
+    sign_code "$XPC_BUNDLE"
+fi
 ok ".app bundle laid out at $APP_BUNDLE"
 
 # Sanity: bundle structure
 log "Bundle contents:"
 find "$APP_BUNDLE" -maxdepth 3 -print | head -20 | sed 's|'"$APP_BUNDLE"'|  ./|'
-
-# ─── Embed qube-ffi dylib ───────────────────────────────────────────────────
-# The release binary links libqube_ffi.dylib via an ABSOLUTE dev path baked into
-# its load command (the dylib ships from vista-kernel with an absolute install_name
-# and is only ad-hoc signed). An installed hardened-runtime app cannot load it —
-# the dev path is gone and the Team IDs differ — so dyld aborts at launch (build 133
-# crashed exactly here). Embed it in Contents/Frameworks, repoint to @rpath, and
-# re-sign with our identity so it loads from inside the bundle.
-if [[ -f "$BUILD_QUBE_DYLIB_SRC" ]]; then
-    log "Embedding qube-ffi dylib (repoint to @rpath + re-sign)"
-    FRAMEWORKS_DIR="$APP_BUNDLE/Contents/Frameworks"
-    mkdir -p "$FRAMEWORKS_DIR"
-    cp "$BUILD_QUBE_DYLIB_SRC" "$FRAMEWORKS_DIR/libqube_ffi.dylib"
-    chmod u+w "$FRAMEWORKS_DIR/libqube_ffi.dylib"
-    QUBE_OLD_REF="$(otool -L "$APP_BUNDLE/Contents/MacOS/$APP_NAME" | awk '/libqube_ffi\.dylib/{print $1; exit}')"
-    install_name_tool -id "@rpath/libqube_ffi.dylib" "$FRAMEWORKS_DIR/libqube_ffi.dylib"
-    if [[ -n "$QUBE_OLD_REF" ]]; then
-        install_name_tool -change "$QUBE_OLD_REF" "@rpath/libqube_ffi.dylib" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-    fi
-    install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_BUNDLE/Contents/MacOS/$APP_NAME" 2>/dev/null || true
-
-    [[ -f "$BUILD_CODESCRIBE_DYLIB_SRC" ]] \
-        || die "codescribe-ffi dylib not found at $BUILD_CODESCRIBE_DYLIB_SRC — the app links libcodescribe_ffi.dylib unconditionally. Vendor it under Pensieve/Vendor/codescribe-ffi/$FFI_PROFILE/ and re-run."
-    log "Embedding codescribe-ffi dylib (repoint to @rpath + re-sign)"
-    cp "$BUILD_CODESCRIBE_DYLIB_SRC" "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-    chmod u+w "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-    CODESCRIBE_OLD_REF="$(otool -L "$APP_BUNDLE/Contents/MacOS/$APP_NAME" | awk '/libcodescribe_ffi\.dylib/{print $1; exit}')"
-    install_name_tool -id "@rpath/libcodescribe_ffi.dylib" "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-    if [[ -n "$CODESCRIBE_OLD_REF" ]]; then
-        install_name_tool -change "$CODESCRIBE_OLD_REF" "@rpath/libcodescribe_ffi.dylib" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-    fi
-
-    # …and drop the absolute ones the link step left behind. Package.swift passes
-    # `-Xlinker -rpath -Xlinker <packageRoot>/Vendor/qube-ffi/<profile>` so a bare
-    # `swift build` can find the vendored dylib, and the toolchain adds absolute
-    # search paths of its own. Both survive into the shipped binary, and dyld
-    # searches them BEFORE the @executable_path entry appended just above — so on
-    # any machine that happens to have the builder's Vendor path,
-    # @rpath/libqube_ffi.dylib resolves outside the bundle, to a copy the bundle
-    # signature does not cover. They also publish the builder's home directory in
-    # a downloadable artifact. Nothing here needs them: @rpath/libqube_ffi.dylib
-    # is the only @rpath consumer, and every system/Swift dylib is linked by
-    # absolute install name, which dyld resolves without consulting LC_RPATH.
-    #
-    # ORDER MATTERS: install_name_tool invalidates a code signature, so this must
-    # run before every sign_code call below (the dylib's included).
-    log "Stripping absolute LC_RPATH entries"
-    rpath_strip_absolute "$FRAMEWORKS_DIR/libqube_ffi.dylib" \
-        || die "Could not strip absolute LC_RPATH entries from the embedded qube-ffi dylib."
-    rpath_strip_absolute "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib" \
-        || die "Could not strip absolute LC_RPATH entries from the embedded codescribe-ffi dylib."
-    rpath_strip_absolute "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
-        || die "Could not strip absolute LC_RPATH entries from $APP_NAME."
-    assert_app_rpath_hygiene "Absolute LC_RPATH entries survived the strip — refusing to sign a bundle
-       that can load its dylib from outside itself and leaks the builder's paths.
-       Inspect with: otool -l '$APP_BUNDLE/Contents/MacOS/$APP_NAME' | grep -A2 LC_RPATH"
-    ok "LC_RPATH: loader-relative only"
-
-    # Same identity (= same Team ID) as the main executable: the sandbox's
-    # library validation refuses dylibs signed by another team.
-    sign_code "$FRAMEWORKS_DIR/libqube_ffi.dylib"
-    sign_code "$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-    ok "qube-ffi + codescribe-ffi embedded → @rpath, re-signed with $SIGNING_IDENTITY"
-else
-    die "qube-ffi dylib not found at $BUILD_QUBE_DYLIB_SRC — the app binary links libqube_ffi.dylib unconditionally, so a bundle without it aborts in dyld at launch. Run Pensieve/scripts/build-ffi.sh to produce it, then re-run this script."
-fi
 
 # ─── Sign ─────────────────────────────────────────────────────────────────
 if (( APPSTORE )); then
@@ -811,7 +750,7 @@ if (( APPSTORE )); then
 else
     log "Signing with Hardened Runtime"
 fi
-# Sign nested first if any (none yet, but template safe)
+# Seal the executable before recording its signed provenance.
 sign_code --entitlements "$BUILD_ENTITLEMENTS" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 # Re-fingerprint the read-only snapshot that actually produced the binary, then
@@ -822,7 +761,7 @@ sign_code --entitlements "$BUILD_ENTITLEMENTS" "$APP_BUNDLE/Contents/MacOS/$APP_
 # stamp the bundle. Nested Mach-Os are already in their final signed form here;
 # normalization removes those signatures from copies without touching payloads.
 PROVENANCE_INPUT_DIGEST_AFTER="$(
-    build_provenance_runtime_input_digest "$RELEASE_SNAPSHOT_ROOT" "$FFI_PROFILE"
+    build_provenance_runtime_input_digest "$RELEASE_SNAPSHOT_ROOT"
 )" || die "Could not re-fingerprint the immutable release snapshot after the build."
 if [[ "$PROVENANCE_INPUT_DIGEST_AFTER" != "$PROVENANCE_INPUT_DIGEST_BEFORE" ]]; then
     die "The supposedly immutable release snapshot changed during swift build.
@@ -830,10 +769,10 @@ if [[ "$PROVENANCE_INPUT_DIGEST_AFTER" != "$PROVENANCE_INPUT_DIGEST_BEFORE" ]]; 
        After:  $PROVENANCE_INPUT_DIGEST_AFTER
        Refusing to stamp or sign an artifact assembled from moving inputs."
 fi
-build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" "$FFI_PROFILE" \
+build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" \
     || die "The source runtime inputs no longer match clean HEAD after swift build."
 SOURCE_INPUT_DIGEST_AFTER="$(
-    build_provenance_runtime_input_digest "$REPO_ROOT" "$FFI_PROFILE"
+    build_provenance_runtime_input_digest "$REPO_ROOT"
 )" || die "Could not re-fingerprint the source checkout after the snapshot build."
 if [[ "$SOURCE_INPUT_DIGEST_AFTER" != "$PROVENANCE_INPUT_DIGEST_AFTER" ]]; then
     die "The source checkout drifted away from the immutable build snapshot.
@@ -845,19 +784,13 @@ assert_release_head_unchanged "before provenance manifest creation"
 MAIN_PAYLOAD_DIGEST="$(
     build_provenance_normalized_macho_digest "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 )" || die "Could not fingerprint the normalized $APP_NAME executable payload."
-FFI_PAYLOAD_DIGEST="$(
-    build_provenance_normalized_macho_digest "$APP_BUNDLE/Contents/Frameworks/libqube_ffi.dylib"
-)" || die "Could not fingerprint the normalized qube-ffi payload."
-
 build_provenance_write_manifest \
     "$PROVENANCE_MANIFEST" \
     "$COMMIT_FULL" \
     "$PROVENANCE_INPUT_DIGEST_AFTER" \
-    "$FFI_PROFILE" \
     "$BUILD_CONFIGURATION" \
     "$BUILD_ARCHITECTURE" \
     "$MAIN_PAYLOAD_DIGEST" \
-    "$FFI_PAYLOAD_DIGEST" \
     "$BUILD_DATE" \
     || die "Could not write $PENSIEVE_BUILD_PROVENANCE_RESOURCE."
 
@@ -865,11 +798,9 @@ build_provenance_verify_manifest \
     "$PROVENANCE_MANIFEST" \
     "$COMMIT_FULL" \
     "$PROVENANCE_INPUT_DIGEST_AFTER" \
-    "$FFI_PROFILE" \
     "$BUILD_CONFIGURATION" \
     "$BUILD_ARCHITECTURE" \
     "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
-    "$APP_BUNDLE/Contents/Frameworks/libqube_ffi.dylib" \
     || die "The just-written build provenance manifest does not verify."
 ok "Build provenance sealed input + normalized payload identities"
 
@@ -971,6 +902,14 @@ if (( ! DO_DMG )); then
         || die "Source or signed app drifted before local app completion."
     ok "Skipping DMG (--no-dmg): signed .app is ready at $APP_BUNDLE"
 else
+if (( PUBLISH_ONLY )); then
+    [[ -f "$DMG_PATH" ]] || die "--publish-only: $DMG_PATH not found — run 'make release' first."
+    codesign --verify --verbose=2 "$DMG_PATH" >/dev/null 2>&1 \
+        || die "--publish-only: $DMG_PATH signature is invalid — run 'make release' first."
+    xcrun stapler validate "$DMG_PATH" >/dev/null 2>&1 \
+        || die "--publish-only: $DMG_PATH has no valid stapled notarization ticket — run 'make release' first."
+    ok "Publish-only: reusing existing signed, notarized + stapled DMG at $DMG_PATH"
+else
 verify_release_bundle_provenance "DMG creation" \
     || die "Source or signed app drifted before DMG creation."
 log "Building DMG"
@@ -1042,6 +981,7 @@ if (( DO_NOTARIZE )); then
         die "DMG notarization failed"
     fi
 fi
+fi  # end: skip DMG build/sign/notarize in --publish-only mode
 
 # Refresh the stable-named copy AFTER sign/notarize/staple: the staple ticket
 # lives inside the DMG, so the copy stays validated, and the fixed name keeps

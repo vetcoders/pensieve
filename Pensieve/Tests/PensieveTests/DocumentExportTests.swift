@@ -27,6 +27,71 @@ final class DocumentExportTests: XCTestCase {
     XCTAssertTrue(document?.html.contains("--vc-font-size: 16px") == true)
   }
 
+  @MainActor
+  func testHTMLSaveKeepsMarkdownAndHTMLReferencesPortable() throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let notes = directory.appendingPathComponent("My notes", isDirectory: true)
+    let exports = directory.appendingPathComponent("exports", isDirectory: true)
+    try FileManager.default.createDirectory(at: notes, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    try FileManager.default.createDirectory(at: exports, withIntermediateDirectories: true)
+    let image = notes.appendingPathComponent("image.png")
+    try Data([1, 2, 3]).write(to: image)
+    let destination = exports.appendingPathComponent("report.html")
+    let session = DocumentSession(
+      document: DocumentRef(id: notes.appendingPathComponent("source.md")),
+      text: """
+        ![image](image.png) [more](other.md?x=1#here) [here](#here) [web](https://example.com/)
+
+        <div><img src='image.png'><a href="other.md">Other</a></div>
+
+        Text <img src=image.png>.
+
+        `<img src="example.png">`
+        """, isDirty: false)
+    let document = try XCTUnwrap(
+      DocumentExport.renderDocument(
+        session: session, theme: .markdown, fontSize: 16, themeManager: ThemeManager(),
+        htmlDestination: destination))
+    XCTAssertNil(document.baseURL)
+    XCTAssertFalse(document.html.contains("<base "))
+    XCTAssertFalse(document.html.contains(directory.path))
+    let prefix = "./../My%20notes/"
+    XCTAssertTrue(document.bodyHTML.contains("src=\"\(prefix)image.png\""))
+    XCTAssertTrue(document.bodyHTML.contains("href=\"\(prefix)other.md?x=1#here\""))
+    XCTAssertTrue(document.bodyHTML.contains("href=\"#here\""))
+    XCTAssertTrue(document.bodyHTML.contains("href=\"https://example.com/\""))
+    XCTAssertTrue(document.bodyHTML.contains("<img src='\(prefix)image.png'>"))
+    XCTAssertTrue(document.bodyHTML.contains("<a href=\"\(prefix)other.md\">"))
+    XCTAssertTrue(document.bodyHTML.contains("<img src=\(prefix)image.png>"))
+    XCTAssertFalse(document.bodyHTML.contains("\(prefix)example.png"))
+    try document.html.write(to: destination, atomically: true, encoding: .utf8)
+    let moved = directory.appendingPathExtension("moved")
+    try FileManager.default.moveItem(at: directory, to: moved)
+    defer { try? FileManager.default.removeItem(at: moved) }
+    let movedDestination = moved.appendingPathComponent("exports/report.html")
+    let movedImage = try XCTUnwrap(URL(string: prefix + "image.png", relativeTo: movedDestination))
+    XCTAssertEqual(try Data(contentsOf: movedImage.absoluteURL), Data([1, 2, 3]))
+  }
+
+  @MainActor
+  func testHTMLSaveInSourceDirectoryAndUntitledBuffersUsesBrowserBase() throws {
+    let source = URL(fileURLWithPath: "/tmp/example/note.md")
+    let destination = source.deletingPathExtension().appendingPathExtension("html")
+    let saved = DocumentSession(
+      document: DocumentRef(id: source), text: "![image](image.png)", isDirty: false)
+    let untitled = DocumentSession.untitled(title: "Unsaved.md")
+    for session in [saved, untitled] {
+      let document = try XCTUnwrap(
+        DocumentExport.renderDocument(
+          session: session, theme: .markdown, fontSize: 16, themeManager: ThemeManager(),
+          htmlDestination: destination))
+      XCTAssertNil(document.baseURL)
+      XCTAssertFalse(document.html.contains("<base "))
+      if session.url != nil { XCTAssertTrue(document.bodyHTML.contains("src=\"image.png\"")) }
+    }
+  }
+
   func testDefaultExportFileNameReplacesMarkdownExtension() {
     let sourceURL = URL(fileURLWithPath: "/tmp/My Note.md")
     let session = DocumentSession(document: DocumentRef(id: sourceURL), text: "", isDirty: false)

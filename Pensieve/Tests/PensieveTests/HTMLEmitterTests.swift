@@ -4,6 +4,25 @@ import XCTest
 @testable import Pensieve
 
 final class HTMLEmitterTests: XCTestCase {
+  func testTableDelimiterCountUsesSourceBeforeSmartPunctuation() {
+    let source = "| A | B | C |\n| --- | --- |\n| 1 | 2 | 3 |"
+    let output = MarkdownRenderer().render(source).body
+    XCTAssertFalse(output.contains("<table"))
+    XCTAssertTrue(output.contains("A | B | C"))
+    let valid = source.replacingOccurrences(of: "| --- | --- |", with: "| --- | --- | --- |")
+    XCTAssertTrue(MarkdownRenderer().render(valid).body.contains("<table"))
+  }
+
+  @MainActor
+  func testInlineCodeInTablesPreservesRepeatedSpaces() {
+    let output = MarkdownRenderer().render("| A | B |\n|---|---|\n| `a  b` | x |").body
+    XCTAssertTrue(output.contains("<code>a  b</code>"))
+    let css = PreviewWebView.appearanceCSS(fontSize: 16)
+    let rule = css.components(separatedBy: ".markdown-body code,\n.markdown-body tt {").last?
+      .components(separatedBy: "}").first
+    XCTAssertTrue(rule?.contains("white-space: pre-wrap !important") == true)
+  }
+
   private func render(_ markdown: String) -> String {
     let document = Document(parsing: markdown)
     var emitter = HTMLEmitter(source: markdown)
@@ -100,9 +119,9 @@ final class HTMLEmitterTests: XCTestCase {
     let html = render("- [ ] todo\n- [x] done")
     XCTAssertTrue(html.contains("<li class=\"task-list-item\">"), html)
     XCTAssertTrue(
-      html.contains("class=\"task-list-item-checkbox\" disabled />"), html)
+      html.contains("class=\"task-list-item-checkbox\" data-vc-task=\"0\" />"), html)
     XCTAssertTrue(
-      html.contains("class=\"task-list-item-checkbox\" disabled checked />"), html)
+      html.contains("class=\"task-list-item-checkbox\" data-vc-task=\"1\" checked />"), html)
   }
 
   func testInProgressTaskEmitsThirdStateWithoutTheLiteralMarker() {
@@ -110,7 +129,7 @@ final class HTMLEmitterTests: XCTestCase {
     XCTAssertTrue(html.contains("<li class=\"task-list-item\">"), html)
     XCTAssertTrue(
       html.contains(
-        "class=\"task-list-item-checkbox\" disabled data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />"
+        "class=\"task-list-item-checkbox\" data-vc-task=\"0\" data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />"
       ), html)
     XCTAssertFalse(html.contains("[~]"), html)
     XCTAssertTrue(html.contains(">wip</p>"), html)
@@ -315,10 +334,10 @@ final class HTMLEmitterTests: XCTestCase {
     let html = render("- [ ] todo\n- [x] done\n- [X] shouted")
     XCTAssertFalse(html.contains("data-vc-task-state"), html)
     XCTAssertFalse(html.contains("aria-checked"), html)
-    let unchecked = "class=\"task-list-item-checkbox\" disabled />"
-    let checked = "class=\"task-list-item-checkbox\" disabled checked />"
+    let unchecked = "class=\"task-list-item-checkbox\" data-vc-task=\"0\" />"
     XCTAssertEqual(html.components(separatedBy: unchecked).count - 1, 1, html)
-    XCTAssertEqual(html.components(separatedBy: checked).count - 1, 2, html)
+    XCTAssertEqual(html.components(separatedBy: "\" checked />").count - 1, 2, html)
+    XCTAssertEqual(html.components(separatedBy: "<input ").count - 1, 3, html)
   }
 
   func testBlockquote() {

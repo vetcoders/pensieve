@@ -1,6 +1,6 @@
 import AppKit
-import CodescribeBridge
 import Combine
+import PensieveMLXContract
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -11,13 +11,14 @@ struct ContentView: View {
   @ObservedObject private var providerOnboardingCoordinator: ProviderOnboardingCoordinator
   @StateObject private var providerSettingsTransition: ProviderOnboardingSettingsTransition
   @StateObject private var askThreads: AskThreadStore
-  @State private var lastIngestedDictation = ""
   @ObservedObject private var askPanelController: AskPanelController
   @ObservedObject private var commandSurface: CommandSurfaceContext
 
   private var askPresentation: AskPresentationState { askPanelController.presentation }
   private var ownsAsk: Bool { commandSurface.controller === controller }
   @Binding private var hostWindow: NSWindow?
+  @State private var dictation = DictationTake()
+  @State private var showsDictation = false
   @ObservedObject private var providerSettings: ProviderSettings
 
   @MainActor
@@ -76,7 +77,7 @@ struct ContentView: View {
               Color.clear.frame(height: dockPlaceholder)
             }
             if appState.documentHasEditableBuffer {
-              EditorStatusBar()
+              EditorStatusBar(onDictation: toggleDictation)
                 .environmentObject(askThreads)
                 .environmentObject(askPanelController)
                 .opacity(appState.mode == .focus ? 0.45 : 1)
@@ -108,8 +109,24 @@ struct ContentView: View {
             }
           }
         }
+        .overlay(alignment: .bottomTrailing) {
+          if showsDictation {
+            DictationTafla(
+              take: dictation, theme: themeManager.skin,
+              canStart: appState.documentHasEditableBuffer,
+              canInsert: dictation.target == appState.documentSession.identity
+                && appState.documentHasEditableBuffer,
+              start: startDictation,
+              insert: insertDictation,
+              close: toggleDictation
+            )
+            .padding(.trailing, 16)
+            .padding(.bottom, 40 + dockPlaceholder)
+          }
+        }
       }
     }
+    .onDisappear { dictation.cancel() }
     .task(id: ownsAsk && askPanelController.isVisible) {
       if ownsAsk, askPanelController.isVisible {
         _ = askPanelController.ensureThread(context: AskContextSelection.current(in: appState))
@@ -193,16 +210,13 @@ struct ContentView: View {
       NotificationCenter.default.publisher(
         for: .completionProviderSettingsDidChange)
     ) { notification in
-      guard let settings = notification.object as? ProviderSettings,
-        settings === providerSettings
-      else {
+      if let settings = notification.object as? ProviderSettings,
+        settings !== providerSettings
+      {
         return
       }
       providerOnboardingCoordinator.setProviderConfigured(providerSettings.isConfigured)
       evaluateProviderOnboarding()
-    }
-    .onReceive(controller.transcriptionService.$committed) { committed in
-      ingestDictation(committed)
     }
   }
 
@@ -223,6 +237,34 @@ struct ContentView: View {
         SandboxCapabilities.allowsExternalAgentDispatch()
         ? "Dispatch to Agent"
         : SandboxCapabilities.dispatchUnavailableExplanation)
+  }
+
+  private func toggleDictation() {
+    showsDictation.toggle()
+    if !showsDictation { dictation.cancel() }
+  }
+
+  private func startDictation() {
+    guard appState.documentHasEditableBuffer, let identity = appState.documentSession.identity
+    else { return }
+    dictation.start(
+      target: identity, activeText: appState.activeDocumentText, openNotes: appState.openFiles)
+  }
+
+  private func insertDictation() {
+    guard appState.documentHasEditableBuffer,
+      dictation.target == appState.documentSession.identity,
+      !dictation.transcript.isEmpty
+    else { return }
+    guard let editor = hostWindow?.firstResponder as? MarkdownTextView,
+      editor.isEditable, editor.window === hostWindow
+    else {
+      dictation.requireEditorFocus()
+      return
+    }
+    if editor.insertTextAtSelection(dictation.transcript) {
+      dictation.consumeTranscript()
+    }
   }
 
   private var dispatchIntentBinding: Binding<DispatchIntent?> {
@@ -256,25 +298,6 @@ struct ContentView: View {
     providerOnboardingCoordinator.evaluate(
       windowID: hostWindowID,
       isKeyWindow: hostWindow?.isKeyWindow == true)
-  }
-
-  private func ingestDictation(_ committed: String) {
-    guard appState.documentHasEditableBuffer else { return }
-    let trimmed = committed.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed != lastIngestedDictation else { return }
-    let utterance: String
-    if trimmed.hasPrefix(lastIngestedDictation), !lastIngestedDictation.isEmpty {
-      utterance = String(trimmed.dropFirst(lastIngestedDictation.count))
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    } else {
-      utterance = trimmed
-    }
-    lastIngestedDictation = trimmed
-    guard !utterance.isEmpty else { return }
-    askPanelController.ensureThread(context: AskContextSelection.current(in: appState))
-      .appendDictation(utterance)
-    // Dictation landing in a hidden composer is feedback nobody sees. Reopen it.
-    askPanelController.setVisible(true)
   }
 
   private func saveRecoveredFileAs() {
@@ -652,12 +675,20 @@ private struct AskSurfaceHost: View {
     grokAccount.snapshot.askUsesGrok || codexAccount.snapshot.askUsesCodex
   }
   private var provider: AskProvider {
-    grokAccount.snapshot.askUsesGrok
+    if !usesAccountProvider,
+      !AskReadiness.isReady(.apiKey(providerSettings.apiKey), context: readinessContext),
+      let model = ProcessInfo.processInfo.environment["PENSIEVE_ASK_MLX_MODEL"],
+      !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      PensieveMLXClient.bundledServiceAvailable
+    {
+      return .onDevice
+    }
+    return grokAccount.snapshot.askUsesGrok
       ? grokAccount.snapshot.askProvider(apiKey: providerSettings.apiKey)
       : codexAccount.snapshot.askProvider(apiKey: providerSettings.apiKey)
   }
-  private var apiConfiguration: CsDocumentProvider {
-    CsDocumentProvider(
+  private var apiConfiguration: AskProviderConfiguration {
+    AskProviderConfiguration(
       wire: providerSettings.providerShape.rawValue,
       endpoint: providerSettings.providerShape.normalizeEndpoint(providerSettings.endpoint),
       model: providerSettings.model, apiKey: providerSettings.apiKey)
@@ -686,7 +717,25 @@ private struct AskSurfaceHost: View {
       }
     } composer: {
       if let thread {
-        AskThreadObservation(thread: thread) { observed in composer(observed).composer }
+        AskThreadObservation(thread: thread) { observed in
+          VStack(spacing: 4) {
+            if let request = observed.pendingApproval {
+              GroupBox("Allow this document edit?") {
+                VStack(alignment: .leading) {
+                  ScrollView {
+                    Text(request.summary).textSelection(.enabled).frame(
+                      maxWidth: .infinity, alignment: .leading)
+                  }.frame(maxHeight: 125)
+                  HStack {
+                    Button("Decline") { observed.resolveApproval(request, approved: false) }
+                    Button("Allow once") { observed.resolveApproval(request, approved: true) }
+                  }
+                }
+              }
+            }
+            composer(observed).composer
+          }
+        }
       }
     }
     .task {
@@ -721,7 +770,7 @@ private struct AskSurfaceHost: View {
           provider: provider, configuration: usesAccountProvider ? nil : apiConfiguration,
           initialDocument: seed,
           openDocument: { [weak controller] ref, isActive in
-            guard let controller else { throw CsError.Agent(msg: "The window was closed.") }
+            guard let controller else { throw AskAgentError.failure(msg: "The window was closed.") }
             return try await AskContextSelection.openDocument(
               ref, context: thread.context, controller: controller, isActive: isActive)
           })
@@ -730,7 +779,7 @@ private struct AskSurfaceHost: View {
 
   private func newThreadMenu(compact: Bool) -> some View {
     Menu {
-      Button("With current selection") {
+      Button("With everything open") {
         askPanelController.newThread(context: AskContextSelection.current(in: appState))
       }
       Button("Without context") { askPanelController.newThread(context: .empty) }

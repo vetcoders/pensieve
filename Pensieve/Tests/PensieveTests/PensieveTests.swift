@@ -3000,8 +3000,12 @@ final class PensieveSmokeTests: XCTestCase {
     coordinator.startWhenLaunchIntentsSettle(controller: controller, intent: .coldLaunch)
     await coordinator.waitForStartupDecision()
 
-    XCTAssertEqual(scanStarted.wait(timeout: .now() + 0.1), .timedOut)
-    XCTAssertTrue(appState.workspaceRoots.isEmpty)
+    // The clicked file is on screen by the time the launch decision returns —
+    // the assertions below read it without waiting for any scan. The workspace
+    // still comes back around it: a file-launched process has no other window
+    // that would ever restore it.
+    XCTAssertEqual(
+      appState.workspaceRoots.map(\.url), [restoredFolder.standardizedFileURL])
     XCTAssertEqual(appState.openFiles.map(\.url), [launchURL.standardizedFileURL])
     XCTAssertEqual(
       appState.documentSession.url?.standardizedFileURL, launchURL.standardizedFileURL)

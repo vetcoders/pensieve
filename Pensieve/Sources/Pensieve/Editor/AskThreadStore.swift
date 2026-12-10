@@ -19,7 +19,7 @@ final class AskThreadStore: ObservableObject {
   @Published private(set) var historyError: String?
 
   init(
-    makeAgent: @escaping @Sendable () -> any AskAgentStreaming = { DeferredCodescribeAgent() },
+    makeAgent: @escaping @Sendable () -> any AskAgentStreaming = { AskAgentRuntime() },
     history: AskHistoryStore? = nil
   ) {
     self.makeAgent = makeAgent
