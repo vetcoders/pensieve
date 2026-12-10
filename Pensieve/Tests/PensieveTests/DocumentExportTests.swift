@@ -75,6 +75,32 @@ final class DocumentExportTests: XCTestCase {
   }
 
   @MainActor
+  func testHTMLSaveRebasesExternalScriptsAndResponsiveImages() throws {
+    let source = URL(fileURLWithPath: "/tmp/example/notes/note.md")
+    let destination = URL(fileURLWithPath: "/tmp/example/export/note.html")
+    let session = DocumentSession(
+      document: DocumentRef(id: source),
+      text: """
+        <script src="chart.js">const html = "<img src='unchanged.png'>"; const value = "</style>";</script>
+
+        <picture><source srcset="data:image/gif;base64,ABCD 1x, large.webp 2x"><img src="small.png" srcset="small.png, large.png 640w, https://example.com/image.jpg 2x"></picture>
+        """, isDirty: false)
+    let document = try XCTUnwrap(
+      DocumentExport.renderDocument(
+        session: session, theme: .markdown, fontSize: 16, themeManager: ThemeManager(),
+        htmlDestination: destination))
+    let prefix = "./../notes/"
+    XCTAssertTrue(document.bodyHTML.contains("src=\"\(prefix)chart.js\""))
+    XCTAssertTrue(document.bodyHTML.contains("const html = \"<img src='unchanged.png'>\""))
+    XCTAssertTrue(
+      document.bodyHTML.contains("srcset=\"data:image/gif;base64,ABCD 1x, \(prefix)large.webp 2x\"")
+    )
+    XCTAssertTrue(
+      document.bodyHTML.contains(
+        "srcset=\"\(prefix)small.png, \(prefix)large.png 640w, https://example.com/image.jpg 2x\""))
+  }
+
+  @MainActor
   func testHTMLSaveInSourceDirectoryAndUntitledBuffersUsesBrowserBase() throws {
     let source = URL(fileURLWithPath: "/tmp/example/note.md")
     let destination = source.deletingPathExtension().appendingPathExtension("html")
