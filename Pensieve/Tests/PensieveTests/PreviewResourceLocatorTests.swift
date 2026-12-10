@@ -3,29 +3,48 @@ import XCTest
 @testable import Pensieve
 
 final class PreviewResourceLocatorTests: XCTestCase {
-  func testLoadsCSSFromPackagedAppResourceBundleLayout() throws {
+  /// The layout `make install-app` actually ships (checked on build 947):
+  /// `Pensieve.app/Contents/Resources/Pensieve_Pensieve.bundle/Contents/Resources/<file>` —
+  /// SwiftPM's resource bundle on macOS is a real bundle with its own `Contents/Resources`.
+  /// The source-tree fallback is off here because a release binary's `#filePath` points into
+  /// a build snapshot that no longer exists on any machine.
+  func testResolvesEveryPreviewResourceFromTheShippedAppLayoutWithoutTheSourceTree() throws {
     let tempRoot = FileManager.default.temporaryDirectory
       .appendingPathComponent("PensieveResourceLocatorTests-\(UUID().uuidString)")
-    let bundleURL =
-      tempRoot
-      .appendingPathComponent("Contents")
-      .appendingPathComponent("Resources")
+    defer { try? FileManager.default.removeItem(at: tempRoot) }
+    let app = tempRoot.appendingPathComponent("Pensieve.app")
+    let appResources = app.appendingPathComponent("Contents/Resources")
+    let bundleResources =
+      appResources
       .appendingPathComponent(PreviewResourceLocator.resourceBundleName)
-    try FileManager.default.createDirectory(at: bundleURL, withIntermediateDirectories: true)
+      .appendingPathComponent("Contents/Resources")
+    try FileManager.default.createDirectory(
+      at: bundleResources.appendingPathComponent(BundledFonts.fontsDirectoryName),
+      withIntermediateDirectories: true)
     try ".markdown-body { color: rebeccapurple; }"
       .write(
-        to: bundleURL.appendingPathComponent("markdown.css"), atomically: true, encoding: .utf8)
+        to: bundleResources.appendingPathComponent("markdown.css"), atomically: true,
+        encoding: .utf8)
     try "window.mermaid = {};"
       .write(
-        to: bundleURL.appendingPathComponent("mermaid.min.js"), atomically: true, encoding: .utf8)
-    defer { try? FileManager.default.removeItem(at: tempRoot) }
+        to: bundleResources.appendingPathComponent("mermaid.min.js"), atomically: true,
+        encoding: .utf8)
 
-    let css = PreviewResourceLocator.css(named: "markdown", candidateDirectories: [bundleURL])
-    let javascript = PreviewResourceLocator.javascript(
-      named: "mermaid.min", candidateDirectories: [bundleURL])
+    let candidates = PreviewResourceLocator.candidateDirectories(
+      appBundleURL: app, appResourceURL: appResources, includeSourceFallback: false)
 
-    XCTAssertEqual(css, ".markdown-body { color: rebeccapurple; }")
-    XCTAssertEqual(javascript, "window.mermaid = {};")
+    XCTAssertEqual(
+      PreviewResourceLocator.css(named: "markdown", candidateDirectories: candidates),
+      ".markdown-body { color: rebeccapurple; }")
+    XCTAssertEqual(
+      PreviewResourceLocator.javascript(named: "mermaid.min", candidateDirectories: candidates),
+      "window.mermaid = {};")
+    let fontsDirectories = candidates.map {
+      $0.appendingPathComponent(BundledFonts.fontsDirectoryName)
+    }
+    XCTAssertTrue(
+      fontsDirectories.contains { FileManager.default.fileExists(atPath: $0.path) },
+      "the bundled Fonts directory must be among the probed candidates")
   }
 
   @MainActor
@@ -35,5 +54,28 @@ final class PreviewResourceLocatorTests: XCTestCase {
 
     XCTAssertTrue(markdown.contains("normalize.css"))
     XCTAssertTrue(gfm.contains("font-family"))
+  }
+
+  /// The preview is a local reader. A flavor stylesheet that names a remote
+  /// resource either draws nothing when the fetch does not happen, or phones a
+  /// third party every time a document is previewed. `gfm.css` drew its `hr`
+  /// with an image from raw.githubusercontent.com over `border: 0`, so every
+  /// `---` in the GitHub Flavored preview vanished (render probe 2026-11-20).
+  func testFlavorStylesheetsNameNoRemoteResourceAndGFMDrawsItsRule() throws {
+    for flavor in ThemeManager.Theme.allCases {
+      let css = try XCTUnwrap(PreviewResourceLocator.css(named: flavor.rawValue), "\(flavor)")
+      XCTAssertFalse(css.isEmpty, "\(flavor)")
+      XCTAssertNil(
+        css.range(of: "https?://", options: [.regularExpression, .caseInsensitive]),
+        "the \(flavor) flavor names a remote resource")
+    }
+
+    let gfm = try XCTUnwrap(PreviewResourceLocator.css(named: ThemeManager.Theme.gfm.rawValue))
+    let hrRule = try XCTUnwrap(
+      gfm.range(of: #"(?m)^hr \{[^}]*\}"#, options: .regularExpression).map { String(gfm[$0]) },
+      "no top-level hr rule in gfm.css")
+    XCTAssertTrue(
+      hrRule.contains("border-top: 4px solid"),
+      "the GitHub Flavored rule must be a border the skin's border token can colour")
   }
 }

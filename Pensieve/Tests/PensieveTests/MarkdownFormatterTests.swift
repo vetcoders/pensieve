@@ -239,8 +239,83 @@ final class MarkdownFormatterTests: XCTestCase {
     XCTAssertNil(textAfterClosedHighlight)
   }
 
+  /// The Return key reaches the text view as `insertNewline(_:)`, not as the `insertText("\n")`
+  /// the other Return tests send, so this pins list continuation on the path a keystroke takes.
   @MainActor
-  func testEditorAutoconversionRunsOnlyWhenRichMarkdownIsEnabled() {
+  func testReturnKeyCommandContinuesNumberedAndBulletedLists() {
+    let cases: [(original: String, caret: Int, expected: String)] = [
+      ("1. alpha", 8, "1. alpha\n2. "),
+      ("1. alpha", 5, "1. al\n2. pha"),
+      ("1. alpha\n2. beta", 16, "1. alpha\n2. beta\n3. "),
+      ("- alpha", 7, "- alpha\n- "),
+    ]
+    for testCase in cases {
+      let surface = MarkdownEditorSurface(text: testCase.original, fontSize: 14)
+      surface.textView.setSelectedRange(NSRange(location: testCase.caret, length: 0))
+
+      surface.textView.insertNewline(nil)
+
+      XCTAssertEqual(surface.textStorage.string, testCase.expected, testCase.original)
+    }
+  }
+
+  /// List continuation is how the editor behaves, not how it renders: switching Rich Markdown off
+  /// must not take Return continuation away (decyzja Macieja, 2026-11-20). The inline `==`
+  /// highlight closure stays a Rich Markdown aid.
+  @MainActor
+  func testReturnContinuationDoesNotDependOnRichMarkdownButHighlightClosureDoes() {
+    let cases: [(original: String, caret: Int, expected: String)] = [
+      ("1. alpha", 8, "1. alpha\n2. "),
+      ("- alpha", 7, "- alpha\n- "),
+      ("- [ ] alpha", 11, "- [ ] alpha\n- [ ] "),
+      ("> quote", 7, "> quote\n> "),
+    ]
+    for testCase in cases {
+      let plainSurface = MarkdownEditorSurface(
+        text: testCase.original,
+        fontSize: 14,
+        syntaxHighlightingEnabled: false
+      )
+      plainSurface.textView.setSelectedRange(NSRange(location: testCase.caret, length: 0))
+
+      plainSurface.textView.insertNewline(nil)
+
+      XCTAssertEqual(plainSurface.textStorage.string, testCase.expected, testCase.original)
+    }
+
+    let plainHighlight = MarkdownEditorSurface(
+      text: "==mark",
+      fontSize: 14,
+      syntaxHighlightingEnabled: false
+    )
+    plainHighlight.textView.setSelectedRange(NSRange(location: 6, length: 0))
+    let didLetAppKitTypePlainEquals =
+      plainHighlight.textView.delegate?.textView?(
+        plainHighlight.textView,
+        shouldChangeTextIn: NSRange(location: 6, length: 0),
+        replacementString: "="
+      ) ?? false
+    XCTAssertTrue(didLetAppKitTypePlainEquals)
+    XCTAssertEqual(plainHighlight.textStorage.string, "==mark")
+
+    let richHighlight = MarkdownEditorSurface(
+      text: "==mark",
+      fontSize: 14,
+      syntaxHighlightingEnabled: true
+    )
+    richHighlight.textView.setSelectedRange(NSRange(location: 6, length: 0))
+    let didLetAppKitTypeRichEquals =
+      richHighlight.textView.delegate?.textView?(
+        richHighlight.textView,
+        shouldChangeTextIn: NSRange(location: 6, length: 0),
+        replacementString: "="
+      ) ?? true
+    XCTAssertFalse(didLetAppKitTypeRichEquals)
+    XCTAssertEqual(richHighlight.textStorage.string, "==mark==")
+  }
+
+  @MainActor
+  func testRichMarkdownReturnContinuationKeepsTheCaretAfterTheNewMarker() {
     let richSurface = MarkdownEditorSurface(
       text: "- alpha",
       fontSize: 14,
@@ -258,23 +333,6 @@ final class MarkdownFormatterTests: XCTestCase {
     XCTAssertFalse(didLetAppKitHandleRichReturn)
     XCTAssertEqual(richSurface.textStorage.string, "- alpha\n- ")
     XCTAssertEqual(richSurface.textView.selectedRange(), NSRange(location: 10, length: 0))
-
-    let plainSurface = MarkdownEditorSurface(
-      text: "- alpha",
-      fontSize: 14,
-      syntaxHighlightingEnabled: false
-    )
-    plainSurface.textView.setSelectedRange(NSRange(location: 7, length: 0))
-
-    let didLetAppKitHandlePlainReturn =
-      plainSurface.textView.delegate?.textView?(
-        plainSurface.textView,
-        shouldChangeTextIn: NSRange(location: 7, length: 0),
-        replacementString: "\n"
-      ) ?? false
-
-    XCTAssertTrue(didLetAppKitHandlePlainReturn)
-    XCTAssertEqual(plainSurface.textStorage.string, "- alpha")
   }
 
   @MainActor

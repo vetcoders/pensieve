@@ -1,5 +1,4 @@
 import AppKit
-import CodescribeBridge
 import Combine
 import CoreGraphics
 import Foundation
@@ -155,7 +154,7 @@ final class AppController: ObservableObject {
   /// One close question at a time per window — a second ⌘W while the sheet is
   /// up must not stack another sheet on the same document.
   private var isConfirmingClose = false
-  let agentWorkflows: [String] = [
+  @Published private(set) var agentWorkflows: [String] = [
     "audit", "decorate", "delegate", "dou", "followup", "hydrate", "implement", "intents",
     "justdo", "marbles", "ownership", "partner", "polarize", "prune", "release", "research",
     "review", "scaffold", "workflow",
@@ -178,17 +177,6 @@ final class AppController: ObservableObject {
   @Published private(set) var workflowCapabilitiesState: WorkflowCapabilitiesState = .idle
   private let workflowCapabilitiesProvider: WorkflowCapabilitiesProviding
   private var workflowCapabilitiesRefreshTask: Task<Void, Never>?
-  let transcriptionService: TranscriptionService
-  private lazy var transcriptionTaflaPanel: TranscriptionTaflaPanelController = {
-    let panel = TranscriptionTaflaPanelController(
-      service: transcriptionService,
-      onSend: { [weak self] target in self?.sendTranscription(target: target) == true }
-    )
-    panel.onVisibilityChanged = { [weak self] in
-      self?.objectWillChange.send()
-    }
-    return panel
-  }()
   private var didStart = false
   private var isAgentDispatchInFlight = false
   private var documentImportTask: Task<Void, Never>?
@@ -239,7 +227,6 @@ final class AppController: ObservableObject {
     documentWindowRegistry: DocumentWindowRegistry? = nil,
     startupRestore: ApplicationStartupRestore = .shared,
     recentDocuments: RecentDocumentsStore? = nil,
-    transcriptionService: TranscriptionService? = nil,
     agentPromptLauncher: AgentPromptLaunching = VibecraftedAgentPromptLauncher(),
     workflowCapabilitiesProvider: WorkflowCapabilitiesProviding =
       VibecraftedWorkflowCapabilitiesProvider(),
@@ -299,7 +286,6 @@ final class AppController: ObservableObject {
     self.agentPromptLauncher = agentPromptLauncher
     self.workflowCapabilitiesProvider = workflowCapabilitiesProvider
     self.agentWorkspaceRoot = agentWorkspaceRoot
-    self.transcriptionService = transcriptionService ?? TranscriptionService()
     self.importsFoldersInBackground = importsFoldersInBackground
     self.workspaceSearchDebounceNanoseconds = workspaceSearchDebounceNanoseconds
     self.confirmFolderTrash = confirmFolderTrash
@@ -386,7 +372,26 @@ final class AppController: ObservableObject {
     // also opens lazily, so this is just an early, non-blocking warm-up.
     let indexDatabase = indexDatabase
     Task { await indexDatabase.openInBackground(into: appState) }
-    guard intent.restoresWorkspace else { return }
+
+    // A window opened FOR a document is still a window of this application:
+    // the workspace is configuration and comes back with it (decision 26.07,
+    // W9). A process started by a Finder/`open` URL used to have no window
+    // that ever rebuilt it, so every window showed "No workspace folder" over
+    // an intact index until the app was relaunched bare. Only the workspace
+    // returns here — never the working set, never a selection, and never the
+    // application's one startup restore, which stays with the first launcher.
+    if intent == .explicitDocument {
+      // The launch URLs may already have been opened into this window, and one
+      // of them may have been refused. Rebuilding the workspace shell clears
+      // `lastError` as part of its own bookkeeping; what it must not clear is
+      // the report about a file the user just asked for.
+      let documentError = appState.lastError
+      folderManager.restoreLastFolderInBackgroundIfNeeded(into: appState)
+      if appState.lastError == nil {
+        appState.lastError = documentError
+      }
+      return
+    }
 
     // A factory-built New tab is not a launcher waiting to be restored. Its
     // root starts bufferless while SwiftUI attaches, so materialize the empty
@@ -395,7 +400,7 @@ final class AppController: ObservableObject {
     // one document and may rebuild workspace configuration, but it does not
     // reopen the previous working set.
     if intent == .newUntitledTab {
-      folderManager.restoreLastFolderInBackground(into: appState)
+      folderManager.restoreLastFolderInBackgroundIfNeeded(into: appState)
       // Idempotent: the window's construction already seeded this draft (see
       // `NewTabSessionSeed`), so this is the fallback for a controller that
       // never went through a factory window — and, just as importantly, the
@@ -422,7 +427,11 @@ final class AppController: ObservableObject {
     // gated on it at all. Persisted bookmarks are untouched on every path.
     let reopensWorkingSet = intent != .coldLaunch || launchSettings.restoreSessionOnLaunch
 
-    folderManager.restoreLastFolderInBackground(into: appState)
+    if isApplicationStartupRestore || intent == .coldLaunch {
+      folderManager.restoreLastFolderInBackground(into: appState)
+    } else {
+      folderManager.restoreLastFolderInBackgroundIfNeeded(into: appState)
+    }
     // The claim above is taken FIRST on purpose, and the reopen is gated on it
     // rather than on the intent: a cold launch that declines the working set is
     // still the application's one startup restore, so the launcher that appears
@@ -1607,7 +1616,7 @@ final class AppController: ObservableObject {
   func openAgentDocument(
     _ ref: DocumentRef, context: AskContext? = nil, isActive: @escaping @Sendable () -> Bool
   ) async throws -> DocumentToolHost {
-    guard isActive() else { throw CsError.Agent(msg: "The Ask request was stopped.") }
+    guard isActive() else { throw AskAgentError.failure(msg: "The Ask request was stopped.") }
     let canonical = ref.url.standardizedFileURL.resolvingSymlinksInPath()
     let availableRef = appState.allDocuments.first {
       $0.url.standardizedFileURL.resolvingSymlinksInPath() == canonical
@@ -1631,7 +1640,7 @@ final class AppController: ObservableObject {
         }
       } ?? true
     guard explicit || (inWorkspace && contextAllowsWorkspace) else {
-      throw CsError.Agent(msg: "The file is outside this thread's context.")
+      throw AskAgentError.failure(msg: "The file is outside this thread's context.")
     }
     if let availableRef {
       openDocumentWindow(id: availableRef.id)
@@ -1648,12 +1657,12 @@ final class AppController: ObservableObject {
       if let owner, !owner.hasPendingDocumentLoad {
         guard owner.appState.documentSession.identity?.standardized == identity.standardized,
           owner.appState.documentHasEditableBuffer
-        else { throw CsError.Agent(msg: "The document could not be opened for editing.") }
+        else { throw AskAgentError.failure(msg: "The document could not be opened for editing.") }
         return owner.makeAgentDocumentHost()
       }
       try await Task.sleep(for: .milliseconds(20))
     }
-    throw CsError.Agent(
+    throw AskAgentError.failure(
       msg: isActive()
         ? "The document did not finish opening." : "The workspace request was stopped.")
   }
@@ -1687,7 +1696,10 @@ final class AppController: ObservableObject {
         guard let self, self.appState.documentHasEditableBuffer else { return nil }
         return AskDocumentSnapshot(
           id: self.appState.documentSession.askThreadID,
-          title: self.appState.documentTitle, text: self.appState.documentSession.text)
+          title: self.appState.documentTitle, text: self.appState.documentSession.text,
+          selectionUTF16: NSRange(
+            location: self.appState.caretUTF16Offset,
+            length: self.appState.selectionUTF16Length))
       },
       replace: { [weak self] expected, replacement in
         self?.applyAgentDocumentEdit(id: id, expected: expected, replacement: replacement) ?? false
@@ -1753,68 +1765,6 @@ final class AppController: ObservableObject {
     appState.richMarkdownEnabled.toggle()
   }
 
-  var isTranscriptionTaflaVisible: Bool {
-    transcriptionTaflaPanel.isVisible
-  }
-
-  func toggleTranscriptionTafla() {
-    transcriptionTaflaPanel.toggle()
-  }
-
-  @discardableResult
-  func sendTranscription(
-    target: TranscriptionSendTarget,
-    activeTextView: MarkdownTextView? = nil
-  ) -> Bool {
-    switch target {
-    case .editor:
-      return sendTranscriptionToActiveEditor(activeTextView: activeTextView)
-    case .agent:
-      return dispatchTranscriptionToAgent()
-    }
-  }
-
-  @discardableResult
-  func sendTranscriptionToActiveEditor(activeTextView: MarkdownTextView? = nil) -> Bool {
-    let text = transcriptionService.rendered.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return false }
-    guard appState.documentSession.hasEditableBuffer else {
-      appState.lastError = "Open an editable document before inserting Dictation."
-      return false
-    }
-
-    if let textView = activeTextView ?? NSApp.keyWindow?.firstResponder as? MarkdownTextView,
-      textView.insertDictationAtSelection(text)
-    {
-      transcriptionService.resetTranscript()
-      transcriptionService.updateDispatchStatus("Inserted into the active document.")
-      appState.lastError = nil
-      return true
-    }
-
-    appendTranscriptionToDocument(text)
-    transcriptionService.resetTranscript()
-    transcriptionService.updateDispatchStatus("Inserted at the end of the active document.")
-    appState.lastError = nil
-    return true
-  }
-
-  @discardableResult
-  private func dispatchTranscriptionToAgent() -> Bool {
-    let prompt = transcriptionService.rendered.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !prompt.isEmpty else { return false }
-
-    return dispatchToAgent(
-      workflow: "implement",
-      payload: .prompt(prompt),
-      label: "transcription",
-      startStatus: "Dispatching to agent...",
-      onSuccess: { [transcriptionService] in
-        transcriptionService.resetTranscript()
-      }
-    )
-  }
-
   // MARK: - Dispatch gateway (request → sheet → confirm)
 
   /// Gateway entry for the CURRENT document (toolbar ✈, Agents menu, Agents
@@ -1875,106 +1825,6 @@ final class AppController: ObservableObject {
     appState.resolveDispatchRoot(explicitOverride: agentWorkspaceRoot)
   }
 
-  /// Transcription tafla's "send to agent" funnel. This is NOT a blind UI
-  /// route: it only fires from the tafla's explicit send control, on the
-  /// dictated text itself. Private so no menu/toolbar/sidebar surface can
-  /// reach a launch without the gateway sheet.
-  @discardableResult
-  private func dispatchToAgent(
-    workflow: String,
-    payload: AgentDispatchPayload,
-    label: String,
-    startStatus: String? = nil,
-    onSuccess: (@MainActor @Sendable () -> Void)? = nil
-  ) -> Bool {
-    // Sandboxed (App Store) build: spawning the vibecrafted CLI is denied by
-    // the sandbox. The UI already disables its entry points; this guard keeps
-    // any other path honest instead of dying inside Process.run().
-    guard SandboxCapabilities.allowsExternalAgentDispatch() else {
-      appState.lastError = SandboxCapabilities.dispatchUnavailableExplanation
-      return false
-    }
-    guard !isAgentDispatchInFlight else { return false }
-    guard !payload.isEmpty else { return false }
-
-    isAgentDispatchInFlight = true
-    transcriptionService.updateDispatchStatus(
-      startStatus ?? "Dispatching \(label) to \(workflow)...")
-    let launcher = agentPromptLauncher
-    let agent = defaultAgent
-    let workingDirectoryURL = appState.resolveDispatchRoot(
-      explicitOverride: agentWorkspaceRoot)
-    let appState = appState
-    let transcriptionService = transcriptionService
-
-    Task.detached(priority: .utility) { [weak self] in
-      do {
-        let metadata = try launcher.dispatch(
-          workflow: workflow,
-          agents: [agent],
-          payload: payload,
-          workingDirectoryURL: workingDirectoryURL
-        )
-        await self?.completeAgentDispatch(
-          metadata: metadata,
-          appState: appState,
-          transcriptionService: transcriptionService,
-          onSuccess: onSuccess
-        )
-      } catch {
-        let message = "Dispatch failed: \(error.localizedDescription)"
-        await self?.failAgentDispatch(
-          message: message,
-          appState: appState,
-          transcriptionService: transcriptionService
-        )
-      }
-    }
-
-    return true
-  }
-
-  private func completeAgentDispatch(
-    metadata: AgentDispatchMetadata,
-    appState: AppState,
-    transcriptionService: TranscriptionService,
-    onSuccess: (@MainActor @Sendable () -> Void)?
-  ) {
-    switch metadata.launchVerification {
-    case .workerSpawnRecorded:
-      onSuccess?()
-      appState.lastError = nil
-      transcriptionService.updateDispatchStatus(metadata.statusLine)
-
-    case .acceptedUnconfirmed:
-      // The detached run may already be alive. Keep the dictated prompt so a
-      // bounded proof timeout cannot erase the user's only editable copy, but
-      // do not present the accepted receipt as an application error either.
-      appState.lastError = nil
-      // The tafla has no orange receipt chrome to carry the uncertainty the way
-      // the dispatch sheet does, and its status line renders in exactly the same
-      // secondary caption a started run gets. So the line itself has to say what
-      // is unconfirmed — the sheet's own sentence, from the one copy.
-      transcriptionService.updateDispatchStatus(
-        "\(metadata.statusLine) — \(AgentDispatchMetadata.unconfirmedLaunchExplanation)")
-
-    case .rejected:
-      appState.lastError = metadata.statusLine
-      transcriptionService.updateDispatchStatus(metadata.statusLine)
-    }
-    isAgentDispatchInFlight = false
-  }
-
-  private func failAgentDispatch(
-    message: String,
-    appState: AppState,
-    transcriptionService: TranscriptionService
-  ) {
-    transcriptionService.updateDispatchStatus(message)
-    appState.lastError = message
-    isAgentDispatchInFlight = false
-  }
-
   // MARK: - Workflow capability truth (W2-C consumption)
 
   /// How the sheet may present `workflow` right now, from capability truth.
@@ -2006,6 +1856,7 @@ final class AppController: ObservableObject {
         case .success(let capabilities):
           self.workflowCapabilitiesState = .loaded(capabilities)
           self.adoptCapabilityAgentUniverse(capabilities.agents)
+          self.agentWorkflows = capabilities.workflows.map(\.name)
         case .failure(let error):
           self.workflowCapabilitiesState = .failed(error.localizedDescription)
         }
@@ -2095,6 +1946,7 @@ final class AppController: ObservableObject {
     workflow: String,
     agents: [String],
     rootURL: URL,
+    options: AgentDispatchOptions = AgentDispatchOptions(),
     allowsExternalDispatch: Bool = SandboxCapabilities.allowsExternalAgentDispatch()
   ) async -> DocumentDispatchOutcome {
     guard allowsExternalDispatch else {
@@ -2103,6 +1955,9 @@ final class AppController: ObservableObject {
     let payload = intent.payload
     guard !payload.isEmpty else {
       return .failure(message: "There is nothing to dispatch — the document is empty.")
+    }
+    if let reason = dispatchOptionsError(options, workflow: workflow, agents: agents) {
+      return .failure(message: reason)
     }
     // Capability gate: the launch must be a shape the workflow's descriptor
     // sanctions. A single-agent workflow launches with exactly one agent; a
@@ -2144,7 +1999,7 @@ final class AppController: ObservableObject {
       let metadata = try await Task.detached(priority: .userInitiated) {
         try launcher.dispatch(
           workflow: workflow, agents: agents,
-          payload: payload, workingDirectoryURL: rootURL)
+          payload: payload, workingDirectoryURL: rootURL, options: options)
       }.value
       // The receipt's `agent:` token is authoritative. Older/trimmed receipts
       // may omit it; only an explicitly dispatched positional agent is a safe
@@ -2154,7 +2009,6 @@ final class AppController: ObservableObject {
       switch metadata.launchVerification {
       case .rejected:
         appState.lastError = metadata.statusLine
-        transcriptionService.updateDispatchStatus(metadata.statusLine)
         return .rejected(
           message: metadata.statusLine,
           runID: metadata.runID,
@@ -2165,7 +2019,6 @@ final class AppController: ObservableObject {
         guard let runID = metadata.runID else {
           let message = "Dispatch rejected: Vibecrafted returned no run ID."
           appState.lastError = message
-          transcriptionService.updateDispatchStatus(message)
           return .rejected(
             message: message,
             runID: nil,
@@ -2176,7 +2029,6 @@ final class AppController: ObservableObject {
         let line =
           "Accepted \(title) → \(workflow) (\(agentLabel)) in \(rootURL.lastPathComponent); "
           + "worker launch unconfirmed"
-        transcriptionService.updateDispatchStatus("\(line) · run: \(runID)")
         return .acceptedUnconfirmed(
           runID: runID,
           reportPath: metadata.reportPath,
@@ -2187,8 +2039,6 @@ final class AppController: ObservableObject {
         appState.lastError = nil
         let line =
           "Started \(title) → \(workflow) (\(agentLabel)) in \(rootURL.lastPathComponent)"
-        transcriptionService.updateDispatchStatus(
-          metadata.runID.map { "\(line) · run: \($0)" } ?? line)
         return .success(
           runID: metadata.runID,
           reportPath: metadata.reportPath,
@@ -2198,9 +2048,28 @@ final class AppController: ObservableObject {
     } catch {
       let message = "Dispatch failed: \(error.localizedDescription)"
       appState.lastError = message
-      transcriptionService.updateDispatchStatus(message)
       return .failure(message: message)
     }
+  }
+
+  /// Recheck optional selections at confirmation; a refreshed capability set
+  /// cannot silently downgrade the model or execution environment in the UI.
+  func dispatchOptionsError(
+    _ options: AgentDispatchOptions, workflow: String, agents: [String]
+  ) -> String? {
+    guard options.selectedModel != nil || options.worktree != nil else { return nil }
+    guard case .loaded(let capabilities) = workflowCapabilitiesState else {
+      return "Refresh workflow capabilities before choosing a model or execution environment."
+    }
+    if options.selectedModel != nil {
+      guard case .singleAgent = dispatchPlan(for: workflow), agents.count == 1,
+        capabilities.supportsModelOverride(agent: agents[0])
+      else { return "This workflow or agent does not support a model override." }
+    }
+    if let worktree = options.worktree, !capabilities.supportsWorktreeOverride(worktree) {
+      return "The selected execution environment is unavailable for this workflow launcher."
+    }
+    return nil
   }
 
   /// Best-effort: open Terminal tailing a launched run via the receipt's
@@ -2253,8 +2122,26 @@ final class AppController: ObservableObject {
 
   /// Commit an agent edit to this window's current buffer, with the same dirty
   /// and recovery notification as typing. A late tool cannot target a new tab.
+  /// A task checkbox clicked in the preview edits the source the preview was
+  /// rendered from: same buffer, same dirty flag and undo stack as typing.
+  func togglePreviewTask(index: Int, shownAs state: TaskListToggle.State) {
+    guard appState.documentHasEditableBuffer else { return }
+    let text = appState.documentSession.text
+    guard let toggled = TaskListToggle.toggling(task: index, shownAs: state, in: text) else {
+      // The page was a render behind the buffer. Repaint it from the buffer so
+      // the optimistic tick the click left behind does not linger.
+      appState.previewRefreshToken &+= 1
+      return
+    }
+    applyAgentDocumentEdit(
+      id: appState.documentSession.askThreadID, expected: text, replacement: toggled,
+      actionName: "Toggle Task")
+  }
+
   @discardableResult
-  func applyAgentDocumentEdit(id: UUID, expected: String, replacement: String) -> Bool {
+  func applyAgentDocumentEdit(
+    id: UUID, expected: String, replacement: String, actionName: String = "Agent Edit"
+  ) -> Bool {
     guard appState.documentHasEditableBuffer,
       appState.documentSession.askThreadID == id,
       appState.documentSession.text == expected
@@ -2264,10 +2151,11 @@ final class AppController: ObservableObject {
     guard let undo = window?.undoManager else { return false }
     undo.registerUndo(withTarget: self) { controller in
       MainActor.assumeIsolated {
-        _ = controller.applyAgentDocumentEdit(id: id, expected: replacement, replacement: expected)
+        _ = controller.applyAgentDocumentEdit(
+          id: id, expected: replacement, replacement: expected, actionName: actionName)
       }
     }
-    undo.setActionName("Agent Edit")
+    undo.setActionName(actionName)
     appState.documentSession.text = replacement
     appState.documentSession.isDirty = true
     documentDidChange()
@@ -2377,16 +2265,6 @@ final class AppController: ObservableObject {
     indexDatabase.scheduleIndexWrite {
       _ = await indexDatabase.reindexInBackground(documents: [ref], appState: appState)
     }
-  }
-
-  private func appendTranscriptionToDocument(_ text: String) {
-    if appState.documentSession.text.isEmpty {
-      appState.documentSession.text = text
-    } else {
-      appState.documentSession.text += "\n" + text
-    }
-    appState.documentSession.isDirty = true
-    documentDidChange()
   }
 
   func selectNextTab() {

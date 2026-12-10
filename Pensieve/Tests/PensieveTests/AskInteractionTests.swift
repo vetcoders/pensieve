@@ -33,7 +33,8 @@ final class AskInteractionTests: XCTestCase {
     rig.settle(0.3)
     let thread = rig.askThreads.thread(for: rig.askPanelController.activeThreadID)
     thread.draft = "Explain the document"
-    thread.appendDictation("Explain the document")
+    thread.restore(
+      turns: [AskTurn(role: .dictation, text: "Explain the document")], draft: thread.draft)
     rig.settle(0.3)
     let expandedHeight = try XCTUnwrap(rig.editorPaneHeight())
     assertStatusSpace(rig)
@@ -61,7 +62,7 @@ final class AskInteractionTests: XCTestCase {
     rig.settle(0.3)
     let thread = rig.askThreads.thread(for: rig.askPanelController.activeThreadID)
     thread.draft = "Explain"
-    thread.appendDictation("Explain")
+    thread.restore(turns: [AskTurn(role: .dictation, text: "Explain")], draft: thread.draft)
     rig.settle(0.3)
     rig.window.setContentSize(WindowChromeRecipe.minimumContentSize)
     rig.settle(0.3)

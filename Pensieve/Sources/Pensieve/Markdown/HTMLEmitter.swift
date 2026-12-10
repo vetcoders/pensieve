@@ -25,6 +25,17 @@ struct HTMLEmitter: MarkupVisitor {
   private let source: String
   private var sourceIndex: SourceIndex?
 
+  /// Where each emitted task checkbox's list item starts in `source` (cmark
+  /// 1-based line and UTF-8 column), in emission order. The checkbox carries
+  /// its position in this array as `data-vc-task`, so a click in the preview
+  /// names one item of the source without the page knowing any markdown.
+  private(set) var taskMarkers: [SourceLocation?] = []
+
+  private mutating func nextTaskAttr(_ listItem: ListItem) -> String {
+    taskMarkers.append(listItem.range?.lowerBound)
+    return " data-vc-task=\"\(taskMarkers.count - 1)\""
+  }
+
   init(source: String) {
     self.source = source
   }
@@ -98,15 +109,19 @@ struct HTMLEmitter: MarkupVisitor {
   mutating func visitListItem(_ listItem: ListItem) -> String {
     // List items inherit the parent list's block anchor; do not consume one.
     if let checkbox = listItem.checkbox {
+      // Numbered BEFORE the children are visited: a nested task must get a
+      // higher number than its parent, matching document order in the page.
+      let task = nextTaskAttr(listItem)
       let inner = listItem.children.map { visit($0) }.joined()
       let checked = checkbox == .checked ? " checked" : ""
       return
-        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\" disabled\(checked) />\(inner)</li>"
+        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\"\(task)\(checked) />\(inner)</li>"
     }
     if let children = strippingInProgressMarker(listItem) {
+      let task = nextTaskAttr(listItem)
       let inner = children.map { visit($0) }.joined()
       return
-        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\" disabled data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />\(inner)</li>"
+        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\"\(task) data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />\(inner)</li>"
     }
     let inner = listItem.children.map { visit($0) }.joined()
     return "<li>\(inner)</li>"

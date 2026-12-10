@@ -169,7 +169,7 @@ final class PreviewThemeTests: XCTestCase {
   }
 
   /// The toolbar's on-state toggle chips (Rich Markdown, auto reload, scroll
-  /// sync, dictation, autocomplete) fill from `chromeAccent`, not from the
+  /// sync, autocomplete) fill from `chromeAccent`, not from the
   /// system accent. Where the link ink is already fill-strength the token
   /// repeats it verbatim; graphite/ink deepen their pale link, and typewriter
   /// needs a value of its own because its link ink IS its titlebar backing —
