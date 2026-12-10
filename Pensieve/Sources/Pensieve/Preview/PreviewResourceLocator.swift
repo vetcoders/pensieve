@@ -28,16 +28,23 @@ enum PreviewResourceLocator {
   }
 
   static func defaultCandidateDirectories() -> [URL] {
-    var directories: [URL] = [
-      Bundle.main.bundleURL.appendingPathComponent(resourceBundleName)
-    ]
-
-    if let resourceURL = Bundle.main.resourceURL {
-      directories.append(resourceURL.appendingPathComponent(resourceBundleName))
-      directories.append(resourceURL)
-    }
-
+    var directories = packagedDirectories(
+      appURL: Bundle.main.bundleURL, resourceURL: Bundle.main.resourceURL)
     directories.append(sourceResourcesURL())
+    return uniqueDirectories(directories)
+  }
+
+  static func packagedDirectories(appURL: URL, resourceURL: URL?) -> [URL] {
+    // SwiftPM produces both flat resource bundles and macOS bundles whose
+    // payload is under Contents/Resources. The release script copies the
+    // original bundle intact into the application's resource directory.
+    var directories: [URL] = []
+    for parent in [resourceURL, appURL].compactMap({ $0 }) {
+      let bundle = parent.appendingPathComponent(resourceBundleName, isDirectory: true)
+      directories.append(bundle.appendingPathComponent("Contents/Resources", isDirectory: true))
+      directories.append(bundle)
+    }
+    if let resourceURL { directories.append(resourceURL) }
     return uniqueDirectories(directories)
   }
 

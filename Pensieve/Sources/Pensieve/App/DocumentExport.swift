@@ -10,14 +10,7 @@ enum DocumentExport {
     fontSize: CGFloat,
     themeManager: ThemeManager
   ) {
-    guard
-      let document = renderDocument(
-        session: session,
-        theme: theme,
-        fontSize: fontSize,
-        themeManager: themeManager
-      )
-    else { return }
+    guard session.hasEditableBuffer else { return }
 
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.html]
@@ -26,6 +19,12 @@ enum DocumentExport {
     panel.prompt = "Export"
 
     guard panel.runModal() == .OK, let url = panel.url else { return }
+
+    guard
+      let document = renderDocument(
+        session: session, theme: theme, fontSize: fontSize, themeManager: themeManager,
+        htmlDestination: url)
+    else { return }
 
     do {
       try document.html.write(to: url, atomically: true, encoding: .utf8)
@@ -109,7 +108,8 @@ enum DocumentExport {
     session: DocumentSession,
     theme: ThemeManager.Theme,
     fontSize: CGFloat,
-    themeManager: ThemeManager
+    themeManager: ThemeManager,
+    htmlDestination: URL? = nil
   ) -> PreviewDocument? {
     guard session.hasEditableBuffer else { return nil }
 
@@ -128,7 +128,10 @@ enum DocumentExport {
       skin: themeManager.skin,
       documentURL: session.url
     )
-    return PreviewPipeline(themeManager: themeManager).makeDocument(for: request)
+    let renderer = MarkdownRenderer(
+      exportLinks: HTMLExportLinks(source: session.url, destination: htmlDestination))
+    return PreviewPipeline(themeManager: themeManager, renderer: renderer)
+      .makeDocument(for: request, standaloneHTML: htmlDestination != nil)
   }
 
   nonisolated static func defaultExportFileName(
@@ -147,7 +150,7 @@ enum DocumentExport {
     return "\(sanitized).\(fileExtension)"
   }
 
-  private static func writePDF(
+  static func writePDF(
     document: PreviewDocument,
     to outputURL: URL,
     completion: @escaping (Result<Void, Error>) -> Void
@@ -203,6 +206,32 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
     guard !didFinish else { return }
     didFinish = true
 
+    Task { @MainActor in
+      do {
+        // Screen preview can scroll sideways. A static PDF must show every
+        // column at once. Isolate layout changes in this export-only WebView.
+        _ = try await webView.callAsyncJavaScript(
+          """
+          await document.fonts.ready;
+          for (const table of document.querySelectorAll(".markdown-body div[data-vc-block] > table")) {
+            const container = table.parentElement;
+            const width = table.getBoundingClientRect().width;
+            if (width > container.clientWidth && container.clientWidth > 0) {
+              // Keep intrinsic column sizes, then scale this table as a unit.
+              table.style.width = width + "px";
+              table.style.zoom = String(container.clientWidth / width);
+            }
+          }
+          document.documentElement.getBoundingClientRect();
+          """, arguments: [:], in: nil, contentWorld: .defaultClient)
+        capturePDF()
+      } catch {
+        finish(.failure(error))
+      }
+    }
+  }
+
+  private func capturePDF() {
     // Leave WKPDFConfiguration.rect nil so createPDF captures the full
     // content bounds; assigning webView.bounds cropped long documents
     // to the first viewport.
@@ -236,6 +265,12 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
     didFailProvisionalNavigation navigation: WKNavigation!,
     withError error: Error
   ) {
+    finish(.failure(error))
+  }
+
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    let error = NSError(
+      domain: WKError.errorDomain, code: WKError.webContentProcessTerminated.rawValue)
     finish(.failure(error))
   }
 
