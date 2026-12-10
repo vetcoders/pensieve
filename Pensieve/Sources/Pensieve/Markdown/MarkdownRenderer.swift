@@ -87,7 +87,9 @@ final class MarkdownRenderer {
     for boundary in breaks {
       separated += source[start..<boundary]
       inserted.append(separated.utf8.count)
-      separated += "\n"
+      // An LF after a lone CR would only complete one CRLF line ending; the
+      // blank line that ends the table needs a second ending of its own.
+      separated += separated.last == "\r" ? "\r" : "\n"
       start = boundary
     }
     separated += source[start...]
