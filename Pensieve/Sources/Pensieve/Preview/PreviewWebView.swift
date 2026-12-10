@@ -720,12 +720,12 @@ final class PreviewWebView: NSView {
       }
 
       .markdown-body .vc-table-scroll,
-      .markdown-body div[data-vc-block]:has(> table) {
+      .markdown-body div[data-vc-block]:has(table) {
         max-width: 100%;
         overflow-x: auto;
       }
 
-      .markdown-body div[data-vc-block] > table {
+      .markdown-body div[data-vc-block] table {
         display: table;
         width: 100%;
         table-layout: auto;
