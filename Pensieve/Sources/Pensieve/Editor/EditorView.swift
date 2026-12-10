@@ -1625,7 +1625,11 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     let target = storageString.substring(with: range)
     guard TableNormalizer.containsTableSmell(target) else { return false }
 
-    let replacement = TableNormalizer.normalize(target, asciiSafe: asciiSafe)
+    let source = textStorage.string
+    guard let selection = Range(range, in: source) else { return false }
+    let replacement = TableNormalizer.normalize(
+      target, asciiSafe: asciiSafe, prefix: source[..<selection.lowerBound],
+      suffix: source[selection.upperBound...])
     guard replacement != target else { return false }
     guard textView.shouldChangeText(in: range, replacementString: replacement) else { return false }
 

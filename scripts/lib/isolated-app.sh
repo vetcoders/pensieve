@@ -275,6 +275,12 @@ isolated_app_verify_embedded_provenance() {
   }
 
   if [[ "$verification_mode" == "staged" ]]; then
+    # Older local copies could have a valid seal but an ad-hoc main executable.
+    # dyld rejects their Developer ID libraries before main() is reached.
+    [[ "$(build_provenance_codesign_team_identifier "$bundle")" == "$ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER" ]] || {
+      isolated_app_error "staged app and its release libraries need the same signing team"
+      return 1
+    }
     build_provenance_verify_staged_manifest \
       "$manifest" "$commit" "$input_digest" "$ffi_profile" "$configuration" \
       "$architecture" "$main_macho" "$ffi_macho"
@@ -1058,45 +1064,25 @@ isolated_app_sign_bundle() {
   isolated_app_assert_bundle_path "$staged" || return 1
   preserve_metadata="entitlements,flags,runtime,launch-constraints,library-constraints"
 
+  ISOLATED_APP_SIGNING_MODE=""
   if [[ -z "$identity" && -f "$identity_file" ]]; then
     identity="$(/usr/bin/head -n 1 "$identity_file" | /usr/bin/sed -e 's/[[:space:]]*$//')"
-    if [[ -n "$identity" ]] \
-      && ! /usr/bin/security find-identity -v -p codesigning 2>/dev/null \
-        | /usr/bin/grep -qF -- "$identity"; then
-      identity=""
-    fi
   fi
-  [[ -n "$identity" ]] || identity="-"
-
-  # The source signature is still embedded in the copied main executable even
-  # after Info.plist changes invalidate the bundle seal. Preserve its runtime
-  # profile while allowing codesign to derive the NEW identifier from the
-  # rewritten plist. Deliberately omit --deep: nested code is unchanged and
-  # must retain its own signature/entitlements rather than inheriting the app's.
-  if ! /usr/bin/codesign --force --sign "$identity" \
-    --preserve-metadata="$preserve_metadata" "$staged" >/dev/null 2>&1; then
-    if [[ "$identity" == "-" ]]; then
-      isolated_app_error "could not ad-hoc sign $staged"
-      return 1
-    fi
-    isolated_app_error "signing with configured identity failed; retrying ad-hoc"
-    if ! /usr/bin/codesign --force --sign - \
-      --preserve-metadata="$preserve_metadata" "$staged" >/dev/null 2>&1; then
-      isolated_app_error "could not sign $staged"
-      return 1
-    fi
-    identity="-"
-  fi
-
-  if ! /usr/bin/codesign --verify --deep --strict "$staged" >/dev/null 2>&1; then
-    isolated_app_error "staged bundle failed strict codesign verification: $staged"
+  if [[ -z "$identity" || "$identity" == "-" ]]; then
+    isolated_app_error "staging requires a signing identity for team $ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER so dyld can load the bundled libraries; configure ISOLATED_APP_SIGNING_IDENTITY or $identity_file"
     return 1
   fi
-  if [[ "$identity" == "-" ]]; then
-    ISOLATED_APP_SIGNING_MODE="ad-hoc"
-  else
-    ISOLATED_APP_SIGNING_MODE="Developer ID ($identity)"
+
+  # Local smoke copies retain library validation and the release dylibs. Sign
+  # only the rewritten outer bundle, with its original runtime metadata and
+  # without a distribution timestamp (and thus without a network dependency).
+  if ! /usr/bin/codesign --force --sign "$identity" --timestamp=none \
+    --preserve-metadata="$preserve_metadata" "$staged"; then
+    isolated_app_error "staged app could not be signed with the configured identity"
+    return 1
   fi
+  isolated_app_assert_trusted_source_signature "$staged" || return 1
+  ISOLATED_APP_SIGNING_MODE="Developer ID ($identity)"
   return 0
 }
 

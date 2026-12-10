@@ -474,13 +474,14 @@ make_source_fixture() {
     "$SOURCE_APP/Contents/MacOS" \
     "$SOURCE_APP/Contents/Frameworks" \
     "$SOURCE_APP/Contents/Resources"
-  printf '%s\n' 'int main(void) { return 0; }' \
-    | /usr/bin/clang -x c -o "$SOURCE_APP/Contents/MacOS/Pensieve" - \
-    || fail "could not compile the synthetic Mach-O fixture"
   printf '%s\n' 'int qube_fixture(void) { return 1; }' \
-    | /usr/bin/clang -dynamiclib -x c \
+    | /usr/bin/clang -dynamiclib -x c -Wl,-install_name,@rpath/libqube_ffi.dylib \
       -o "$SOURCE_APP/Contents/Frameworks/libqube_ffi.dylib" - \
     || fail "could not compile the synthetic FFI fixture"
+  printf '%s\n' 'extern int qube_fixture(void); int main(void) { return qube_fixture() != 1; }' \
+    | /usr/bin/clang -x c - -L"$SOURCE_APP/Contents/Frameworks" -lqube_ffi \
+      -Wl,-rpath,@executable_path/../Frameworks -o "$SOURCE_APP/Contents/MacOS/Pensieve" \
+    || fail "could not compile the synthetic Mach-O fixture"
   /usr/bin/plutil -create xml1 -- "$plist"
   /usr/bin/plutil -insert CFBundlePackageType -string APPL -- "$plist"
   /usr/bin/plutil -insert CFBundleExecutable -string Pensieve -- "$plist"
@@ -1448,13 +1449,17 @@ if [[ -n "$TRUSTED_SIGNING_IDENTITY" ]]; then
   fi
   /bin/rm -f "$SIGNING_PROBE"
 fi
+if ISOLATED_APP_SIGNING_IDENTITY="" ISOLATED_APP_SIGNING_IDENTITY_FILE="$FIXTURE_ROOT/missing-identity" \
+  isolated_app_sign_bundle "$SOURCE_APP" >/dev/null 2>&1; then
+  fail "staging without a signing identity reported success"
+fi
+if ISOLATED_APP_SIGNING_IDENTITY="-" isolated_app_sign_bundle "$SOURCE_APP" >/dev/null 2>&1; then
+  fail "staging with an explicit ad-hoc identity reported success"
+fi
+pass "missing and ad-hoc identities cannot publish an unlaunchable smoke copy"
+
 if [[ -n "$TRUSTED_SIGNING_IDENTITY" ]]; then
   sign_source_fixture "$TRUSTED_SIGNING_IDENTITY"
-  [[ "$(isolated_app_assert_source_provenance \
-    "$PROVENANCE_REPO" "$SOURCE_APP")" == "$SOURCE_COMMIT" ]] \
-    || fail "current clean trusted source provenance was rejected"
-  pass "source provenance accepts the current clean trusted runtime input set"
-
   DEVELOPER_TO_ADHOC_APP="$FIXTURE_ROOT/normalized-developer-to-adhoc.app"
   DEVELOPER_NORMALIZED_BEFORE="$(build_provenance_normalized_macho_digest \
     "$SOURCE_APP/Contents/MacOS/Pensieve")"
@@ -1474,9 +1479,21 @@ if [[ -n "$TRUSTED_SIGNING_IDENTITY" ]]; then
     "$DEVELOPER_TO_ADHOC_APP/Contents/MacOS/PensieveIsolated")"
   [[ "$DEVELOPER_NORMALIZED_BEFORE" == "$DEVELOPER_NORMALIZED_AFTER" ]] \
     || fail "Developer ID to ad-hoc re-signing changed the normalized payload digest"
-  isolated_app_verify_embedded_provenance "$DEVELOPER_TO_ADHOC_APP" staged \
-    || fail "embedded provenance did not survive Developer ID to ad-hoc re-signing"
+  if isolated_app_verify_embedded_provenance "$DEVELOPER_TO_ADHOC_APP" staged >/dev/null 2>&1; then
+    fail "staging accepted an ad-hoc executable paired with a Developer ID library"
+  fi
   pass "normalized payload provenance survives Developer ID to ad-hoc re-signing"
+
+  ISOLATED_APP_SIGNING_IDENTITY="$TRUSTED_SIGNING_IDENTITY" \
+    isolated_app_sign_bundle "$DEVELOPER_TO_ADHOC_APP" || fail "offline staged signing failed"
+  "$DEVELOPER_TO_ADHOC_APP/Contents/MacOS/PensieveIsolated" \
+    || fail "dyld rejected the re-signed app or its release library"
+  pass "locally signed hardened executable can load and call the sealed Developer ID library"
+
+  [[ "$(isolated_app_assert_source_provenance \
+    "$PROVENANCE_REPO" "$SOURCE_APP")" == "$SOURCE_COMMIT" ]] \
+    || fail "current clean trusted source provenance was rejected"
+  pass "source provenance accepts the current clean trusted runtime input set"
 
   printf '%s\n' '// harness-only change' >"$PROVENANCE_REPO/scripts/ui-smoke.sh"
   [[ "$(isolated_app_assert_source_provenance \
@@ -1574,7 +1591,7 @@ run_certless_cleanup_tests
 
 KEYCHAIN_SERVICE="$BUNDLE_ID.completion-provider"
 DISPLAY_NAME="Pensieve Manual Synthetic"
-ISOLATED_APP_SIGNING_IDENTITY="-"
+ISOLATED_APP_SIGNING_IDENTITY="$TRUSTED_SIGNING_IDENTITY"
 
 if [[ -z "$TRUSTED_SIGNING_IDENTITY" ]]; then
   printf '[isolated-app test SKIP] trusted source staging lane needs Developer ID\n'
@@ -1617,6 +1634,7 @@ assert_plist_value \
   || fail "staging did not preserve the source entitlements"
 assert_hardened_runtime "$SOURCE_APP" || fail "source fixture has no hardened runtime flag"
 assert_hardened_runtime "$STAGED_APP" || fail "staging dropped the hardened runtime flag"
+"$STAGED_APP/Contents/MacOS/$EXECUTABLE_NAME" || fail "dyld could not run the staged fixture with its FFI library"
 pass "identity and environment were rewritten while entitlements and hardened runtime were preserved"
 
 /usr/bin/plutil -replace CFBundleDisplayName -string 'Mismatched Reservation Display' \

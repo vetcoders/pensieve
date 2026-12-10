@@ -463,23 +463,39 @@ class MarkdownTextView: NSTextView {
 
   @discardableResult
   func pasteTableIfNeeded(from pasteboard: NSPasteboard) -> Bool {
-    guard tableTidyOnPaste else { return false }
     guard let raw = pasteboard.string(forType: .string) else { return false }
-    guard TableNormalizer.containsTableSmell(raw) else { return false }
+    return pasteTableIfNeeded(raw)
+  }
 
-    let normalized = TableNormalizer.normalize(raw, asciiSafe: asciiSafeTables)
-    guard normalized != raw else { return false }
-
-    let insertionRange = selectedRange()
-    guard let textStorage, NSMaxRange(insertionRange) <= (textStorage.string as NSString).length
-    else {
+  @discardableResult
+  func pasteTableIfNeeded(_ raw: String) -> Bool {
+    guard isEditable, tableTidyOnPaste, TableNormalizer.containsTableSmell(raw) else {
       return false
     }
-    textStorage.replaceCharacters(in: insertionRange, with: normalized)
-    setSelectedRange(
-      NSRange(location: insertionRange.location + (normalized as NSString).length, length: 0))
-    didChangeText()
-    registerSmartPasteUndo(location: insertionRange.location, current: normalized, replacement: raw)
+    let insertionRange = selectedRange()
+    let source = string
+    guard let selection = Range(insertionRange, in: source) else { return false }
+    let normalized = TableNormalizer.normalize(
+      raw, asciiSafe: asciiSafeTables, source: .paste, prefix: source[..<selection.lowerBound],
+      suffix: source[selection.upperBound...])
+    guard normalized != raw else { return false }
+    if !selection.isEmpty {
+      // AppKit undo restores the actual text replaced by this paste.
+      _ = insertTextAtSelection(normalized)
+      return true
+    }
+
+    // With no selection the existing first Undo restores the raw clipboard
+    // text. Avoid registering both AppKit's insertion and the custom undo
+    // for the same range in one undo group.
+    let manager = undoManager
+    manager?.disableUndoRegistration()
+    let accepted = insertTextAtSelection(normalized)
+    manager?.enableUndoRegistration()
+    if accepted {
+      registerSmartPasteUndo(
+        location: insertionRange.location, current: normalized, replacement: raw)
+    }
     return true
   }
 
