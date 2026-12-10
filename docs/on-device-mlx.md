@@ -33,8 +33,8 @@ Metal streams.
 ## Build and smoke
 
 Run `scripts/build-mlx-service.sh debug` or `scripts/build-mlx-service.sh release` on arm64 with
-Xcode's Metal toolchain, CMake and Python. The script archives the pinned LM donor, aligns its
-Hugging Face and Jinja requirements with the audio fork, and builds the AOT Metal library from
+Xcode's Metal toolchain and CMake. SwiftPM uses the published LM and audio revisions in the
+service manifest and the committed resolution. The script builds the AOT Metal library from
 the resolved MLX pin. It stages the XPC bundle and `default.metallib` under the SwiftPM bin path.
 The pinned upstream shader installer builds with the macOS 26.2 deployment target. Verify older
 macOS versions separately before distributing this bundle to them.

@@ -6,7 +6,9 @@ let package = Package(
   platforms: [.macOS(.v15)],
   dependencies: [
     .package(path: "../Sources/MLXContract"),
-    .package(path: "Dependencies/mlx-swift-lm"),
+    .package(
+      url: "https://github.com/LibraxisAI/mlx-swift-lm.git",
+      revision: "6d55f2967ce1317cad6bb4072dd188eaa0eddb2a"),
     .package(
       url: "https://github.com/LibraxisAI/mlx-audio-swift.git",
       revision: "09ff3feeac7830d7b822a10fc7c1f30a891da4d7"),

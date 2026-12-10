@@ -56,7 +56,12 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
   private struct Call: Decodable, Sendable {
     let name: String
     let arguments: String
-    let call_id: String
+    let callID: String
+
+    enum CodingKeys: String, CodingKey {
+      case name, arguments
+      case callID = "call_id"
+    }
   }
 
   private let send: Send
@@ -167,7 +172,7 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
           Call.self, from: JSONSerialization.data(withJSONObject: value))
         let result = try await invoke(
           call, session: session, thread: threadId, workspace: workspace, listener: listener)
-        items.append(["type": "function_call_output", "call_id": call.call_id, "output": result])
+        items.append(["type": "function_call_output", "call_id": call.callID, "output": result])
       }
     }
     throw AskAgentError.failure(msg: "Ask reached the document tool limit.")
@@ -233,7 +238,7 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
           name: name,
           arguments: String(
             decoding: try JSONSerialization.data(withJSONObject: input), as: UTF8.self),
-          call_id: id)
+          callID: id)
         let result = try await invoke(
           call, session: session, thread: thread, workspace: workspace, listener: listener)
         results.append(["type": "tool_result", "tool_use_id": id, "content": result])
@@ -344,7 +349,7 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
         name: name,
         arguments: String(
           decoding: try JSONSerialization.data(withJSONObject: arguments), as: UTF8.self),
-        call_id: UUID().uuidString)
+        callID: UUID().uuidString)
       let result = try await invoke(
         call, session: session, thread: thread, workspace: workspace, listener: listener)
       context += "\nTool \(name) \(call.arguments): \(result)"
@@ -384,7 +389,7 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     }
     if call.name == "document_replace" {
       let request = AskToolApprovalRequest(
-        sessionId: session, threadId: thread, callId: call.call_id, tool: call.name,
+        sessionId: session, threadId: thread, callId: call.callID, tool: call.name,
         summary: call.arguments)
       guard await approve(request, listener: listener) else {
         try Task.checkCancellation()
@@ -392,17 +397,17 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
       }
     }
     try Task.checkCancellation()
-    listener.onToolExecuting(name: call.name, id: call.call_id)
+    listener.onToolExecuting(name: call.name, id: call.callID)
     do {
       let value = try await workspace.execute(name: call.name, argumentsJson: call.arguments)
       try Task.checkCancellation()
-      listener.onToolResult(name: call.name, id: call.call_id, summary: "", isError: false)
+      listener.onToolResult(name: call.name, id: call.callID, summary: "", isError: false)
       return value
     } catch is CancellationError {
       throw CancellationError()
     } catch {
       listener.onToolResult(
-        name: call.name, id: call.call_id, summary: error.localizedDescription, isError: true)
+        name: call.name, id: call.callID, summary: error.localizedDescription, isError: true)
       return Self.toolError(error.localizedDescription)
     }
   }
