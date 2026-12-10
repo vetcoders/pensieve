@@ -194,7 +194,7 @@ struct HTMLEmitter: MarkupVisitor {
 
   mutating func visitImage(_ image: Image) -> String {
     let alt = image.plainText
-    let src = image.source.map { Self.escapeAttribute(exportLinks?.reference($0) ?? $0) } ?? ""
+    let src = image.source.map(Self.escapeAttribute) ?? ""
     let title = image.title.map { " title=\"\(Self.escapeAttribute($0))\"" } ?? ""
     return "<img src=\"\(src)\" alt=\"\(Self.escapeAttribute(alt))\"\(title) />"
   }

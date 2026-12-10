@@ -53,24 +53,24 @@ final class DocumentExportTests: XCTestCase {
       DocumentExport.renderDocument(
         session: session, theme: .markdown, fontSize: 16, themeManager: ThemeManager(),
         htmlDestination: destination))
-    XCTAssertNil(document.baseURL)
-    XCTAssertFalse(document.html.contains("<base "))
+    let base = try XCTUnwrap(document.baseURL)
+    XCTAssertEqual(base.relativeString, "./../My%20notes/")
+    XCTAssertTrue(document.html.contains("<base href=\"\(base.relativeString)\">"))
     XCTAssertFalse(document.html.contains(directory.path))
-    let prefix = "./../My%20notes/"
-    XCTAssertTrue(document.bodyHTML.contains("src=\"\(prefix)image.png\""))
-    XCTAssertTrue(document.bodyHTML.contains("href=\"\(prefix)other.md?x=1#here\""))
-    XCTAssertTrue(document.bodyHTML.contains("href=\"#here\""))
+    XCTAssertTrue(document.bodyHTML.contains("src=\"image.png\""))
+    XCTAssertTrue(document.bodyHTML.contains("href=\"other.md?x=1#here\""))
+    XCTAssertTrue(document.bodyHTML.contains("href=\"./../exports/report.html#here\""))
     XCTAssertTrue(document.bodyHTML.contains("href=\"https://example.com/\""))
-    XCTAssertTrue(document.bodyHTML.contains("<img src='\(prefix)image.png'>"))
-    XCTAssertTrue(document.bodyHTML.contains("<a href=\"\(prefix)other.md\">"))
-    XCTAssertTrue(document.bodyHTML.contains("<img src=\(prefix)image.png>"))
-    XCTAssertFalse(document.bodyHTML.contains("\(prefix)example.png"))
+    XCTAssertTrue(document.bodyHTML.contains("<img src='image.png'>"))
+    XCTAssertTrue(document.bodyHTML.contains("<a href=\"other.md\">"))
+    XCTAssertTrue(document.bodyHTML.contains("<img src=image.png>"))
     try document.html.write(to: destination, atomically: true, encoding: .utf8)
     let moved = directory.appendingPathExtension("moved")
     try FileManager.default.moveItem(at: directory, to: moved)
     defer { try? FileManager.default.removeItem(at: moved) }
     let movedDestination = moved.appendingPathComponent("exports/report.html")
-    let movedImage = try XCTUnwrap(URL(string: prefix + "image.png", relativeTo: movedDestination))
+    let movedBase = try XCTUnwrap(URL(string: base.relativeString, relativeTo: movedDestination))
+    let movedImage = try XCTUnwrap(URL(string: "image.png", relativeTo: movedBase))
     XCTAssertEqual(try Data(contentsOf: movedImage.absoluteURL), Data([1, 2, 3]))
   }
 
@@ -83,13 +83,17 @@ final class DocumentExportTests: XCTestCase {
       let source = notes.appendingPathComponent("source.md")
       let destination = exports.appendingPathComponent("export.html")
       let links = try XCTUnwrap(HTMLExportLinks(source: source, destination: destination))
-      let actual = try XCTUnwrap(URL(string: links.reference("image.png"), relativeTo: destination))
+      let base = try XCTUnwrap(URL(string: links.baseURL.relativeString, relativeTo: destination))
+      let actual = try XCTUnwrap(URL(string: "image.png", relativeTo: base))
+      let anchor = try XCTUnwrap(URL(string: links.reference("#here"), relativeTo: base))
+      XCTAssertEqual(
+        anchor.absoluteURL.standardized, URL(string: destination.absoluteString + "#here"))
       XCTAssertEqual(actual.absoluteURL.standardized, notes.appendingPathComponent("image.png"))
     }
   }
 
   @MainActor
-  func testHTMLSaveRebasesExternalScriptsAndResponsiveImages() throws {
+  func testHTMLSavePreservesResourcesAndLocalNavigationWithPortableBase() throws {
     let source = URL(fileURLWithPath: "/tmp/example/notes/note.md")
     let destination = URL(fileURLWithPath: "/tmp/example/export/note.html")
     let session = DocumentSession(
@@ -97,21 +101,30 @@ final class DocumentExportTests: XCTestCase {
       text: """
         <script src="chart.js">const html = "<img src='unchanged.png'>"; const value = "</style>";</script>
 
+        <video poster="covers/film.jpg"></video>
+        <div style="background-image:url('inline.png')"></div>
+        <style>.wall { background: url(wall.png) }</style>
+        <a href='#details'>Details</a><area href="?q=1#here">
+
         <picture><source srcset="data:image/gif;base64,ABCD 1x, large.webp 2x"><img src="small.png" srcset="small.png, large.png 640w, https://example.com/image.jpg 2x"></picture>
         """, isDirty: false)
     let document = try XCTUnwrap(
       DocumentExport.renderDocument(
         session: session, theme: .markdown, fontSize: 16, themeManager: ThemeManager(),
         htmlDestination: destination))
-    let prefix = "./../notes/"
-    XCTAssertTrue(document.bodyHTML.contains("src=\"\(prefix)chart.js\""))
+    XCTAssertEqual(document.baseURL?.relativeString, "./../notes/")
+    XCTAssertTrue(document.bodyHTML.contains("src=\"chart.js\""))
     XCTAssertTrue(document.bodyHTML.contains("const html = \"<img src='unchanged.png'>\""))
     XCTAssertTrue(
-      document.bodyHTML.contains("srcset=\"data:image/gif;base64,ABCD 1x, \(prefix)large.webp 2x\"")
-    )
+      document.bodyHTML.contains("srcset=\"data:image/gif;base64,ABCD 1x, large.webp 2x\""))
     XCTAssertTrue(
       document.bodyHTML.contains(
-        "srcset=\"\(prefix)small.png, \(prefix)large.png 640w, https://example.com/image.jpg 2x\""))
+        "srcset=\"small.png, large.png 640w, https://example.com/image.jpg 2x\""))
+    XCTAssertTrue(document.bodyHTML.contains("poster=\"covers/film.jpg\""))
+    XCTAssertTrue(document.bodyHTML.contains("background-image:url('inline.png')"))
+    XCTAssertTrue(document.bodyHTML.contains("background: url(wall.png)"))
+    XCTAssertTrue(document.bodyHTML.contains("href='./../export/note.html#details'"))
+    XCTAssertTrue(document.bodyHTML.contains("href=\"./../export/note.html?q=1#here\""))
   }
 
   @MainActor

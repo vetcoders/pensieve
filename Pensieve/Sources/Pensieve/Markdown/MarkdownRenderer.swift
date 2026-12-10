@@ -17,7 +17,7 @@ final class MarkdownRenderer {
     let length: Int
   }
 
-  private let exportLinks: HTMLExportLinks?
+  let exportLinks: HTMLExportLinks?
 
   init(exportLinks: HTMLExportLinks? = nil) {
     self.exportLinks = exportLinks

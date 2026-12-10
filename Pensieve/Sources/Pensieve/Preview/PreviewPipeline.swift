@@ -332,7 +332,9 @@ final class PreviewPipeline {
       css: css,
       fontSize: request.fontSize,
       skin: request.skin,
-      baseURL: standaloneHTML ? nil : PreviewRepresentable.resolveBaseURL(for: request.documentURL),
+      baseURL: standaloneHTML
+        ? renderer.exportLinks?.baseURL
+        : PreviewRepresentable.resolveBaseURL(for: request.documentURL),
       mermaidJavaScript: mermaidJavaScript,
       katexJavaScript: katexJavaScript,
       katexCSS: katexCSS,
