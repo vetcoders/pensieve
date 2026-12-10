@@ -49,10 +49,7 @@ struct AgentDispatchMetadata: Equatable, Sendable {
         ? .acceptedUnconfirmed : .rejected)
   }
 
-  /// The ONE explanation of an accepted-but-unconfirmed launch. The dispatch
-  /// sheet paints it under an orange receipt; the dictation tafla has no such
-  /// chrome and carries the same sentence in its status line. One copy, so
-  /// neither surface can quietly downgrade the uncertainty.
+  /// Text accompanying an accepted receipt while the worker spawn is unconfirmed.
   static let unconfirmedLaunchExplanation =
     "Vibecrafted accepted this run, but Pensieve did not see its worker spawn record "
     + "within the confirmation window. The run may still start or already be running. "

@@ -38,6 +38,41 @@ final class NativeOAuthAccountTests: XCTestCase {
     XCTAssertTrue(form.contains("grant_type=authorization_code"))
   }
 
+  func testGrokDeviceCodePollReturnsNativeOAuthTokens() async throws {
+    let calls = Mutex<[URLRequest]>([])
+    let device = try await OAuthAccountRuntime.DeviceSignIn.start(
+      .xAIResponses, environment: ProcessProviderEnvironment()
+    ) { request in
+      calls.withLock { $0.append(request) }
+      let url = try XCTUnwrap(request.url)
+      let reply: String
+      switch url.path {
+      case "/oauth2/device/code":
+        reply = """
+          {"user_code":"TEST-CODE","device_code":"test-device",
+          "verification_uri":"https://auth.x.ai/device","interval":1}
+          """
+      case "/oauth2/token":
+        reply = #"{"access_token":"test-access","refresh_token":"test-refresh","expires_in":120}"#
+      default:
+        throw URLError(.unsupportedURL)
+      }
+      return (Data(reply.utf8), try Self.ok(url))
+    }
+    XCTAssertEqual(device.userCode, "TEST-CODE")
+    XCTAssertEqual(device.verification.absoluteString, "https://auth.x.ai/device")
+    let result = try await device.redeem(timeout: 10, active: { true })
+    XCTAssertEqual(result.accessToken, "test-access")
+    XCTAssertEqual(result.refreshToken, "test-refresh")
+    let requests = calls.withLock { $0 }
+    XCTAssertEqual(requests.compactMap { $0.url?.path }, ["/oauth2/device/code", "/oauth2/token"])
+    let poll = try XCTUnwrap(requests.last)
+    let form = String(decoding: try XCTUnwrap(poll.httpBody), as: UTF8.self)
+    XCTAssertTrue(form.contains("device_code=test-device"))
+    XCTAssertTrue(
+      form.contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"))
+  }
+
   func testGrokCancellationRefusesToPollTheDeviceCode() async throws {
     let calls = Mutex(0)
     let device = try await OAuthAccountRuntime.DeviceSignIn.start(

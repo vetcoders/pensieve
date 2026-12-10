@@ -141,8 +141,7 @@ pensieve_install_receipt() {
         /usr/libexec/PlistBuddy -c "Print :$key" "$bundle/Contents/Info.plist" || return 1
     done
     /usr/bin/shasum -a 256 \
-        "$bundle/Contents/MacOS/Pensieve" \
-        "$bundle/Contents/Frameworks/libcodescribe_ffi.dylib" || return 1
+        "$bundle/Contents/MacOS/Pensieve" || return 1
 }
 
 pensieve_install_built_app() (

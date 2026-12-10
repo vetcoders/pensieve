@@ -1,10 +1,7 @@
-import CodescribeBridge
 import Foundation
 import Synchronization
 
-/// Uses the account DTOs already consumed by Settings. No methods in this
-/// implementation construct or call the Codescribe config object.
-final class NativeOAuthAccountBridge: CodescribeAccountBridging {
+final class NativeOAuthAccountBridge: OAuthAccountBridging {
   private struct State: Sendable {
     var attempt: UUID?
     var device: OAuthAccountRuntime.DeviceSignIn?
@@ -15,32 +12,25 @@ final class NativeOAuthAccountBridge: CodescribeAccountBridging {
   private let tokens = KeychainOAuthAccountTokenStore()
   private let environment = ProcessProviderEnvironment()
 
-  func availableProviders() -> [CsProviderOption] {
+  func availableProviders() -> [OAuthAccountStatus] {
     [OAuthAccountProvider.openAIResponses, .xAIResponses].map { provider in
       let credentials = tokens.loadTokens(for: provider, environment: environment)
-      return CsProviderOption(
-        id: provider.rawValue, kind: provider.rawValue, displayName: provider.displayName,
-        wire: CompletionProviderShape.openAIResponses.rawValue, endpoint: "", apiKeyAccount: "",
-        apiKeySet: false, keyRequired: false, accountSignedIn: credentials != nil,
+      return OAuthAccountStatus(
+        id: provider.rawValue, accountSignedIn: credentials != nil,
         accountLoginEnabled: true,
-        accountStatusMessage: credentials == nil ? "Not signed in" : "Signed in",
-        accountIdentity: credentials?.email, oauthClientId: nil)
+        accountStatusMessage: credentials == nil ? "Not signed in" : "Signed in")
     }
   }
 
-  func assistiveLane() -> CsRuntimeLlmLane {
-    let providerID = state.withLock { $0.providerID }
-    return CsRuntimeLlmLane(
-      lane: .assistive, providerId: providerID, providerDisplayName: "", wire: "", endpoint: "",
-      model: "", keyAccount: "", keyPresent: false, accountAuth: false, available: true,
-      unavailableReason: nil)
+  func assistiveProviderID() -> String {
+    state.withLock { $0.providerID }
   }
 
-  func setLaneProvider(lane: CsLlmLane, providerId: String) throws {
+  func setAssistiveProviderID(_ providerId: String) throws {
     state.withLock { $0.providerID = providerId }
   }
 
-  func startAccountLogin(providerId: String) async throws -> CsAccountLoginResult {
+  func startAccountLogin(providerId: String) async throws -> OAuthAccountLoginResult {
     guard let provider = OAuthAccountProvider.normalize(providerId),
       provider == .openAIResponses || provider == .xAIResponses
     else { throw AskAgentError.failure(msg: "Account login is unavailable for this provider.") }
@@ -62,11 +52,11 @@ final class NativeOAuthAccountBridge: CodescribeAccountBridging {
         return true
       }
       guard accepted else { throw CancellationError() }
-      return CsAccountLoginResult(
-        providerId: providerId, status: "started",
+      return OAuthAccountLoginResult(
+        status: "started",
         message:
           "Open the verification page and approve access (code \(device.userCode) if asked).",
-        authUrl: device.verification.absoluteString, signedIn: false, clientIdConfigured: true)
+        authUrl: device.verification.absoluteString, clientIdConfigured: true)
     } catch {
       clear(id)
       throw error
@@ -74,7 +64,7 @@ final class NativeOAuthAccountBridge: CodescribeAccountBridging {
   }
 
   func awaitAccountLogin(providerId: String, timeoutSeconds: UInt64) async throws
-    -> CsAccountLoginResult
+    -> OAuthAccountLoginResult
   {
     guard
       let (id, device) = state.withLock({ current -> (UUID, OAuthAccountRuntime.DeviceSignIn)? in
@@ -95,9 +85,8 @@ final class NativeOAuthAccountBridge: CodescribeAccountBridging {
       guard current.attempt == id else { throw CancellationError() }
       try tokens.persistNative(credentials, for: device.provider, environment: environment)
     }
-    return CsAccountLoginResult(
-      providerId: providerId, status: "signed_in", message: "Signed in", authUrl: nil,
-      signedIn: true, clientIdConfigured: true)
+    return OAuthAccountLoginResult(
+      status: "signed_in", message: "Signed in", authUrl: nil, clientIdConfigured: true)
   }
 
   func cancelAccountLogin() {

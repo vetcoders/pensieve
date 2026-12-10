@@ -15,7 +15,8 @@ final class AskContextSelectionTests: XCTestCase {
     let panel = AskPanelController(threads: store)
     let captured = panel.ensureThread(context: AskContextSelection.current(in: state))
     captured.draft = "Keep this question"
-    captured.appendDictation("Keep this transcript")
+    captured.restore(
+      turns: [AskTurn(role: .dictation, text: "Keep this transcript")], draft: captured.draft)
 
     state.documentSession = DocumentSession(document: second, text: "second")
     let same = panel.ensureThread(context: AskContextSelection.current(in: state))
@@ -67,7 +68,8 @@ final class AskContextSelectionTests: XCTestCase {
     let firstPanel = AskPanelController(defaults: defaults, threads: firstStore)
     let first = firstPanel.ensureThread(context: .empty)
     first.draft = "Saved first question"
-    first.appendDictation("Saved first transcript")
+    first.restore(
+      turns: [AskTurn(role: .dictation, text: "Saved first transcript")], draft: first.draft)
     XCTAssertTrue(firstStore.flushHistory())
 
     let reopenedStore = AskThreadStore(history: try AskHistoryStore(databaseURL: url))

@@ -63,7 +63,7 @@ struct ToolbarOverflowFamily {
 ///     silently.
 ///   * SwiftUI derives that group form from the subitems that have one. A
 ///     `ControlGroup` has none (it is bridged into a single segmented control),
-///     so a toggle-only family — auto reload, scroll sync, dictation, AI
+///     so a toggle-only family — auto reload, scroll sync, AI
 ///     autocomplete — is unreachable the moment it clips.
 ///   * When exactly one subitem carries a form, SwiftUI still wraps it in a
 ///     submenu of the SAME name, which is what put "Reload Preview" and

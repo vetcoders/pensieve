@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Combine
 import Foundation
 
@@ -19,25 +18,25 @@ final class AskAccountState {
     defaults: .standard,
     environment: AppSupportLocation.isRunningTests() ? nil : ProcessProviderEnvironment())
   @Published private(set) var snapshot: Snapshot?
-  let bridge: any CodescribeAccountBridging
+  let bridge: any OAuthAccountBridging
   private let defaults: UserDefaults?
   private let environment: (any ProviderEnvironmentManaging)?
   private var apiKeySelected: Bool
   private var pending: Task<Void, Never>?
 
   init(
-    bridge: (any CodescribeAccountBridging)? = nil, defaults: UserDefaults? = nil,
+    bridge: (any OAuthAccountBridging)? = nil, defaults: UserDefaults? = nil,
     environment: (any ProviderEnvironmentManaging)? = nil
   ) {
     self.bridge =
       bridge
       ?? (AppSupportLocation.isRunningTests()
-        ? InertCodescribeAccountBridge() : NativeOAuthAccountBridge())
+        ? InertOAuthAccountBridge() : NativeOAuthAccountBridge())
     self.defaults = defaults
     self.environment = environment
     apiKeySelected = GrokAccount.apiKeyLaneIsPinned(defaults)
     if bridge == nil, !apiKeySelected, let pinned = GrokAccount.pinnedAccountProvider(defaults) {
-      try? self.bridge.setLaneProvider(lane: .assistive, providerId: pinned)
+      try? self.bridge.setAssistiveProviderID(pinned)
     }
   }
 
@@ -66,10 +65,10 @@ final class AskAccountState {
       let bridge = self.bridge
       let environment = self.environment
       let previousLaneProvider = try await Self.offMain { () -> String in
-        let priorProvider = bridge.assistiveLane().providerId
+        let priorProvider = bridge.assistiveProviderID()
         let key = "LLM_ASSISTIVE_PROVIDER"
         let previous = environment?.value(forKey: key)
-        // The engine resolves process env BEFORE persisted settings. Preserve
+        // Provider resolution still consults process environment. Preserve
         // autocomplete's wire before changing the legacy shared selector.
         if let environment {
           if environment.value(forKey: "PENSIEVE_COMPLETION_PROVIDER") == nil {
@@ -82,10 +81,10 @@ final class AskAccountState {
           try environment.setValue(providerID, forKey: key)
         }
         do {
-          // Writing after env changes also invalidates the FFI's mtime cache.
-          try bridge.setLaneProvider(lane: .assistive, providerId: providerID)
-          guard bridge.assistiveLane().providerId == providerID else {
-            throw CsError.Config(msg: "The engine did not apply the selected Ask provider.")
+          try bridge.setAssistiveProviderID(providerID)
+          guard bridge.assistiveProviderID() == providerID else {
+            throw AskAgentError.failure(
+              msg: "The account runtime did not apply the selected Ask provider.")
           }
           return priorProvider
         } catch {
@@ -128,11 +127,11 @@ final class AskAccountState {
     let bridge = self.bridge
     guard
       let read = try? await Self.offMain({
-        (bridge.availableProviders(), bridge.assistiveLane())
+        (bridge.availableProviders(), bridge.assistiveProviderID())
       })
     else { return }
-    var grok = GrokAccountSnapshot(providers: read.0, assistiveLane: read.1)
-    var codex = CodexAccountSnapshot(providers: read.0, assistiveLane: read.1)
+    var grok = GrokAccountSnapshot(providers: read.0, assistiveProviderID: read.1)
+    var codex = CodexAccountSnapshot(providers: read.0, assistiveProviderID: read.1)
     // OAuth and API-key requests can share a provider id. Account presence
     // alone must not turn an explicit API-key selection back into OAuth.
     if apiKeySelected {

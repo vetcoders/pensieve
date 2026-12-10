@@ -10,7 +10,8 @@ final class AskThreadTests: XCTestCase {
     let id = UUID()
     let file = DocumentRef(id: URL(fileURLWithPath: "/tmp/ask-first.md"))
     let first = store.thread(for: id, context: AskContext(files: [file]))
-    first.appendDictation("keep this conversation")
+    first.restore(
+      turns: [AskTurn(role: .dictation, text: "keep this conversation")], draft: first.draft)
     let same = store.thread(for: id, context: .empty)
     XCTAssertTrue(first === same)
     XCTAssertEqual(same.context, AskContext(files: [file]))
@@ -97,18 +98,6 @@ final class AskThreadTests: XCTestCase {
       "Ask send is a visible turn, not a one-line alert")
   }
 
-  func testDictationAppendsAnUtteranceWithoutSending() {
-    let agent = RecordingAskAgent()
-    let thread = AskThread(id: UUID(), makeAgent: { agent })
-    thread.appendDictation("  spoken note  ")
-    thread.appendDictation("")
-
-    XCTAssertEqual(thread.turns.map(\.role), [.dictation])
-    XCTAssertEqual(thread.turns.map(\.text), ["spoken note"])
-    XCTAssertEqual(thread.phase, .idle)
-    XCTAssertTrue(agent.texts.isEmpty)
-  }
-
   func testLargeDocumentUsesOneAgentTurn() async throws {
     let agent = RecordingAskAgent()
     let thread = AskThread(id: UUID(), makeAgent: { agent })
@@ -144,7 +133,7 @@ final class AskThreadTests: XCTestCase {
     let store = AskThreadStore(makeAgent: { RecordingAskAgent() })
     let id = UUID()
     let first = store.thread(for: id)
-    first.appendDictation("keep me")
+    first.restore(turns: [AskTurn(role: .dictation, text: "keep me")], draft: first.draft)
     let second = store.thread(for: id)
 
     XCTAssertTrue(first === second)

@@ -43,13 +43,6 @@
 
 set -euo pipefail
 
-# The shell that launches this build may carry a finite `ulimit -f` (file-size
-# cap) inherited from its environment. The vendored codescribe-ffi dylib is ~67 MiB,
-# so a 31 MiB cap makes the `cp` into the .app's Frameworks dir die on SIGXFSZ
-# (exit 153, "Filesize limit exceeded") after the whole build otherwise
-# succeeded. Lift it for the build's process tree.
-ulimit -f unlimited 2>/dev/null || true
-
 # ─── Resolve paths ────────────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -71,11 +64,6 @@ ICON_RESOURCE="$APP_NAME.icns"
 KEYS_DIR="${HOME}/.keys"
 NOTARY_ENV="$KEYS_DIR/.notary.env"
 SIGNING_IDENTITY_FILE="$KEYS_DIR/signing-identity.txt"
-# Development builds keep Package.swift's debug default. Every release lane
-# defaults to the optimized vendored runtime and exports the choice so the
-# SwiftPM manifest links the same profile that is later embedded in the app.
-FFI_PROFILE="${FFI_PROFILE:-release}"
-export FFI_PROFILE
 BUILD_CONFIGURATION="release"
 BUILD_ARCHITECTURE="arm64"
 TRUSTED_DEVELOPER_TEAM_ID="MW223P3NPX"
@@ -259,20 +247,6 @@ publish_notarized_github_release() {
     ok "GitHub release: $GITHUB_RELEASE_URL"
 }
 
-case "$FFI_PROFILE" in
-    debug|release) ;;
-    *) die "FFI_PROFILE must be debug or release, got: $FFI_PROFILE" ;;
-esac
-if (( DMG_ONLY )) && [[ "$FFI_PROFILE" != "release" ]]; then
-    die "--dmg-only only packages a release-profile app; unset FFI_PROFILE or set it to release."
-fi
-if (( ! DMG_ONLY )) && [[ "$FFI_PROFILE" != "release" ]]; then
-    if (( DO_DMG || DO_NOTARIZE || APPSTORE )); then
-        die "Distributable releases require FFI_PROFILE=release; debug FFI is local-only."
-    fi
-    warn "FFI_PROFILE=debug — local signed app will contain the debug codescribe-ffi runtime."
-fi
-
 plist_set_string() {
     local plist="$1"
     local key="$2"
@@ -302,7 +276,7 @@ source "$SCRIPT_DIR/lib/build-keychain.sh"
 # Hardened Runtime belongs to the Developer ID/notarization lane; the MAS lane
 # relies on the App Sandbox instead (adding `--options runtime` there is at best
 # a no-op and at worst an App Review flag). One funnel keeps the two lanes from
-# drifting apart at each of the three signing sites (dylib, executable, bundle).
+# drifting apart at each of the signing sites.
 sign_code() {
     unlock_build_keychain || true
     if (( APPSTORE )); then
@@ -320,12 +294,6 @@ sign_code() {
 # shellcheck source=scripts/lib/bundle-identity.sh
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/lib/bundle-identity.sh"
-
-# rpath_strip_absolute()/rpath_assert_clean() — the LC_RPATH hygiene pair. Same
-# sourceable-lib arrangement as above, exercised by scripts/test-rpath-hygiene.sh.
-# shellcheck source=scripts/lib/rpath-hygiene.sh
-# shellcheck disable=SC1091
-source "$SCRIPT_DIR/lib/rpath-hygiene.sh"
 
 # landing_page_*() — the docs/index.html download-panel checksum pair (stamp +
 # fail-closed verify). Same sourceable-lib arrangement as above, exercised by
@@ -374,7 +342,6 @@ verify_release_bundle_provenance() {
             "$PROVENANCE_VERIFICATION_INPUT_DIGEST" \
             "$BUILD_CONFIGURATION" \
             "$BUILD_ARCHITECTURE" \
-            "$FFI_PROFILE" \
             "$TRUSTED_DEVELOPER_TEAM_ID" \
             "git:$ENTITLEMENTS_RELATIVE" \
             "$EXPECTED_HARDENED_RUNTIME" \
@@ -384,7 +351,7 @@ verify_release_bundle_provenance() {
             "$EXPECTED_SIGNATURE_POLICY" \
             || return 1
     else
-        build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" "$FFI_PROFILE" \
+        build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" \
             || die "Release runtime inputs are dirty before $phase."
         build_provenance_verify_bundle_against_source \
             "$APP_BUNDLE" \
@@ -392,7 +359,6 @@ verify_release_bundle_provenance() {
             "$COMMIT_FULL" \
             "$BUILD_CONFIGURATION" \
             "$BUILD_ARCHITECTURE" \
-            "$FFI_PROFILE" \
             "$TRUSTED_DEVELOPER_TEAM_ID" \
             "git:$ENTITLEMENTS_RELATIVE" \
             "$EXPECTED_HARDENED_RUNTIME" \
@@ -405,31 +371,12 @@ verify_release_bundle_provenance() {
     assert_release_head_unchanged "after $phase"
 }
 
-# Fail the build if anything inside the .app still carries an absolute LC_RPATH.
-# Verification only — it never mutates, so it is safe to call after signing and
-# in the lanes that reuse an already-signed bundle.
-assert_app_rpath_hygiene() {
-    local hint="$1"
-    local target
-    for target in \
-        "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
-        "$APP_BUNDLE/Contents/Frameworks/libcodescribe_ffi.dylib"
-    do
-        [[ -f "$target" ]] || continue
-        rpath_assert_clean "$target" || die "$hint"
-    done
-    # The strip is only safe while everything the executable still resolves
-    # through @rpath lives inside the bundle. Check it rather than trust it.
-    rpath_assert_resolvable "$APP_BUNDLE/Contents/MacOS/$APP_NAME" "$APP_BUNDLE/Contents/Frameworks" \
-        || die "$hint"
-}
-
 create_release_snapshot() {
     local source_digest_before source_digest_after snapshot_digest resolve_log
 
     assert_release_head_unchanged "before source snapshot"
     source_digest_before="$(build_provenance_runtime_input_digest \
-        "$REPO_ROOT" "$FFI_PROFILE")" \
+        "$REPO_ROOT")" \
         || die "Could not fingerprint the resolved source inputs before snapshotting."
 
     RELEASE_SNAPSHOT_ROOT="$(/usr/bin/mktemp -d \
@@ -452,13 +399,11 @@ create_release_snapshot() {
         Pensieve/Tests \
         Pensieve/Resources \
         Pensieve/scripts \
-        "Pensieve/Vendor/codescribe-ffi/$FFI_PROFILE/libcodescribe_ffi.dylib" \
         scripts/build-release.sh \
         scripts/lib/bundle-identity.sh \
         scripts/lib/build-keychain.sh \
         scripts/lib/build-provenance.sh \
         scripts/lib/landing-page.sh \
-        scripts/lib/rpath-hygiene.sh \
         | /usr/bin/tar -xf - -C "$RELEASE_SNAPSHOT_ROOT"; then
         die "Could not materialize the exact release commit into the source snapshot."
     fi
@@ -483,15 +428,14 @@ create_release_snapshot() {
         "$RELEASE_SNAPSHOT_PKG/Tests" \
         "$RELEASE_SNAPSHOT_PKG/Resources" \
         "$RELEASE_SNAPSHOT_PKG/scripts" \
-        "$RELEASE_SNAPSHOT_PKG/Vendor/codescribe-ffi/$FFI_PROFILE" \
         "$RELEASE_SNAPSHOT_PKG/.build/checkouts" \
         || die "Could not make the release snapshot inputs read-only."
 
     snapshot_digest="$(build_provenance_runtime_input_digest \
-        "$RELEASE_SNAPSHOT_ROOT" "$FFI_PROFILE")" \
+        "$RELEASE_SNAPSHOT_ROOT")" \
         || die "Could not fingerprint the resolved release snapshot."
     source_digest_after="$(build_provenance_runtime_input_digest \
-        "$REPO_ROOT" "$FFI_PROFILE")" \
+        "$REPO_ROOT")" \
         || die "Could not re-fingerprint the source inputs after snapshotting."
     assert_release_head_unchanged "after source snapshot verification"
     if [[ "$source_digest_before" != "$snapshot_digest" \
@@ -530,20 +474,6 @@ if (( APPSTORE )); then
         die "PENSIEVE_MAS_PROVISIONING_PROFILE points to a missing file: $MAS_PROFILE"
     fi
     log "App Store lane: sandbox entitlements $ENTITLEMENTS"
-    # ffi-check pins the vendored codescribe-ffi against ../codescribe.
-    # Warn (not die): local dry-runs must keep working.
-    if [[ "$FFI_PROFILE" != "release" ]]; then
-        warn "FFI_PROFILE=$FFI_PROFILE — the pkg will embed the $FFI_PROFILE-profile FFI dylib."
-        warn "A submittable MAS build needs FFI_PROFILE=release (Pensieve/scripts/build-codescribe-ffi.sh)."
-    fi
-    CS_PROVENANCE="$PKG_DIR/Vendor/codescribe-ffi/PROVENANCE.txt"
-    if [[ -f "$CS_PROVENANCE" ]]; then
-        CS_DESCRIBE="$(awk -F= '$1 == "codescribe-describe" { print $2 }' "$CS_PROVENANCE" 2>/dev/null || true)"
-        if [[ "$CS_DESCRIBE" == *-dirty ]]; then
-            warn "Vendored codescribe-ffi was built from a DIRTY codescribe tree ($CS_DESCRIBE) —"
-            warn "its source is untraceable; rebuild from a clean checkout before submitting."
-        fi
-    fi
 else
     [[ -f "$SIGNING_IDENTITY_FILE" ]] || die "Signing identity file missing at $SIGNING_IDENTITY_FILE"
     SIGNING_IDENTITY="$(head -n1 "$SIGNING_IDENTITY_FILE" | sed -e 's/[[:space:]]*$//')"
@@ -586,7 +516,6 @@ DMG_PATH="$DIST_DIR/$APP_NAME-$BUILD_LABEL.dmg"
 PROVENANCE_MANIFEST="$APP_BUNDLE/Contents/Resources/$PENSIEVE_BUILD_PROVENANCE_RESOURCE"
 PROVENANCE_INPUT_DIGEST_BEFORE=""
 log "Version: $APP_VERSION ($COMMIT_SLUG), build $BUILD_NUMBER"
-log "FFI profile: $FFI_PROFILE"
 
 # The public download page is stamped with this run's DMG checksum further
 # down. Prove NOW that it can carry it — a page that is missing, unreadable,
@@ -647,14 +576,13 @@ if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
         /usr/bin/tail -25 "$SOURCE_RESOLVE_LOG" >&2 || true
         die "Could not resolve the source SwiftPM graph — log: $SOURCE_RESOLVE_LOG"
     fi
-    build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" "$FFI_PROFILE" \
+    build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" \
         || die "Release provenance requires clean runtime inputs at HEAD."
     create_release_snapshot
 
     BUILD_PKG_DIR="$RELEASE_SNAPSHOT_PKG"
     BUILD_INFO_PLIST_SRC="$BUILD_PKG_DIR/Resources/Info.plist"
     BUILD_ICON_SRC="$BUILD_PKG_DIR/Resources/$APP_NAME.icns"
-    BUILD_CODESCRIBE_DYLIB_SRC="$BUILD_PKG_DIR/Vendor/codescribe-ffi/$FFI_PROFILE/libcodescribe_ffi.dylib"
     BUILD_ENTITLEMENTS="$RELEASE_SNAPSHOT_ROOT/$ENTITLEMENTS_RELATIVE"
 fi
 
@@ -668,7 +596,7 @@ if (( DMG_ONLY || PUBLISH_ONLY )); then
     log "Materializing exact commit runtime inputs for $REUSE_FLAG"
     PROVENANCE_VERIFICATION_INPUT_DIGEST="$(
         build_provenance_commit_runtime_input_digest \
-            "$REPO_ROOT" "$COMMIT_FULL" release
+            "$REPO_ROOT" "$COMMIT_FULL"
     )" || die "Could not derive $REUSE_FLAG provenance from the exact commit tree."
     ok "$REUSE_FLAG commit runtime input: $PROVENANCE_VERIFICATION_INPUT_DIGEST"
     if ! codesign --verify --deep --strict "$APP_BUNDLE" >/dev/null 2>&1; then
@@ -685,11 +613,6 @@ if (( DMG_ONLY || PUBLISH_ONLY )); then
        Packaging or publishing it would ship that older app under the label $BUILD_LABEL.
        Run a full build first: make release (or make release-clean)."
     fi
-    # The strip below lives in the build lane, which --dmg-only/--publish-only skips.
-    assert_app_rpath_hygiene "$REUSE_FLAG: $APP_BUNDLE still carries absolute LC_RPATH entries.
-       They cannot be stripped from an already-signed bundle without invalidating
-       its signature and notarization ticket. Rebuild it: make release-clean
-       (or ./scripts/build-release.sh --clean)."
     if ! verify_release_bundle_provenance "$REUSE_FLAG provenance verification"; then
         die "$REUSE_FLAG: $APP_BUNDLE has missing, stale, or invalid build provenance.
        A valid signature and Info.plist commit are not enough to prove which
@@ -702,7 +625,7 @@ if (( DMG_ONLY || PUBLISH_ONLY )); then
        The notarized DMG lane only reuses a signed, notarized, and stapled app.
        Run a full build first: make release (or make release-clean)."
     fi
-    ok "$REUSE_FLAG: reusing existing signed .app at $APP_BUNDLE (identity $BUILD_LABEL verified, LC_RPATH clean, skipping build/sign/notarize-app)"
+    ok "$REUSE_FLAG: reusing existing signed .app at $APP_BUNDLE (identity $BUILD_LABEL verified, skipping build/sign/notarize-app)"
 fi
 
 if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
@@ -722,7 +645,6 @@ tail -8 "$BUILD_LOG"
 # Ask the same compiler/configuration that just built the snapshot. SwiftPM's
 # native and swiftbuild backends use different product layouts; guessing a
 # .build/arm64-apple-macosx path can package stale output from the other backend.
-# FFI_PROFILE remains exported from preflight for this package evaluation too.
 # BEGIN selected SwiftPM products
 BUILD_BIN_DIR="$(swift build -c release --arch arm64 --show-bin-path 2>>"$BUILD_LOG")" \
     || die "Could not resolve SwiftPM release products — full log: $BUILD_LOG"
@@ -776,34 +698,6 @@ ok ".app bundle laid out at $APP_BUNDLE"
 log "Bundle contents:"
 find "$APP_BUNDLE" -maxdepth 3 -print | head -20 | sed 's|'"$APP_BUNDLE"'|  ./|'
 
-# Embed and sign the only non-system dylib the executable loads.
-[[ -f "$BUILD_CODESCRIBE_DYLIB_SRC" ]] \
-    || die "Missing vendored Codescribe FFI: $BUILD_CODESCRIBE_DYLIB_SRC"
-FRAMEWORKS_DIR="$APP_BUNDLE/Contents/Frameworks"
-EMBEDDED_CODESCRIBE_DYLIB="$FRAMEWORKS_DIR/libcodescribe_ffi.dylib"
-APP_EXECUTABLE="$APP_BUNDLE/Contents/MacOS/$APP_NAME"
-mkdir -p "$FRAMEWORKS_DIR"
-cp "$BUILD_CODESCRIBE_DYLIB_SRC" "$EMBEDDED_CODESCRIBE_DYLIB"
-chmod u+w "$EMBEDDED_CODESCRIBE_DYLIB"
-
-CODESCRIBE_OLD_REF="$(otool -L "$APP_EXECUTABLE" | awk '/libcodescribe_ffi\.dylib/{print $1; exit}')"
-[[ -n "$CODESCRIBE_OLD_REF" ]] || die "$APP_NAME does not link the expected Codescribe FFI."
-install_name_tool -id "@rpath/libcodescribe_ffi.dylib" "$EMBEDDED_CODESCRIBE_DYLIB"
-if [[ "$CODESCRIBE_OLD_REF" != "@rpath/libcodescribe_ffi.dylib" ]]; then
-    install_name_tool -change "$CODESCRIBE_OLD_REF" "@rpath/libcodescribe_ffi.dylib" "$APP_EXECUTABLE"
-fi
-install_name_tool -add_rpath "@executable_path/../Frameworks" "$APP_EXECUTABLE" 2>/dev/null || true
-
-# Strip build-time lookup paths before signing. Dyld must resolve the library
-# through the bundle on a machine that also has a checkout of this repository.
-rpath_strip_absolute "$EMBEDDED_CODESCRIBE_DYLIB" \
-    || die "Could not strip absolute LC_RPATH entries from the embedded codescribe-ffi dylib."
-rpath_strip_absolute "$APP_EXECUTABLE" \
-    || die "Could not strip absolute LC_RPATH entries from $APP_NAME."
-assert_app_rpath_hygiene "The app cannot prove bundle-local dylib resolution."
-sign_code "$EMBEDDED_CODESCRIBE_DYLIB"
-ok "codescribe-ffi embedded and re-signed with $SIGNING_IDENTITY"
-
 # ─── Sign ─────────────────────────────────────────────────────────────────
 if (( APPSTORE )); then
     log "Signing for Mac App Store (App Sandbox entitlements)"
@@ -819,7 +713,7 @@ if (( APPSTORE )); then
 else
     log "Signing with Hardened Runtime"
 fi
-# Sign nested first if any (none yet, but template safe)
+# Seal the executable before recording its signed provenance.
 sign_code --entitlements "$BUILD_ENTITLEMENTS" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 
 # Re-fingerprint the read-only snapshot that actually produced the binary, then
@@ -830,7 +724,7 @@ sign_code --entitlements "$BUILD_ENTITLEMENTS" "$APP_BUNDLE/Contents/MacOS/$APP_
 # stamp the bundle. Nested Mach-Os are already in their final signed form here;
 # normalization removes those signatures from copies without touching payloads.
 PROVENANCE_INPUT_DIGEST_AFTER="$(
-    build_provenance_runtime_input_digest "$RELEASE_SNAPSHOT_ROOT" "$FFI_PROFILE"
+    build_provenance_runtime_input_digest "$RELEASE_SNAPSHOT_ROOT"
 )" || die "Could not re-fingerprint the immutable release snapshot after the build."
 if [[ "$PROVENANCE_INPUT_DIGEST_AFTER" != "$PROVENANCE_INPUT_DIGEST_BEFORE" ]]; then
     die "The supposedly immutable release snapshot changed during swift build.
@@ -838,10 +732,10 @@ if [[ "$PROVENANCE_INPUT_DIGEST_AFTER" != "$PROVENANCE_INPUT_DIGEST_BEFORE" ]]; 
        After:  $PROVENANCE_INPUT_DIGEST_AFTER
        Refusing to stamp or sign an artifact assembled from moving inputs."
 fi
-build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" "$FFI_PROFILE" \
+build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" \
     || die "The source runtime inputs no longer match clean HEAD after swift build."
 SOURCE_INPUT_DIGEST_AFTER="$(
-    build_provenance_runtime_input_digest "$REPO_ROOT" "$FFI_PROFILE"
+    build_provenance_runtime_input_digest "$REPO_ROOT"
 )" || die "Could not re-fingerprint the source checkout after the snapshot build."
 if [[ "$SOURCE_INPUT_DIGEST_AFTER" != "$PROVENANCE_INPUT_DIGEST_AFTER" ]]; then
     die "The source checkout drifted away from the immutable build snapshot.
@@ -853,19 +747,13 @@ assert_release_head_unchanged "before provenance manifest creation"
 MAIN_PAYLOAD_DIGEST="$(
     build_provenance_normalized_macho_digest "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 )" || die "Could not fingerprint the normalized $APP_NAME executable payload."
-FFI_PAYLOAD_DIGEST="$(
-    build_provenance_normalized_macho_digest "$EMBEDDED_CODESCRIBE_DYLIB"
-)" || die "Could not fingerprint the normalized codescribe-ffi payload."
-
 build_provenance_write_manifest \
     "$PROVENANCE_MANIFEST" \
     "$COMMIT_FULL" \
     "$PROVENANCE_INPUT_DIGEST_AFTER" \
-    "$FFI_PROFILE" \
     "$BUILD_CONFIGURATION" \
     "$BUILD_ARCHITECTURE" \
     "$MAIN_PAYLOAD_DIGEST" \
-    "$FFI_PAYLOAD_DIGEST" \
     "$BUILD_DATE" \
     || die "Could not write $PENSIEVE_BUILD_PROVENANCE_RESOURCE."
 
@@ -873,11 +761,9 @@ build_provenance_verify_manifest \
     "$PROVENANCE_MANIFEST" \
     "$COMMIT_FULL" \
     "$PROVENANCE_INPUT_DIGEST_AFTER" \
-    "$FFI_PROFILE" \
     "$BUILD_CONFIGURATION" \
     "$BUILD_ARCHITECTURE" \
     "$APP_BUNDLE/Contents/MacOS/$APP_NAME" \
-    "$EMBEDDED_CODESCRIBE_DYLIB" \
     || die "The just-written build provenance manifest does not verify."
 ok "Build provenance sealed input + normalized payload identities"
 

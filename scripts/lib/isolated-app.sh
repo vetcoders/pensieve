@@ -15,7 +15,6 @@ ISOLATED_APP_AGENT_KEYCHAIN_ACCOUNT="codescribe_keychain_bundle_v1"
 ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER="MW223P3NPX"
 ISOLATED_APP_REQUIRED_BUILD_CONFIGURATION="release"
 ISOLATED_APP_REQUIRED_BUILD_ARCHITECTURE="arm64"
-ISOLATED_APP_REQUIRED_FFI_PROFILE="release"
 ISOLATED_APP_REQUIRED_ENTITLEMENTS="Pensieve/Resources/Pensieve.entitlements"
 ISOLATED_APP_SIGNING_MODE=""
 
@@ -224,8 +223,8 @@ isolated_app_assert_supported_source_bundle() {
 isolated_app_verify_embedded_provenance() {
   local bundle="${1:-}"
   local verification_mode="${2:-strict}"
-  local manifest info_plist executable commit info_commit input_digest ffi_profile
-  local configuration architecture main_macho ffi_macho
+  local manifest info_plist executable commit info_commit input_digest
+  local configuration architecture main_macho
 
   case "$verification_mode" in
     strict|staged) ;;
@@ -245,8 +244,7 @@ isolated_app_verify_embedded_provenance() {
   executable="$(isolated_app_plist_value "$info_plist" CFBundleExecutable)" || return 1
   [[ -n "$executable" && "$executable" != */* ]] || return 1
   main_macho="$bundle/Contents/MacOS/$executable"
-  ffi_macho="$bundle/Contents/Frameworks/libcodescribe_ffi.dylib"
-  [[ -f "$main_macho" && -f "$ffi_macho" ]] || {
+  [[ -f "$main_macho" ]] || {
     isolated_app_error "bundle is missing a provenance-pinned runtime payload: $bundle"
     return 1
   }
@@ -259,7 +257,6 @@ isolated_app_verify_embedded_provenance() {
   }
   input_digest="$(build_provenance_read_manifest_value \
     "$manifest" RuntimeInputSHA256)" || return 1
-  ffi_profile="$(build_provenance_read_manifest_value "$manifest" FFIProfile)" || return 1
   configuration="$(build_provenance_read_manifest_value \
     "$manifest" BuildConfiguration)" || return 1
   architecture="$(build_provenance_read_manifest_value "$manifest" Architecture)" || return 1
@@ -276,32 +273,13 @@ isolated_app_verify_embedded_provenance() {
 
   if [[ "$verification_mode" == "staged" ]]; then
     build_provenance_verify_staged_manifest \
-      "$manifest" "$commit" "$input_digest" "$ffi_profile" "$configuration" \
-      "$architecture" "$main_macho" "$ffi_macho"
+      "$manifest" "$commit" "$input_digest" "$configuration" \
+      "$architecture" "$main_macho"
   else
     build_provenance_verify_manifest \
-      "$manifest" "$commit" "$input_digest" "$ffi_profile" "$configuration" \
-      "$architecture" "$main_macho" "$ffi_macho"
+      "$manifest" "$commit" "$input_digest" "$configuration" \
+      "$architecture" "$main_macho"
   fi
-}
-
-isolated_app_runtime_input_status() {
-  local repo_root="${1:-}"
-  local ffi_profile="${2:-}"
-  /usr/bin/git -C "$repo_root" status --porcelain=v1 --untracked-files=all -- \
-    VERSION \
-    scripts/build-release.sh \
-    scripts/lib/bundle-identity.sh \
-    scripts/lib/build-keychain.sh \
-    scripts/lib/build-provenance.sh \
-    scripts/lib/landing-page.sh \
-    scripts/lib/rpath-hygiene.sh \
-    Pensieve/Package.swift \
-    Pensieve/Package.resolved \
-    Pensieve/Sources \
-    Pensieve/Resources \
-    Pensieve/scripts \
-    "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" 2>/dev/null
 }
 
 # isolated_app_assert_source_provenance <repo-root> <source.app>
@@ -318,7 +296,7 @@ isolated_app_assert_source_provenance() {
   local source_bundle="${2:-}"
   local allow_historical="${3:-0}"
   local allow_dirty="${4:-0}"
-  local expected_commit actual_commit ffi_profile embedded_input commit_input
+  local expected_commit actual_commit embedded_input commit_input
   local current_input dirty_runtime_inputs current_differs_from_commit="false"
 
   isolated_app_assert_absolute_path "$repo_root" "repository root" || return 1
@@ -334,7 +312,7 @@ isolated_app_assert_source_provenance() {
   # manifest proves payload self-consistency; the release-policy verifier below
   # additionally proves the exact Developer ID certificate lineage, canonical
   # product identity, entitlements, hardened runtime, version/build numbering,
-  # architecture and FFI profile.
+  # and architecture.
   isolated_app_assert_trusted_source_signature "$source_bundle" || return 1
   isolated_app_assert_supported_source_bundle "$source_bundle" || return 1
   isolated_app_verify_embedded_provenance "$source_bundle" || return 1
@@ -342,18 +320,11 @@ isolated_app_assert_source_provenance() {
   expected_commit="$(/usr/bin/git -C "$repo_root" rev-parse HEAD 2>/dev/null)" || return 1
   actual_commit="$(isolated_app_plist_value \
     "$source_bundle/Contents/Info.plist" PensieveBuildCommit)" || return 1
-  ffi_profile="$(build_provenance_read_manifest_value \
-    "$(build_provenance_bundle_manifest_path "$source_bundle")" FFIProfile)" || return 1
-  [[ "$ffi_profile" == "$ISOLATED_APP_REQUIRED_FFI_PROFILE" ]] || {
-    isolated_app_error \
-      "source FFI profile $ffi_profile is not the required $ISOLATED_APP_REQUIRED_FFI_PROFILE"
-    return 1
-  }
   embedded_input="$(build_provenance_read_manifest_value \
     "$(build_provenance_bundle_manifest_path "$source_bundle")" \
     RuntimeInputSHA256)" || return 1
   commit_input="$(build_provenance_commit_runtime_input_digest \
-    "$repo_root" "$actual_commit" "$ffi_profile")" || {
+    "$repo_root" "$actual_commit")" || {
     isolated_app_error \
       "could not independently reproduce runtime inputs from source commit $actual_commit"
     return 1
@@ -377,7 +348,6 @@ isolated_app_assert_source_provenance() {
       "$commit_input" \
       "$ISOLATED_APP_REQUIRED_BUILD_CONFIGURATION" \
       "$ISOLATED_APP_REQUIRED_BUILD_ARCHITECTURE" \
-      "$ISOLATED_APP_REQUIRED_FFI_PROFILE" \
       "$ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER" \
       "git:$ISOLATED_APP_REQUIRED_ENTITLEMENTS" \
       true \
@@ -391,9 +361,9 @@ isolated_app_assert_source_provenance() {
     return 0
   fi
 
-  dirty_runtime_inputs="$(isolated_app_runtime_input_status "$repo_root" "$ffi_profile")" \
+  dirty_runtime_inputs="$(build_provenance_runtime_input_status "$repo_root")" \
     || return 1
-  current_input="$(build_provenance_runtime_input_digest "$repo_root" "$ffi_profile")" \
+  current_input="$(build_provenance_runtime_input_digest "$repo_root")" \
     || return 1
   if [[ "$current_input" != "$commit_input" ]]; then
     current_differs_from_commit="true"
@@ -423,7 +393,6 @@ isolated_app_assert_source_provenance() {
       "$commit_input" \
       "$ISOLATED_APP_REQUIRED_BUILD_CONFIGURATION" \
       "$ISOLATED_APP_REQUIRED_BUILD_ARCHITECTURE" \
-      "$ISOLATED_APP_REQUIRED_FFI_PROFILE" \
       "$ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER" \
       "git:$ISOLATED_APP_REQUIRED_ENTITLEMENTS" \
       true \
@@ -442,7 +411,6 @@ isolated_app_assert_source_provenance() {
       "$actual_commit" \
       "$ISOLATED_APP_REQUIRED_BUILD_CONFIGURATION" \
       "$ISOLATED_APP_REQUIRED_BUILD_ARCHITECTURE" \
-      "$ISOLATED_APP_REQUIRED_FFI_PROFILE" \
       "$ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER" \
       "git:$ISOLATED_APP_REQUIRED_ENTITLEMENTS" \
       true \
@@ -2078,7 +2046,7 @@ isolated_app_finalize_manifest() {
   local reservation_digest current_digest final_partial
   local source_commit bundle_path executable_name bundle_id bundle_name display_name
   local support_dir service plist embedded_manifest embedded_commit
-  local source_input source_main source_ffi source_team status=1
+  local source_input source_main source_team status=1
 
   isolated_app_validate_reservation "$manifest" "$expected_owner_root" || return 1
   reservation_digest="$(build_provenance_sha256_file "$manifest")" || return 1
@@ -2123,8 +2091,6 @@ isolated_app_finalize_manifest() {
     "$embedded_manifest" RuntimeInputSHA256)" || return 1
   source_main="$(build_provenance_read_manifest_value \
     "$embedded_manifest" MainExecutableNormalizedSHA256)" || return 1
-  source_ffi="$(build_provenance_read_manifest_value \
-    "$embedded_manifest" FFILibraryNormalizedSHA256)" || return 1
   source_team="$(build_provenance_read_manifest_value \
     "$embedded_manifest" SigningTeamIdentifier)" || return 1
   [[ "$source_team" == "$ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER" ]] || return 1
@@ -2145,8 +2111,6 @@ isolated_app_finalize_manifest() {
       "$final_partial" sourceRuntimeInputSHA256 "$source_input" || break
     isolated_app_plist_insert_string \
       "$final_partial" sourceMainExecutableNormalizedSHA256 "$source_main" || break
-    isolated_app_plist_insert_string \
-      "$final_partial" sourceFFILibraryNormalizedSHA256 "$source_ffi" || break
     isolated_app_plist_insert_string \
       "$final_partial" sourceTeamIdentifier "$source_team" || break
     isolated_app_plist_insert_string "$final_partial" finalizedAt \
@@ -2345,14 +2309,12 @@ isolated_app_validate_cleanup_manifest() {
 
 isolated_app_validate_manifest_payload() {
   local manifest="${1:-}"
-  local source_input source_main source_ffi source_team digest
+  local source_input source_main source_team digest
   source_input="$(isolated_app_manifest_value "$manifest" sourceRuntimeInputSHA256)" || return 1
   source_main="$(isolated_app_manifest_value \
     "$manifest" sourceMainExecutableNormalizedSHA256)" || return 1
-  source_ffi="$(isolated_app_manifest_value \
-    "$manifest" sourceFFILibraryNormalizedSHA256)" || return 1
   source_team="$(isolated_app_manifest_value "$manifest" sourceTeamIdentifier)" || return 1
-  for digest in "$source_input" "$source_main" "$source_ffi"; do
+  for digest in "$source_input" "$source_main"; do
     build_provenance_is_sha256 "$digest" || return 1
   done
   [[ "$source_team" == "$ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER" ]] || {
@@ -2373,7 +2335,7 @@ isolated_app_verify_bundle_from_manifest() {
   local manifest="${1:-}"
   local expected_owner_root="${2:-}"
   local bundle_path executable_name bundle_id bundle_name display_name support_dir service plist
-  local source_commit source_input source_main source_ffi source_team embedded_manifest
+  local source_commit source_input source_main source_team embedded_manifest
   isolated_app_validate_manifest "$manifest" "$expected_owner_root" || return 1
   bundle_path="$(isolated_app_manifest_value "$manifest" bundlePath)" || return 1
   executable_name="$(isolated_app_manifest_value "$manifest" executableName)" || return 1
@@ -2386,8 +2348,6 @@ isolated_app_verify_bundle_from_manifest() {
   source_input="$(isolated_app_manifest_value "$manifest" sourceRuntimeInputSHA256)" || return 1
   source_main="$(isolated_app_manifest_value \
     "$manifest" sourceMainExecutableNormalizedSHA256)" || return 1
-  source_ffi="$(isolated_app_manifest_value \
-    "$manifest" sourceFFILibraryNormalizedSHA256)" || return 1
   source_team="$(isolated_app_manifest_value "$manifest" sourceTeamIdentifier)" || return 1
   plist="$bundle_path/Contents/Info.plist"
   [[ -d "$bundle_path" && -f "$plist" && -f "$bundle_path/Contents/MacOS/$executable_name" ]] \
@@ -2410,8 +2370,6 @@ isolated_app_verify_bundle_from_manifest() {
     "$embedded_manifest" RuntimeInputSHA256)" == "$source_input" ]] || return 1
   [[ "$(build_provenance_read_manifest_value \
     "$embedded_manifest" MainExecutableNormalizedSHA256)" == "$source_main" ]] || return 1
-  [[ "$(build_provenance_read_manifest_value \
-    "$embedded_manifest" FFILibraryNormalizedSHA256)" == "$source_ffi" ]] || return 1
   [[ "$(build_provenance_read_manifest_value \
     "$embedded_manifest" SigningTeamIdentifier)" == "$source_team" ]] || return 1
   [[ "$source_team" == "$ISOLATED_APP_TRUSTED_TEAM_IDENTIFIER" ]]

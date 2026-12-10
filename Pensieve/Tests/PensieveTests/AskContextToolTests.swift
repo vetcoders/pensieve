@@ -1,5 +1,4 @@
 import AppKit
-import Darwin
 import Foundation
 import Synchronization
 import XCTest
@@ -8,26 +7,6 @@ import XCTest
 
 @MainActor
 final class AskContextToolTests: XCTestCase {
-  /// Admission uses the delivered library, independently of the test agent.
-  func testVendoredWorkspaceSessionActuallyExists() throws {
-    let package = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    for profile in ["debug", "release"] {
-      let library = package.appendingPathComponent(
-        "Vendor/codescribe-ffi/\(profile)/libcodescribe_ffi.dylib")
-      let handle = try XCTUnwrap(dlopen(library.path, RTLD_LAZY | RTLD_LOCAL))
-      defer { dlclose(handle) }
-      XCTAssertNotNil(
-        dlsym(handle, "uniffi_codescribe_ffi_fn_method_codescribeagent_stream_workspace"))
-      XCTAssertNotNil(
-        dlsym(handle, "uniffi_codescribe_ffi_fn_method_codescribeagent_stream_document"))
-      let bytes = try Data(contentsOf: library, options: .mappedIfSafe)
-      XCTAssertNotNil(bytes.range(of: Data("workspace_search".utf8)))
-      XCTAssertNotNil(bytes.range(of: Data("workspace_read".utf8)))
-      XCTAssertNotNil(bytes.range(of: Data("document_open".utf8)))
-    }
-  }
-
   func testWorkspaceThreadBindsSearch() async throws {
     let fixture = try Fixture()
     defer { fixture.cleanup() }

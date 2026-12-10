@@ -1,4 +1,3 @@
-import Darwin
 import Synchronization
 import XCTest
 
@@ -275,26 +274,6 @@ final class AskAttachmentDeliveryTests: XCTestCase {
     XCTAssertEqual(thread.phase, .idle)
     XCTAssertEqual(thread.draft, "Pause here.", "Stop keeps the draft")
     XCTAssertEqual(store.attachments.count, 1, "Stop keeps the attachments pending")
-  }
-
-  // MARK: Vendored payload
-
-  /// The unified attachment entrypoint must exist in the delivered library,
-  /// independently of any Swift-level test double.
-  func testVendoredLibraryExposesUnifiedAttachmentEntrypoint() throws {
-    let package = URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-    for profile in ["debug", "release"] {
-      let library = package.appendingPathComponent(
-        "Vendor/codescribe-ffi/\(profile)/libcodescribe_ffi.dylib")
-      let handle = try XCTUnwrap(dlopen(library.path, RTLD_LAZY | RTLD_LOCAL))
-      defer { dlclose(handle) }
-      XCTAssertNotNil(
-        dlsym(
-          handle,
-          "uniffi_codescribe_ffi_fn_method_codescribeagent_stream_workspace_with_attachments"),
-        "workspace attachment entrypoint missing from \(profile) payload")
-    }
   }
 }
 

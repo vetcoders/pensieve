@@ -126,12 +126,10 @@ final class DispatchRootPersistenceTests: XCTestCase {
       text: "# Plan",
       isDirty: false)
     let launcher = DispatchRootRecordingLauncher()
-    let service = TranscriptionService(cadenceCommitNanoseconds: 0)
     let controller = AppController(
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: service,
       agentPromptLauncher: launcher,
       agentWorkspaceRoot: injectedRoot)
 
@@ -178,7 +176,6 @@ final class DispatchRootPersistenceTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: TranscriptionService(cadenceCommitNanoseconds: 0),
       agentPromptLauncher: launcher,
       agentWorkspaceRoot: injectedRoot)
 

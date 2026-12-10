@@ -21,7 +21,6 @@ _𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)20
 - **Split Modes:** `SOURCE` (Cmd+1), `SPLIT` (Cmd+2), `PREVIEW` (Cmd+3), and `FOCUS` (Cmd+4).
 - **Fast Native Core:** Built on Swift 6, SwiftUI, and AppKit's `NSTextView` with TextKit 2.
 - **Staged Opens for Large Files:** documents over ~1 MB are read in the background. The window or tab appears with an `Opening …` placeholder; visible text is coloured first and the rest follows in frame-sized chunks. This opening path does not qualify large AI rewrites.
-- **Dictation (experimental):** The transcript review and insertion workflow is present, but the reported recording failure remains unresolved. Dictation is not qualified for the upcoming release.
 - **Agent-Aware Writing:** Current-document dispatch and local AI autocomplete are wired into the native editor.
 - **Word/PDF Transfer Bridge:** Export Markdown to `.docx`; open or import `.docx` and text-based `.pdf` files as editable Markdown drafts.
 
@@ -51,13 +50,12 @@ without an API key; remote providers keep the existing key and sign-in rules.
 Thread storage and restart behavior are described in
 [Ask history](docs/architecture/ask-history.md).
 
-## Current AI and dictation limits
+## Current AI limits
 
 Custom rewrite instructions use a single-line field. Rewrite sends the entire
 selection (or the current paragraph when nothing is selected) in one provider
 request, without input chunking or a context-budget preflight. Selecting a large
 document can exceed provider limits; staged file opening does not prevent this.
-Dictation uses the bundled Codescribe capture engine.
 
 ## Word and PDF transfer
 
@@ -157,7 +155,7 @@ make ui-smoke              # automated ephemeral smoke with a unique identity
 
 Every new manual or automated smoke receives a unique, manifest-scoped runtime
 identity and must fail closed rather than read, reset, or delete production
-Pensieve state. Trusted build provenance and exact executable/FFI payloads are
+Pensieve state. Trusted build provenance and the exact executable payload are
 verified before launch; historical or dirty-source experiments are explicitly
 labelled and are not release evidence. The complete identity, cleanup,
 compatibility and evidence contract has one canonical home:

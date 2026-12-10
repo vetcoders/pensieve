@@ -123,7 +123,7 @@ enum WindowChromeRecipe {
   }
 
   /// Fill for the on-state chips of the toolbar's toggle groups (Rich Markdown,
-  /// auto reload, scroll sync, dictation, autocomplete). The skin's
+  /// auto reload, scroll sync, autocomplete). The skin's
   /// `chromeAccent`, the same token table `titlebarGlassBackingColor` reads.
   static func toolbarChipBezelColor(for theme: PensieveTheme) -> NSColor {
     theme.tokens.chromeAccent.nsColor

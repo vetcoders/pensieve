@@ -148,7 +148,6 @@ final class DispatchGatewayTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: TranscriptionService(cadenceCommitNanoseconds: 0),
       agentPromptLauncher: launcher
     )
     let intent = DispatchIntent(subject: .fileURL(fileURL), workflow: "review", source: .sidebar)
@@ -408,7 +407,6 @@ final class DispatchGatewayTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: TranscriptionService(cadenceCommitNanoseconds: 0),
       agentPromptLauncher: launcher)
     let intent = DispatchIntent(
       subject: .fileURL(URL(fileURLWithPath: "/tmp/gateway-mcp.md")),
@@ -447,7 +445,6 @@ final class DispatchGatewayTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: TranscriptionService(cadenceCommitNanoseconds: 0),
       agentPromptLauncher: launcher)
     let fileURL = URL(fileURLWithPath: "/tmp/gateway-mcp-connected.md")
     let rootURL = URL(fileURLWithPath: "/tmp/mcp-root", isDirectory: true)
@@ -693,7 +690,6 @@ final class DispatchGatewayTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: TranscriptionService(cadenceCommitNanoseconds: 0),
       agentPromptLauncher: launcher,
       workflowCapabilitiesProvider: capabilities
         ?? FakeWorkflowCapabilitiesProvider(

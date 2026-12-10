@@ -2590,7 +2590,6 @@ EXPECTED_TOOLBAR_IDENTIFIERS=(
   pensieve.toolbar.reload
   pensieve.toolbar.autoReload
   pensieve.toolbar.scrollSync
-  pensieve.toolbar.dictationToggle
   pensieve.toolbar.autocompleteToggle
   pensieve.toolbar.aiRewrite
 )

@@ -28,7 +28,7 @@ final class AskConversationIntegrationTests: XCTestCase {
     _ = hosting.fittingSize
     XCTAssertTrue(seen.withLock { $0.contains("|") })
     thread.draft = "question"
-    thread.appendDictation("reply")
+    thread.restore(turns: [AskTurn(role: .dictation, text: "reply")], draft: thread.draft)
     for _ in 0..<20 {
       await Task.yield()
       _ = hosting.fittingSize

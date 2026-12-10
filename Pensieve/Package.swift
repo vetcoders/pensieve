@@ -1,13 +1,7 @@
 // swift-tools-version:6.2
 // Pensieve — native macOS markdown editor (file-first, source-first)
 
-import Foundation
 import PackageDescription
-
-let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
-let codescribeFFIProfile =
-  ProcessInfo.processInfo.environment["FFI_PROFILE"] == "release" ? "release" : "debug"
-let codescribeFFILibraryPath = "\(packageRoot)/Vendor/codescribe-ffi/\(codescribeFFIProfile)"
 
 let package = Package(
   name: "Pensieve",
@@ -26,7 +20,6 @@ let package = Package(
     .executableTarget(
       name: "Pensieve",
       dependencies: [
-        "CodescribeBridge",
         .product(name: "PensieveMLXContract", package: "MLXContract"),
         .product(name: "Markdown", package: "swift-markdown"),
         .product(name: "GRDB", package: "GRDB.swift"),
@@ -44,49 +37,13 @@ let package = Package(
         // it and CoreText reads genuine TrueType data. `.process` would
         // flatten/rename and is meant for image/localized assets.
         .copy("Resources/Fonts"),
-      ],
-      linkerSettings: [
-        .unsafeFlags([
-          "-L", codescribeFFILibraryPath,
-          "-lcodescribe_ffi",
-          "-Xlinker", "-rpath",
-          "-Xlinker", codescribeFFILibraryPath,
-        ])
-      ]
-    ),
-    .systemLibrary(
-      name: "codescribe_ffiFFI",
-      path: "Sources/codescribe_ffiFFI"
-    ),
-    // Vendored UniFFI bindings for the codescribe engine (hotkeys facade,
-    // transcription listener, agent streaming).
-    .target(
-      name: "CodescribeBridge",
-      dependencies: ["codescribe_ffiFFI"],
-      path: "Sources/CodescribeBridge",
-      linkerSettings: [
-        .unsafeFlags([
-          "-L", codescribeFFILibraryPath,
-          "-lcodescribe_ffi",
-          "-Xlinker", "-rpath",
-          "-Xlinker", codescribeFFILibraryPath,
-        ])
       ]
     ),
     .testTarget(
       name: "PensieveTests",
       dependencies: [
         "Pensieve",
-        "CodescribeBridge",
         .product(name: "GRDB", package: "GRDB.swift"),
-      ],
-      linkerSettings: [
-        .unsafeFlags([
-          "-L", codescribeFFILibraryPath,
-          "-lcodescribe_ffi",
-          "-Xlinker", "-rpath",
-          "-Xlinker", codescribeFFILibraryPath,
-        ])
       ]
     ),
   ],

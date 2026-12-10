@@ -781,14 +781,6 @@ private struct ActivePensieveCommands: Commands {
 
     // Tab navigation (Quick Win)
     CommandGroup(after: .windowArrangement) {
-      Button(dictationMenuTitle) {
-        controller.toggleTranscriptionTafla()
-      }
-      .keyboardShortcut("d", modifiers: [.command, .option])
-      .accessibilityIdentifier("pensieve.dictation.menu.windowToggle")
-
-      Divider()
-
       Button("Show Next Tab") {
         controller.selectNextTab()
       }
@@ -1020,12 +1012,6 @@ private struct ActivePensieveCommands: Commands {
     appState.sidebarFocusedURL
       ?? appState.documentURL
       ?? appState.selectedDocumentID
-  }
-
-  private var dictationMenuTitle: String {
-    controller.isTranscriptionTaflaVisible
-      ? "Hide Dictation"
-      : "Show Dictation"
   }
 
   private func isDirectory(_ url: URL) -> Bool {

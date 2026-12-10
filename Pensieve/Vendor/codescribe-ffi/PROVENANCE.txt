@@ -1,7 +1,0 @@
-codescribe-root=/Volumes/vc-workspace/vetcoders/codescribe
-codescribe-head=63d2095a3d00ee9583fbeb24bfd1150e1d49b738
-codescribe-describe=v0.17.0-2762-g63d2095a3
-ffi-profile=release
-dylib-sha256=12222a7860354c2f2c2fd2090bbe2ab0c18463d3d203b0d16e13c9d907ebd483
-built-at=2026-11-03T19:56:37Z
-host=dragon

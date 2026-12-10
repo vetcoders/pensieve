@@ -63,17 +63,18 @@ claim to own. A MAS runtime harness requires its own container-aware contract.
 Every smoke lane also fails closed on source provenance. A release build seals
 `PensieveBuildProvenance.plist` inside the signed bundle. It binds the full Git
 commit to a deterministic digest of every runtime-producing source and release
-recipe input, plus canonical runtime-payload SHA-256 identities for the main
-executable and embedded `codescribe-ffi` payload. The payload canonicalization removes
+recipe input and the canonical SHA-256 of the main executable. The payload
+canonicalization removes
 the code-signature blob and non-runtime debug/linkedit bookkeeping; this makes
 the identity stable across Developer ID and smoke-only re-signing without
 ignoring code, data, exports, relocations, or dylib load commands. Staging
-accepts only a strictly signed source whose outer bundle, main executable, and
-embedded FFI library all satisfy Apple's Developer ID designated requirement
+accepts only a strictly signed source whose bundle and executable both satisfy
+Apple's Developer ID designated requirement
 and the repository's exact Team identity (`MW223P3NPX`). A matching Team string
 or commit stamp by itself is not provenance. The harness verifies that sealed
 evidence before copying and verifies the copied payload again before changing
-its identity.
+its identity. Release and smoke verification reject embedded dylibs and
+non-system links in the main executable.
 
 For a normal run the sealed commit must equal the current worktree `HEAD`, its
 input digest must equal the current runtime inputs, and those inputs must be
@@ -81,13 +82,13 @@ clean. A clean profile running stale or substituted code is not a fresh smoke.
 Historical-bundle and dirty-source experiments require separate, lane-specific
 opt-ins. A historical artifact is accepted only when its sealed runtime digest
 can be reproduced independently from that exact commit using the current
-provenance schema. Use the matching checkout and harness for a schema v2
-artifact. A dirty historical artifact is always rejected. The dirty override
+provenance schema (v4). Use the matching checkout and harness for older
+artifacts. A dirty historical artifact is always rejected. The dirty override
 applies only to an artifact labelled with the current `HEAD`, and only when the current compiler-visible
 bytes still match its sealed digest. Neither override can bypass the
 Apple-anchored Developer ID policy, exact Team identity, canonical product
-shape, release configuration, architecture, FFI profile, entitlements,
-hardened runtime, embedded manifest, or executable/FFI payload checks. Neither
+shape, release configuration, architecture, entitlements,
+hardened runtime, embedded manifest, or executable checks. Neither
 is appropriate for release evidence.
 
 The opt-ins are deliberately verbose and lane-scoped:
@@ -170,7 +171,7 @@ retireable. A reservation can never authorize bundle verification or launch.
 Finalization re-derives the artifact facts from the completed staged bundle,
 requires every reserved coordinate to agree, and atomically replaces the
 reservation. Only the finalized manifest records and proves the trusted source
-Team ID and sealed source commit/input/main/FFI identities.
+Team ID and sealed source commit, runtime input digest, and executable digest.
 
 A process name or commit stamp alone is not identity proof. The owner root must
 be a canonical real directory owned by the current user, and the manifest,
@@ -197,7 +198,7 @@ all of the following are true:
 
 1. The immutable source bundle is strictly signed by Team `MW223P3NPX`; its
    sealed build-provenance manifest, current runtime-input digest, canonical
-   main executable payload and canonical FFI payload all agree with one another and
+   main executable payload all agree with one another and
    with the current worktree.
 2. No process from that new identity is already running.
 3. The staged `Info.plist`, executable, code signature, bundle identifier,
@@ -310,7 +311,7 @@ drifted. At minimum it verifies:
 - absence of production mutable-state paths from the run manifest (the
   immutable `sourceBundlePath` may point at `dist/Pensieve.app`);
 - the source artifact's trusted Team ID and sealed commit, runtime-input,
-  canonical executable-payload, and canonical FFI-payload identities;
+  and canonical executable-payload identities;
 - that every mutable path it reports is inside the run's owned scope.
 
 A useful runtime report records the command, timestamp, host, branch and commit,

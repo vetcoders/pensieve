@@ -61,12 +61,6 @@ final class AskThread: Identifiable {
     turns.last(where: { $0.role == .assistant && $0.isStreaming })?.text ?? ""
   }
 
-  func appendDictation(_ text: String) {
-    let utterance = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !utterance.isEmpty else { return }
-    turns.append(AskTurn(role: .dictation, text: utterance))
-  }
-
   func restore(turns: [AskTurn], draft: String) {
     cancel()
     self.turns = turns.map { turn in

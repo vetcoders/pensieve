@@ -10,11 +10,10 @@ sed -n '/^# BEGIN selected SwiftPM products$/,/^# END selected SwiftPM products$
 [[ -s "$fixture/select.sh" ]]
 APP_NAME=Pensieve
 BUILD_LOG="$fixture/build.log"
-export FFI_PROFILE=release
 ok() { :; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 swift() {
-    [[ "$*" == 'build -c release --arch arm64 --show-bin-path' && "$FFI_PROFILE" == release ]] || return 1
+    [[ "$*" == 'build -c release --arch arm64 --show-bin-path' ]] || return 1
     [[ "$stub_failure" == false ]] || return 1
     printf '%s\n' "$selected"
 }

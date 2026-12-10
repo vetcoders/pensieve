@@ -18,9 +18,5 @@
     <key>com.apple.security.files.bookmarks.app-scope</key>
     <true/>
 
-    <!-- Microphone: transcription tafla (TranscriptionService). The usage
-         string lives in Info.plist (NSMicrophoneUsageDescription). -->
-    <key>com.apple.security.device.audio-input</key>
-    <true/>
 </dict>
 </plist>

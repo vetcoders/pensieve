@@ -11,6 +11,7 @@ struct AskTurn: Equatable, Identifiable, Sendable {
   enum Role: Equatable, Sendable {
     case user
     case assistant
+    // Historical transcripts retain this role when restored from disk.
     case dictation
   }
 

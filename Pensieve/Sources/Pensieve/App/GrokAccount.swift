@@ -1,47 +1,53 @@
-import CodescribeBridge
 import Combine
 import Foundation
 import Synchronization
 
-/// The slice of the codescribe config engine the Grok account needs: provider
-/// rows (account truth), the assistive lane Ask streams through (routing
-/// truth), and the RFC 8628 device-code verbs. A seam so tests drive the whole
-/// state machine without ever reaching a real xAI account, the Keychain, or
-/// `~/.codescribe`.
-protocol CodescribeAccountBridging: Sendable {
-  func availableProviders() -> [CsProviderOption]
-  func assistiveLane() -> CsRuntimeLlmLane
-  func startAccountLogin(providerId: String) async throws -> CsAccountLoginResult
+struct OAuthAccountStatus: Sendable {
+  let id: String
+  let accountSignedIn: Bool
+  let accountLoginEnabled: Bool
+  let accountStatusMessage: String
+}
+
+struct OAuthAccountLoginResult: Sendable {
+  let status: String
+  var message: String
+  var authUrl: String?
+  var clientIdConfigured: Bool
+}
+
+/// Account state and device sign-in shared by Settings and Ask.
+protocol OAuthAccountBridging: Sendable {
+  func availableProviders() -> [OAuthAccountStatus]
+  func assistiveProviderID() -> String
+  func startAccountLogin(providerId: String) async throws -> OAuthAccountLoginResult
   func awaitAccountLogin(providerId: String, timeoutSeconds: UInt64) async throws
-    -> CsAccountLoginResult
+    -> OAuthAccountLoginResult
   func cancelAccountLogin()
   func signOutAccount(providerId: String) throws
-  func setLaneProvider(lane: CsLlmLane, providerId: String) throws
+  func setAssistiveProviderID(_ providerId: String) throws
 }
 
 /// What an XCTest host gets from `GrokAccount.shared`: no providers, no lane,
 /// every verb refused. Tests that exercise Grok inject their own fake; a test
 /// that merely renders the composer or Settings must never touch the
 /// operator's real codescribe account, Keychain, or settings.json.
-struct InertCodescribeAccountBridge: CodescribeAccountBridging {
-  private static let refusal = CsError.Config(
-    msg: "the codescribe account bridge is inert under XCTest")
+struct InertOAuthAccountBridge: OAuthAccountBridging {
+  private static let refusal = AskAgentError.failure(
+    msg: "the account bridge is inert under XCTest")
 
-  func availableProviders() -> [CsProviderOption] { [] }
+  func availableProviders() -> [OAuthAccountStatus] { [] }
 
-  func assistiveLane() -> CsRuntimeLlmLane {
-    CsRuntimeLlmLane(
-      lane: .assistive, providerId: "", providerDisplayName: "", wire: "", endpoint: "",
-      model: "", keyAccount: "", keyPresent: false, accountAuth: false, available: false,
-      unavailableReason: nil)
+  func assistiveProviderID() -> String {
+    ""
   }
 
-  func startAccountLogin(providerId: String) throws -> CsAccountLoginResult {
+  func startAccountLogin(providerId: String) throws -> OAuthAccountLoginResult {
     throw Self.refusal
   }
 
   func awaitAccountLogin(providerId: String, timeoutSeconds: UInt64) throws
-    -> CsAccountLoginResult
+    -> OAuthAccountLoginResult
   {
     throw Self.refusal
   }
@@ -52,23 +58,21 @@ struct InertCodescribeAccountBridge: CodescribeAccountBridging {
     throw Self.refusal
   }
 
-  func setLaneProvider(lane: CsLlmLane, providerId: String) throws {
+  func setAssistiveProviderID(_ providerId: String) throws {
     throw Self.refusal
   }
 }
 
-/// Everything the FFI says about Grok, read in one refresh. Nothing here is
-/// persisted by Pensieve.
+/// Grok account status and the current Ask route, read in one refresh.
 struct GrokAccountSnapshot: Equatable, Sendable {
-  /// xAI account tokens are stored (`CsProviderOption.accountSignedIn`).
+  /// xAI account tokens are stored (`OAuthAccountStatus.accountSignedIn`).
   var isSignedIn = false
   /// This build carries an xAI OAuth client id (`accountLoginEnabled`).
   var isLoginConfigured = false
-  /// codescribe's own copy: "signed in as …", "not signed in",
+  /// Account status copy: "signed in as …", "not signed in",
   /// "awaiting app registration".
   var statusMessage = ""
-  /// The assistive lane — the one `CodescribeAgent.streamReply` sends Ask
-  /// through — resolves to xAI.
+  /// The selected Ask account provider is xAI.
   var askUsesGrok = false
   var askUsesCodex = false
   /// Provider id currently on the assistive lane, so Settings can name Codex
@@ -91,14 +95,14 @@ struct GrokAccountSnapshot: Equatable, Sendable {
     self.assistiveProviderID = assistiveProviderID
   }
 
-  init(providers: [CsProviderOption], assistiveLane: CsRuntimeLlmLane) {
+  init(providers: [OAuthAccountStatus], assistiveProviderID: String) {
     let grok = providers.first { $0.id == GrokAccount.providerID }
     self.init(
       isSignedIn: grok?.accountSignedIn ?? false,
       isLoginConfigured: grok?.accountLoginEnabled ?? false,
       statusMessage: grok?.accountStatusMessage ?? "",
-      askUsesGrok: assistiveLane.providerId == GrokAccount.providerID,
-      assistiveProviderID: assistiveLane.providerId)
+      askUsesGrok: assistiveProviderID == GrokAccount.providerID,
+      assistiveProviderID: assistiveProviderID)
   }
 
   /// Ask's provider as the lane states it: Grok when the assistive lane is
@@ -112,13 +116,13 @@ struct GrokAccountSnapshot: Equatable, Sendable {
 struct GrokDeviceCode: Equatable, Sendable {
   let verificationURL: URL
   let userCode: String?
-  /// codescribe's raw instruction line, shown when no code can be isolated.
+  /// The raw instruction line, shown when no code can be isolated.
   let instructions: String
 
   /// Nil unless codescribe started a device login with an https page to open:
   /// the address comes from xAI's response, and only a web page may be handed
   /// to NSWorkspace.
-  init?(result: CsAccountLoginResult) {
+  init?(result: OAuthAccountLoginResult) {
     guard result.status == "started",
       let rawURL = result.authUrl,
       let url = URL(string: rawURL),
@@ -130,7 +134,7 @@ struct GrokDeviceCode: Equatable, Sendable {
     userCode = Self.userCode(message: result.message, verificationURL: url)
   }
 
-  /// `CsAccountLoginResult` has no field for the code. When xAI sends
+  /// `OAuthAccountLoginResult` has no field for the code. When xAI sends
   /// `verification_uri_complete`, the code rides in its `user_code` query
   /// item; otherwise it exists only inside codescribe's prose — "open the
   /// browser and approve access (code ABCD-1234 if asked)", from the
@@ -149,9 +153,7 @@ struct GrokDeviceCode: Equatable, Sendable {
 }
 
 /// Every way a Grok sign-in ends short of an account, in words a user can act
-/// on. codescribe reports these as prose (`AccountAuthError`'s Display) inside
-/// a `failed` / `timeout` status or a thrown `CsError`; `classify` maps that
-/// prose onto the cases below.
+/// on. The account runtime returns a status message or throws an error.
 enum GrokLoginFailure: Equatable, Sendable {
   case expired
   case denied
@@ -193,32 +195,21 @@ enum GrokLoginFailure: Equatable, Sendable {
     if text.contains("timed out") { return .timedOut }
     if text.contains("awaiting app registration") { return .notConfigured }
     let detail = message.trimmingCharacters(in: .whitespacesAndNewlines)
-    return .other(detail.isEmpty ? "codescribe returned status \(status)." : detail)
+    return .other(detail.isEmpty ? "The account runtime returned status \(status)." : detail)
   }
 
   static func classify(_ error: any Error) -> GrokLoginFailure {
     classify(status: "failed", message: detail(of: error))
   }
 
-  /// The message a `CsError` carries, without the enum dump that its
-  /// generated `errorDescription` produces.
   static func detail(of error: any Error) -> String {
-    guard let bridgeError = error as? CsError else { return error.localizedDescription }
-    switch bridgeError {
-    case .Agent(let msg), .Config(let msg), .Recording(let msg), .License(let msg),
-      .Quality(let msg), .Runtime(let msg):
-      return msg
-    case .CalibrationRefused:
-      // Carries a refusal code, not a sentence, and its errorDescription is
-      // the enum dump. Account sign-in never runs guided calibration.
-      return "Microphone calibration was refused."
-    }
+    error.localizedDescription
   }
 }
 
 /// One device-code sign-in attempt: idle → requestingCode → awaitingApproval →
 /// authorized / failed / cancelled. Whether an account exists is never this
-/// enum's claim — that is `GrokAccountSnapshot.isSignedIn`, read from the FFI.
+/// enum's claim — that is `GrokAccountSnapshot.isSignedIn`, read from the account store.
 enum GrokLoginPhase: Equatable, Sendable {
   case idle
   case requestingCode
@@ -261,14 +252,14 @@ final class GrokAccount: ObservableObject {
 
   let signInAllowed: Bool
 
-  private let bridge: any CodescribeAccountBridging
+  private let bridge: any OAuthAccountBridging
   private let laneChoiceDefaults: UserDefaults?
   private let accountState: AskAccountState
   private var stateSubscription: AnyCancellable?
   private let staleAfter: TimeInterval
   private let now: () -> Date
   private var lastRefresh: Date?
-  /// Bumped by every start and cancel. A blocking FFI call that returns under
+  /// Bumped by every start and cancel. A network request that completes under
   /// an older value belongs to an abandoned attempt and must not move `phase`.
   private var attempt: UInt64 = 0
   /// codescribe keeps one pending-login slot; a second start racing an
@@ -276,7 +267,7 @@ final class GrokAccount: ObservableObject {
   private var isStartInFlight = false
 
   init(
-    bridge: (any CodescribeAccountBridging)? = nil,
+    bridge: (any OAuthAccountBridging)? = nil,
     signInAllowed: Bool = SandboxCapabilities.allowsAccountSignIn(),
     laneChoiceDefaults: UserDefaults? = nil,
     staleAfter: TimeInterval = 30,
@@ -312,7 +303,7 @@ final class GrokAccount: ObservableObject {
   }
 
   /// Runs the whole device-code sign-in: request a code, show it, wait for
-  /// approval, then re-read the account from the FFI.
+  /// approval, then re-read the account from the account store.
   func signIn() async {
     guard signInAllowed else {
       phase = .failed(.unavailableInSandbox)
@@ -327,7 +318,7 @@ final class GrokAccount: ObservableObject {
     let bridge = self.bridge
     let providerID = Self.providerID
 
-    let started: CsAccountLoginResult
+    let started: OAuthAccountLoginResult
     do {
       started = try await Task.detached(priority: .userInitiated) {
         try await bridge.startAccountLogin(providerId: providerID)
@@ -354,7 +345,7 @@ final class GrokAccount: ObservableObject {
     phase = .awaitingApproval(code)
 
     let timeout = Self.loginTimeoutSeconds
-    let outcome: Result<CsAccountLoginResult, any Error>
+    let outcome: Result<OAuthAccountLoginResult, any Error>
     do {
       outcome = .success(
         try await Task.detached(priority: .userInitiated) {

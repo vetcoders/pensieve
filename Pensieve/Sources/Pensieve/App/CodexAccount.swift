@@ -1,8 +1,7 @@
-import CodescribeBridge
 import Combine
 import Foundation
 
-/// Everything the FFI says about the OpenAI account Ask can use as Codex.
+/// OpenAI account status and the current Ask route.
 /// Nothing here is persisted by Pensieve. The provider id is codescribe's
 /// `openai-responses` — the same catalog row as the OpenAI API key, with the
 /// account distinguished by `accountSignedIn` on that row.
@@ -38,16 +37,16 @@ struct CodexAccountSnapshot: Equatable, Sendable {
     self.assistiveProviderID = assistiveProviderID
   }
 
-  init(providers: [CsProviderOption], assistiveLane: CsRuntimeLlmLane) {
+  init(providers: [OAuthAccountStatus], assistiveProviderID: String) {
     let codex = providers.first { $0.id == CodexAccount.providerID }
     let signedIn = codex?.accountSignedIn ?? false
     self.init(
       isSignedIn: signedIn,
       isLoginConfigured: codex?.accountLoginEnabled ?? false,
       statusMessage: codex?.accountStatusMessage ?? "",
-      askUsesCodex: assistiveLane.providerId == CodexAccount.providerID && signedIn,
+      askUsesCodex: assistiveProviderID == CodexAccount.providerID && signedIn,
       grokSignedIn: providers.first { $0.id == GrokAccount.providerID }?.accountSignedIn ?? false,
-      assistiveProviderID: assistiveLane.providerId)
+      assistiveProviderID: assistiveProviderID)
   }
 
   /// Ask's provider when the lane is not Grok. Codex when this account owns
@@ -63,7 +62,7 @@ struct CodexAccountSnapshot: Equatable, Sendable {
 /// that instruction line instead.
 typealias CodexDeviceCode = GrokDeviceCode
 
-/// Codex wording for the same codescribe failure prose Grok classifies.
+/// Codex wording for the device sign-in failures shared with Grok.
 enum CodexLoginFailure: Equatable, Sendable {
   case underlying(GrokLoginFailure)
 
@@ -133,7 +132,7 @@ final class CodexAccount: ObservableObject {
 
   let signInAllowed: Bool
 
-  private let bridge: any CodescribeAccountBridging
+  private let bridge: any OAuthAccountBridging
   private let laneChoiceDefaults: UserDefaults?
   private let accountState: AskAccountState
   private var stateSubscription: AnyCancellable?
@@ -144,7 +143,7 @@ final class CodexAccount: ObservableObject {
   private var isStartInFlight = false
 
   init(
-    bridge: (any CodescribeAccountBridging)? = nil,
+    bridge: (any OAuthAccountBridging)? = nil,
     signInAllowed: Bool = SandboxCapabilities.allowsAccountSignIn(),
     laneChoiceDefaults: UserDefaults? = nil,
     staleAfter: TimeInterval = 30,
@@ -191,7 +190,7 @@ final class CodexAccount: ObservableObject {
     let bridge = self.bridge
     let providerID = Self.providerID
 
-    let started: CsAccountLoginResult
+    let started: OAuthAccountLoginResult
     do {
       started = try await Task.detached(priority: .userInitiated) {
         try await bridge.startAccountLogin(providerId: providerID)
@@ -218,7 +217,7 @@ final class CodexAccount: ObservableObject {
     phase = .awaitingApproval(code)
 
     let timeout = Self.loginTimeoutSeconds
-    let outcome: Result<CsAccountLoginResult, any Error>
+    let outcome: Result<OAuthAccountLoginResult, any Error>
     do {
       outcome = .success(
         try await Task.detached(priority: .userInitiated) {

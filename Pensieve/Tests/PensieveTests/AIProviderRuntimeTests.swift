@@ -45,8 +45,12 @@ final class AIProviderRuntimeTests: XCTestCase {
           .utf8)
       return (data, Self.response(for: request, statusCode: 200))
     }
-    let text = try await runtime.respond(input: "Original document", instructions: "Improve it")
-    XCTAssertEqual(text, "First paragraph. Second paragraph.")
+    let candidate = try await runtime.rewrite(
+      context: RewriteContext(
+        text: "Original document", rangeLocation: 0, rangeLength: 17, documentRevision: 1),
+      intent: .improve,
+      session: DocumentAISession(documentID: "doc"))
+    XCTAssertEqual(candidate.text, "First paragraph. Second paragraph.")
   }
 
   func testKeychainSecretLoadsLazilyOnlyWhenAIRequestStarts() async throws {
@@ -348,33 +352,6 @@ final class AIProviderRuntimeTests: XCTestCase {
     XCTAssertEqual(json["model"] as? String, "claude-sonnet-4-5")
     XCTAssertEqual(json["max_tokens"] as? Int, 24)
     XCTAssertTrue((json["system"] as? String)?.contains("not a chat assistant") == true)
-  }
-
-  func testDictationResponseUsesAnthropicMessagesRuntime() async throws {
-    let environment = StubProviderEnvironment([
-      "LLM_ASSISTIVE_PROVIDER": "anthropic-messages",
-      "LLM_ASSISTIVE_ENDPOINT": "https://api.anthropic.com/v1/messages",
-      "LLM_ASSISTIVE_MODEL": "claude-sonnet-4-5",
-      "LLM_ANTHROPIC_API_KEY": "anthropic-key",
-    ])
-    let recorder = RequestRecorder()
-    let responseData = Data(
-      #"{"content":[{"type":"text","text":"Poprawiony tekst."}],"stop_reason":"end_turn"}"#.utf8)
-    let runtime = AIProviderRuntime(environment: environment) { request in
-      recorder.record(request)
-      return (responseData, Self.response(for: request, statusCode: 200))
-    }
-
-    let output = try await runtime.respond(
-      input: "surowa transkrypcja", instructions: "Correct grammar only.")
-
-    XCTAssertEqual(output, "Poprawiony tekst.")
-    let body = try XCTUnwrap(recorder.request?.httpBody)
-    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-    XCTAssertEqual(json["system"] as? String, "Correct grammar only.")
-    let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
-    let content = try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
-    XCTAssertEqual(content.first?["text"] as? String, "surowa transkrypcja")
   }
 
   func testCodexOAuthPrimaryTierStreamsAndAggregatesSSEWithoutAPIKey() async throws {

@@ -335,7 +335,8 @@ final class AskHistoryStoreTests: XCTestCase {
     let thread = store.newThread(context: context)
     let originalBirth = try XCTUnwrap(history.load(id: thread.id)).createdAt
     thread.draft = "Unsent question"
-    thread.appendDictation("Dictated content")
+    thread.restore(
+      turns: [AskTurn(role: .dictation, text: "Dictated content")], draft: thread.draft)
     XCTAssertTrue(store.flushHistory())
 
     let reopened = AskThreadStore(makeAgent: makeAgent, history: history)

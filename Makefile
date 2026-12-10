@@ -38,12 +38,10 @@ C_RESET  := \033[0m
 
 .PHONY: build
 build:  ## Debug build (SwiftPM)
-build: ffi-check
 	@cd $(PKG_DIR) && swift build
 
 .PHONY: build-release
 build-release:  ## Release-mode SwiftPM build only (not a fresh-profile smoke)
-build-release: ffi-check
 	@cd $(PKG_DIR) && swift build -c release --arch arm64
 
 .PHONY: run
@@ -113,12 +111,10 @@ test-scripts:  ## Shell-side unit tests (release script guards)
 	@$(SCRIPTS)/test-install-built-app.sh
 	@$(SCRIPTS)/test-release-product-path.sh
 	@$(SCRIPTS)/test-release-build-lease.sh
-	@$(SCRIPTS)/test-rpath-hygiene.sh
 	@$(SCRIPTS)/test-landing-page.sh
 	@$(SCRIPTS)/test-isolated-app.sh
 	@$(SCRIPTS)/test-semgrep-native-window-contract.sh
 	@$(SCRIPTS)/test-ui-smoke-contract.sh
-	@$(SCRIPTS)/test-ffi-freshness.sh
 	@$(SCRIPTS)/test-release-local-notarize.sh
 
 .PHONY: test-semgrep-contract
@@ -159,12 +155,12 @@ lint:  ## Required format check; fails if swift-format is missing
 		printf "$(C_YELLOW)[missing]$(C_RESET) swift-format is required for lint/release gates (brew install swift-format)\n"; \
 		exit 1; \
 	fi
-	@cd $(PKG_DIR) && swift-format lint --strict $$(find Sources Tests -name '*.swift' ! -path 'Sources/CodescribeBridge/codescribe_ffi.swift' -print)
+	@cd $(PKG_DIR) && swift-format lint --strict $$(find Sources Tests -name '*.swift' -print)
 
 .PHONY: format
 format:  ## Apply swift-format in-place when installed (best-effort helper)
 	@command -v swift-format >/dev/null 2>&1 \
-		&& cd $(PKG_DIR) && swift-format format --in-place $$(find Sources Tests -name '*.swift' ! -path 'Sources/CodescribeBridge/codescribe_ffi.swift' -print) \
+		&& cd $(PKG_DIR) && swift-format format --in-place $$(find Sources Tests -name '*.swift' -print) \
 		|| printf "$(C_YELLOW)[skip]$(C_RESET) swift-format not installed (brew install swift-format)\n"
 
 .PHONY: semgrep
@@ -195,14 +191,6 @@ init-hooks:  ## Install git hooks via lefthook (Vibecrafted standard)
 	else \
 		true; \
 	fi
-
-.PHONY: codescribe-ffi
-codescribe-ffi:  ## Rebuild and vendor codescribe-ffi from CODESCRIBE_ROOT (FFI_PROFILE=debug|release)
-	@$(PKG_DIR)/scripts/build-codescribe-ffi.sh
-
-.PHONY: ffi-check
-ffi-check:  ## Warn if vendored codescribe-ffi provenance is stale
-	@$(PKG_DIR)/scripts/check-ffi-freshness.sh
 
 # =========================================================================
 # RELEASE / VERSION
@@ -302,9 +290,9 @@ endif
 	@echo "  make publish        # stamp docs/index.html + GitHub Release + internal shelf"
 
 .PHONY: release-check
-release-check:  ## Strict release readiness gate (version-check + gates + ffi-check)
+release-check:  ## Strict release readiness gate (version-check + gates)
 	@$(PYTHON) $(SCRIPTS)/release_sync.py check --require-version-section
-	@$(MAKE) gates ffi-check
+	@$(MAKE) gates
 	@printf "$(C_GREEN)[ ok ]$(C_RESET) Release readiness passed\n"
 
 .PHONY: release-tag
@@ -335,7 +323,6 @@ release-push:  ## Push the current branch and release tag to origin
 
 .PHONY: release
 release: gates  ## Local signed + notarized .app + .dmg in dist/ (publishes nothing)
-release: ffi-check
 	@$(SCRIPTS)/build-release.sh
 
 # NOTARIZE=true makes release-local notarize and staple the .app and a DMG so
@@ -351,7 +338,6 @@ endif
 
 .PHONY: release-local
 release-local: gates  ## Signed .app only; NOTARIZE=true adds a notarized DMG (publishes nothing)
-release-local: ffi-check
 ifeq ($(NOTARIZE),true)
 	@$(SCRIPTS)/build-release.sh --no-publish
 else
@@ -360,7 +346,6 @@ endif
 
 .PHONY: release-clean
 release-clean: clean gates  ## Clean + local signed + notarized .app + .dmg (publishes nothing)
-release-clean: ffi-check
 	@$(SCRIPTS)/build-release.sh --clean
 
 .PHONY: notarize
@@ -369,12 +354,10 @@ notarize:  ## DMG-only: package + notarize + staple from existing signed .app (p
 
 .PHONY: publish
 publish: gates  ## Publish notarized DMG: stamp docs/index.html + GitHub Release (--latest) + internal shelf
-publish: ffi-check
 	@$(SCRIPTS)/build-release.sh --publish
 
 .PHONY: release-appstore
 release-appstore: gates  ## Mac App Store lane: sandbox-signed .app + .pkg in dist/mas (needs PENSIEVE_MAS_APP_IDENTITY)
-release-appstore: ffi-check
 	@$(SCRIPTS)/build-release.sh --appstore
 
 # =========================================================================
@@ -436,7 +419,6 @@ info-appstore:  ## Inspect dist/mas artifacts: entitlements on the .app + pkg si
 
 .PHONY: ci
 ci: clean gates build-release  ## CI suite: clean + test + lint + release build
-ci: ffi-check
 	@printf "$(C_GREEN)[ ok ]$(C_RESET) CI complete\n"
 
 # =========================================================================

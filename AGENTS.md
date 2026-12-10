@@ -3,7 +3,7 @@
 <!-- Per-repo, agent-agnostic instructions. Edit below this line. -->
 
 Native macOS markdown editor. Swift 6 / SwiftPM, AppKit + SwiftUI, GRDB for the
-search index, a vendored Rust FFI dylib (`qube-ffi`) for the Vista bridge.
+search index and native Swift runtimes for account sign-in and Ask.
 
 ## Before you change anything
 
@@ -64,7 +64,7 @@ workspaces, files, drafts, recents, and window state. Use
 and `-clean` companions for the same experiment, or `make ui-smoke` for an
 automated ephemeral run. Each independent scenario owns a unique,
 manifest-scoped runtime identity, verifies trusted build provenance and exact
-executable/FFI payloads before launch, and fails closed rather than touching
+executable payload before launch, and fails closed rather than touching
 `io.vetcoders.pensieve` or production state. Historical or dirty-source runs
 are explicitly labelled and are not release evidence. Low-level identity,
 cleanup, compatibility and evidence rules live only in the canonical
@@ -207,7 +207,7 @@ release helper, so a release refuses to run with uncommitted edits to it and
 seals it into the provenance digest. The release enumerates its helpers by hand
 in several places — the snapshot archive in `scripts/build-release.sh`, the
 digest and status lists in `scripts/lib/build-provenance.sh`, and the
-dirty-input status list in `scripts/lib/isolated-app.sh` — and a helper added to
+release status lists shared with the smoke harness — and a helper added to
 some of them but not all breaks a release lane rather than failing a test. A
 helper is therefore added to EVERY such list at once;
 `scripts/test-landing-page.sh` checks that structurally, by requiring any

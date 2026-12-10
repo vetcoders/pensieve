@@ -390,22 +390,6 @@ else
 fi
 
 codesign -d --entitlements :- "$APP_PATH" >"$EVIDENCE_DIR/entitlements.plist" 2>/dev/null || true
-# plutil keypaths treat dots as separators, so escape the entitlement key.
-if plutil -extract 'com\.apple\.security\.device\.audio-input' raw \
-  "$EVIDENCE_DIR/entitlements.plist" 2>/dev/null | grep -qx "true"; then
-  row PASS S3-audio-entitlement "com.apple.security.device.audio-input = true"
-else
-  row FAIL S3-audio-entitlement "audio-input entitlement missing or false"
-fi
-
-MIC_PURPOSE="$(plutil -extract NSMicrophoneUsageDescription raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
-SPEECH_PURPOSE="$(plutil -extract NSSpeechRecognitionUsageDescription raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
-if [[ -n "$MIC_PURPOSE" && -n "$SPEECH_PURPOSE" ]]; then
-  row PASS S4-purpose-strings "microphone + speech purpose strings present"
-else
-  row FAIL S4-purpose-strings "missing Info.plist usage descriptions (mic:'$MIC_PURPOSE' speech:'$SPEECH_PURPOSE')"
-fi
-
 {
   echo "stamp: $STAMP"
   echo "bundle: $APP_PATH"

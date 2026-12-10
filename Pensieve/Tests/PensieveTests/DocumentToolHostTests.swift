@@ -202,21 +202,6 @@ final class DocumentToolHostTests: XCTestCase {
       controller.applyAgentDocumentEdit(id: id, expected: "", replacement: "wrong document"))
     XCTAssertEqual(state.documentSession.text, "")
   }
-
-  func testEngineIdentityUsesPensieveAndHonorsIsolatedProfile() {
-    let production = PensieveEngineHost.identity(environment: [:], isTestProcess: false)
-    XCTAssertTrue(production.directory.path.hasSuffix("Pensieve/Agent"))
-    XCTAssertEqual(production.keychainService, "io.vetcoders.pensieve.completion-provider")
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    defer { try? FileManager.default.removeItem(at: root) }
-    let isolated = PensieveEngineHost.identity(environment: [
-      "PENSIEVE_SUPPORT_DIR": root.path, "PENSIEVE_KEYCHAIN_SERVICE": "test.agent.service",
-    ])
-    XCTAssertEqual(isolated.directory, root.appendingPathComponent("Agent", isDirectory: true))
-    XCTAssertEqual(isolated.keychainService, "test.agent.service")
-    let testHost = PensieveEngineHost.identity(environment: [:], isTestProcess: true)
-    XCTAssertNotEqual(testHost.keychainService, production.keychainService)
-  }
 }
 
 @MainActor

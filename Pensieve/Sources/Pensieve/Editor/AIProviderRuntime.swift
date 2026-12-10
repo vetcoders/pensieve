@@ -11,11 +11,6 @@ enum AIModelError: LocalizedError, Equatable, Sendable {
   }
 }
 
-protocol AITextResponding: Sendable {
-  var isConfigured: Bool { get }
-  func respond(input: String, instructions: String) async throws -> String
-}
-
 struct AutocompleteContext: Equatable, Sendable {
   let beforeCursor: String
   let afterCursor: String
@@ -49,13 +44,13 @@ struct AutocompleteContext: Equatable, Sendable {
   }
 }
 
-/// Provider-neutral text runtime shared by editor completion and dictation AI
-/// transforms. Supports the 3-tier ecosystem chain:
+/// Provider-neutral text runtime for editor completion and rewrite.
+/// Supports the 3-tier ecosystem chain:
 /// - Tier 1 (Primary): OAuth accounts (OpenAI Codex, xAI Grok, Google Gemini CCA)
 /// - Tier 2 (Secondary): Libraxis local Dragon tunnel (127.0.0.1:8100) -> Libraxis Cloud
 /// - Tier 3 (Tertiary): OpenRouter (openai/gpt-5.4-mini) and configured API-key providers
 final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteCompleting, AIRewriting,
-  AITextResponding, Sendable
+  Sendable
 {
   typealias RequestSender = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
@@ -239,29 +234,6 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
       }
     }
 
-    throw lastError
-      ?? AIModelError.modelError(msg: "completion LLM unavailable: endpoint and model are required")
-  }
-
-  func respond(input: String, instructions: String) async throws -> String {
-    let configurations = try resolveConfigurationChain()
-    var lastError: (any Error)?
-    for configuration in configurations {
-      do {
-        return try await request(
-          configuration: configuration,
-          input: input,
-          instructions: instructions,
-          maxTokens: nil,
-          session: DocumentAISession(documentID: "dictation"),
-          useOpaqueContinuation: false
-        ).text
-      } catch is CancellationError {
-        throw CancellationError()
-      } catch {
-        lastError = error
-      }
-    }
     throw lastError
       ?? AIModelError.modelError(msg: "completion LLM unavailable: endpoint and model are required")
   }

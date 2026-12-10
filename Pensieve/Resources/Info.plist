@@ -70,10 +70,6 @@
          unbundled binary (no Info.plist, so no such promise) entered it every time. -->
     <key>NSSupportsSuddenTermination</key>
     <false/>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>Pensieve needs access to your microphone to transcribe your speech into text.</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Pensieve needs access to speech recognition to transcribe your voice notes.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>CFBundleDocumentTypes</key>

@@ -10,7 +10,6 @@ struct ContentView: View {
   @ObservedObject private var providerOnboardingCoordinator: ProviderOnboardingCoordinator
   @StateObject private var providerSettingsTransition: ProviderOnboardingSettingsTransition
   @StateObject private var askThreads: AskThreadStore
-  @State private var lastIngestedDictation = ""
   @ObservedObject private var askPanelController: AskPanelController
   @ObservedObject private var commandSurface: CommandSurfaceContext
 
@@ -200,9 +199,6 @@ struct ContentView: View {
       providerOnboardingCoordinator.setProviderConfigured(providerSettings.isConfigured)
       evaluateProviderOnboarding()
     }
-    .onReceive(controller.transcriptionService.$committed) { committed in
-      ingestDictation(committed)
-    }
   }
 
   /// Built once per pass and used twice — as the toolbar's content and as the
@@ -255,25 +251,6 @@ struct ContentView: View {
     providerOnboardingCoordinator.evaluate(
       windowID: hostWindowID,
       isKeyWindow: hostWindow?.isKeyWindow == true)
-  }
-
-  private func ingestDictation(_ committed: String) {
-    guard appState.documentHasEditableBuffer else { return }
-    let trimmed = committed.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed != lastIngestedDictation else { return }
-    let utterance: String
-    if trimmed.hasPrefix(lastIngestedDictation), !lastIngestedDictation.isEmpty {
-      utterance = String(trimmed.dropFirst(lastIngestedDictation.count))
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    } else {
-      utterance = trimmed
-    }
-    lastIngestedDictation = trimmed
-    guard !utterance.isEmpty else { return }
-    askPanelController.ensureThread(context: AskContextSelection.current(in: appState))
-      .appendDictation(utterance)
-    // Dictation landing in a hidden composer is feedback nobody sees. Reopen it.
-    askPanelController.setVisible(true)
   }
 
   private func saveRecoveredFileAs() {

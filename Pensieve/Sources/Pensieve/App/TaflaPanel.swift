@@ -58,7 +58,7 @@ struct TaflaSurfaceBackground: View {
 }
 
 /// Shared non-activating floating panel recipe used by Pensieve's Tafla windows
-/// (Dictation, Ask native panel).
+/// (Ask native panel).
 ///
 /// A non-activating panel can still become key for its own controls (pickers,
 /// text inputs, buttons, scroll views) but never steals `isMainWindow` status from
