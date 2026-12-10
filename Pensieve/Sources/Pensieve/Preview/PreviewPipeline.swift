@@ -302,7 +302,9 @@ final class PreviewPipeline {
   private static let cachedKatexJavaScript = PreviewResourceLocator.javascript(named: "katex.min")
   private static let cachedKatexCSS = PreviewResourceLocator.css(named: "katex.inline.min")
 
-  func makeDocument(for request: PreviewRenderRequest) -> PreviewDocument {
+  func makeDocument(for request: PreviewRenderRequest, standaloneHTML: Bool = false)
+    -> PreviewDocument
+  {
     let body: String
     switch request.renderMode {
     case .markdown:
@@ -310,10 +312,12 @@ final class PreviewPipeline {
     case .plainText:
       body = Self.plainTextBody(for: request.markdown)
     }
-    return makeDocument(for: request, body: body)
+    return makeDocument(for: request, body: body, standaloneHTML: standaloneHTML)
   }
 
-  private func makeDocument(for request: PreviewRenderRequest, body: String) -> PreviewDocument {
+  private func makeDocument(
+    for request: PreviewRenderRequest, body: String, standaloneHTML: Bool = false
+  ) -> PreviewDocument {
     let css = themeManager.css(for: request.theme)
     let mermaidJavaScript =
       body.contains("class=\"mermaid\"")
@@ -328,7 +332,7 @@ final class PreviewPipeline {
       css: css,
       fontSize: request.fontSize,
       skin: request.skin,
-      baseURL: PreviewRepresentable.resolveBaseURL(for: request.documentURL),
+      baseURL: standaloneHTML ? nil : PreviewRepresentable.resolveBaseURL(for: request.documentURL),
       mermaidJavaScript: mermaidJavaScript,
       katexJavaScript: katexJavaScript,
       katexCSS: katexCSS,

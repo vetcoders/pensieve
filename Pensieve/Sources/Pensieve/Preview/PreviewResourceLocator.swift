@@ -54,7 +54,9 @@ enum PreviewResourceLocator {
     if let resourceURL = appResourceURL {
       directories.append(resourceURL.appendingPathComponent(resourceBundleName))
     }
-    directories = directories.map { $0.appendingPathComponent("Contents/Resources") }
+    directories = directories.flatMap { bundle in
+      [bundle.appendingPathComponent("Contents/Resources", isDirectory: true), bundle]
+    }
 
     if let resourceURL = appResourceURL {
       directories.append(resourceURL)

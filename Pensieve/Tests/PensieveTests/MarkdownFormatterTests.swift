@@ -651,7 +651,7 @@ final class MarkdownFormatterTests: XCTestCase {
     let pasteboard = NSPasteboard(
       name: NSPasteboard.Name("PensieveTablePaste-\(UUID().uuidString)"))
     pasteboard.clearContents()
-    pasteboard.setString("| a | b |\n| c | d |", forType: .string)
+    pasteboard.setString("│ a │ b │\n│ c │ d │", forType: .string)
 
     let didPaste = surface.textView.pasteTableIfNeeded(from: pasteboard)
 
@@ -660,7 +660,7 @@ final class MarkdownFormatterTests: XCTestCase {
 
     surface.textView.undoManager?.undo()
 
-    XCTAssertEqual(surface.textStorage.string, "prefix\n| a | b |\n| c | d |")
+    XCTAssertEqual(surface.textStorage.string, "prefix\n│ a │ b │\n│ c │ d │")
   }
 
   @MainActor

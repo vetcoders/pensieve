@@ -4,6 +4,25 @@ import XCTest
 @testable import Pensieve
 
 final class HTMLEmitterTests: XCTestCase {
+  func testTableDelimiterCountUsesSourceBeforeSmartPunctuation() {
+    let source = "| A | B | C |\n| --- | --- |\n| 1 | 2 | 3 |"
+    let output = MarkdownRenderer().render(source).body
+    XCTAssertFalse(output.contains("<table"))
+    XCTAssertTrue(output.contains("A | B | C"))
+    let valid = source.replacingOccurrences(of: "| --- | --- |", with: "| --- | --- | --- |")
+    XCTAssertTrue(MarkdownRenderer().render(valid).body.contains("<table"))
+  }
+
+  @MainActor
+  func testInlineCodeInTablesPreservesRepeatedSpaces() {
+    let output = MarkdownRenderer().render("| A | B |\n|---|---|\n| `a  b` | x |").body
+    XCTAssertTrue(output.contains("<code>a  b</code>"))
+    let css = PreviewWebView.appearanceCSS(fontSize: 16)
+    let rule = css.components(separatedBy: ".markdown-body code,\n.markdown-body tt {").last?
+      .components(separatedBy: "}").first
+    XCTAssertTrue(rule?.contains("white-space: pre-wrap !important") == true)
+  }
+
   private func render(_ markdown: String) -> String {
     let document = Document(parsing: markdown)
     var emitter = HTMLEmitter(source: markdown)

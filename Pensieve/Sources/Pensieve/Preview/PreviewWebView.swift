@@ -911,7 +911,7 @@ final class PreviewWebView: NSView {
         color: var(--vc-preview-text) !important;
         border: 0 !important;
         font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Code", monospace;
-        white-space: normal !important;
+        white-space: pre-wrap !important;
         overflow-wrap: anywhere;
         word-break: break-word;
       }
@@ -1000,11 +1000,16 @@ final class PreviewWebView: NSView {
         height: auto;
       }
 
-      .markdown-body table {
-        display: block;
-        width: 100%;
+      .markdown-body .vc-table-scroll,
+      .markdown-body div[data-vc-block]:has(> table) {
         max-width: 100%;
         overflow-x: auto;
+      }
+
+      .markdown-body div[data-vc-block] > table {
+        display: table;
+        width: 100%;
+        table-layout: auto;
         border-collapse: collapse;
       }
 
@@ -1018,8 +1023,17 @@ final class PreviewWebView: NSView {
 
       .markdown-body table th,
       .markdown-body table td {
+        padding: 0.3em 0.6em;
+        overflow-wrap: normal;
+        word-break: normal;
+      }
+
+      .markdown-body table .vc-long-token {
         overflow-wrap: anywhere;
-        word-break: break-word;
+      }
+
+      .markdown-body table .vc-short-label {
+        white-space: nowrap;
       }
 
       .markdown-body mark {

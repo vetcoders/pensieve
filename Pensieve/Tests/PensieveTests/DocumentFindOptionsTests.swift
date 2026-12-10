@@ -6,7 +6,7 @@ import XCTest
 final class DocumentFindOptionsTests: XCTestCase {
   private func hits(_ text: String, _ query: String, _ options: DocumentFindOptions) -> [String] {
     let source = text as NSString
-    return options.matches(in: source, query: query).map { source.substring(with: $0) }
+    return options.literalMatches(in: source, query: query).map { source.substring(with: $0) }
   }
 
   func testCaseAndWholeWordOptionsAreIndependent() {
@@ -25,7 +25,7 @@ final class DocumentFindOptionsTests: XCTestCase {
   }
 
   @MainActor
-  func testRegexRemovesMultilineExportHeadersWithEmptyReplacement() {
+  func testRegexRemovesMultilineExportHeadersWithEmptyReplacement() async {
     let pattern =
       #"^(?:#{1,6}[ \t]+)?(?:Prompt|Response):[ \t]*\r?\n\d{1,2}/\d{1,2}/\d{4},[ \t]+\d{1,2}:\d{2}:\d{2}[ \t]+[AP]M(?:[ \t]*·[^\r\n]*)?[ \t]*\r?\n(?:[ \t]*\r?\n)?"#
     for newline in ["\n", "\r\n"] {
@@ -36,33 +36,75 @@ final class DocumentFindOptionsTests: XCTestCase {
       ].joined(separator: newline)
       let surface = MarkdownEditorSurface(text: text, fontSize: 14)
       surface.updateFind(query: pattern, visible: true, options: .init(useRegex: true))
+      let changed = expectation(description: "Applied complete regex result")
+      surface.onTextChanged = { _ in changed.fulfill() }
       surface.replaceAllFindMatches(query: pattern, replacement: "")
+      await fulfillment(of: [changed], timeout: 3)
       XCTAssertEqual(
         surface.textStorage.string,
         ["Pytanie 🐕", "", "Odpowiedź", "", "Drugi akapit."].joined(separator: newline))
     }
   }
 
-  func testRegexRespectsFindOptionsAndSkipsInvalidOrEmptyMatches() {
+  func testRegexRespectsFindOptionsAndSkipsInvalidOrEmptyMatches() async {
     let options = DocumentFindOptions(matchCase: true, wholeWords: true, useRegex: true)
-    XCTAssertEqual(hits("Kot kot kotek 🐕kot", "k.t", options), ["kot", "kot"])
-    XCTAssertTrue(hits("abc", "[", options).isEmpty)
-    XCTAssertTrue(hits("abc", "^", options).isEmpty)
+    let text = "Kot kot kotek 🐕kot"
+    let result = await options.regexMatches(in: text, query: "k.t")
+    XCTAssertEqual(result.ranges.map { (text as NSString).substring(with: $0) }, ["kot", "kot"])
+    let invalid = await options.regexMatches(in: "abc", query: "[")
+    XCTAssertEqual(invalid.status, .invalidPattern)
+    let empty = await options.regexMatches(in: "abc", query: "^")
+    XCTAssertTrue(empty.ranges.isEmpty)
+  }
+
+  func testWholeWordRegexBacktracksAndRespectsUnicodeBoundaries() async {
+    let options = DocumentFindOptions(wholeWords: true, useRegex: true)
+    let text = "cat cats cat‿ cat𐐀 cat2 cat\u{301}"
+    for pattern in ["cat|cats", "cats??"] {
+      let result = await options.regexMatches(in: text, query: pattern)
+      XCTAssertEqual(result.ranges.map { (text as NSString).substring(with: $0) }, ["cat", "cats"])
+    }
+  }
+
+  func testExpiredRegexBudgetDiscardsAllRanges() async {
+    let options = DocumentFindOptions(useRegex: true)
+    let result = await options.regexMatches(in: "one two", query: "one", budget: .zero)
+    XCTAssertEqual(result.status, .timedOut)
+    XCTAssertTrue(result.ranges.isEmpty)
   }
 
   @MainActor
-  func testFindSelectionIsLiteralInRegexMode() {
+  func testDocumentEditDiscardsPendingRegexReplacement() async {
+    let surface = MarkdownEditorSurface(text: "cat dog", fontSize: 14)
+    let options = DocumentFindOptions(useRegex: true)
+    let completed = expectation(description: "New snapshot published")
+    surface.onFindStateChanged = { total, _, status in
+      if status == .ready && total == 2 { completed.fulfill() }
+    }
+    surface.updateFind(query: "cat", visible: true, options: options)
+    surface.replaceAllFindMatches(query: "cat", replacement: "lost")
+    surface.textStorage.replaceCharacters(in: NSRange(location: 0, length: 7), with: "cat cat")
+    surface.updateFind(query: "cat", visible: true, options: options)
+    await fulfillment(of: [completed], timeout: 3)
+    XCTAssertEqual(surface.textStorage.string, "cat cat")
+  }
+
+  @MainActor
+  func testFindSelectionIsLiteralInRegexMode() async {
     let surface = MarkdownEditorSurface(text: "a.b axb", fontSize: 14)
     surface.updateFind(query: "", visible: true, options: .init(useRegex: true))
     surface.textView.setSelectedRange(NSRange(location: 0, length: 3))
+    let changed = expectation(description: "Replaced literal selection")
+    surface.onTextChanged = { _ in changed.fulfill() }
     surface.replaceAllFindMatches(query: surface.selectedTextForFind(), replacement: "ok")
+    await fulfillment(of: [changed], timeout: 3)
     XCTAssertEqual(surface.textStorage.string, "ok axb")
   }
 
   func testUnicodeWordBoundariesAndUTF16Offsets() {
     let text = "😀kot kotek kot_ kot2 kot\u{301} 𐐀kot kot𐐀 żkot kotż kot‿ kot."
     let source = text as NSString
-    let ranges = DocumentFindOptions(wholeWords: true).matches(in: source, query: "kot")
+    let ranges = DocumentFindOptions(wholeWords: true).literalMatches(in: source, query: "kot")
     XCTAssertEqual(ranges.count, 2)
     XCTAssertEqual(ranges.first, NSRange(location: 2, length: 3))
     XCTAssertEqual(ranges.last, NSRange(location: source.length - 4, length: 3))
@@ -74,9 +116,9 @@ final class DocumentFindOptionsTests: XCTestCase {
     let surface = MarkdownEditorSurface(text: "cat Cat scatter", fontSize: 14)
     var count = 0
     var active: Int?
-    surface.onFindStateChanged = {
-      count = $0
-      active = $1
+    surface.onFindStateChanged = { total, index, _ in
+      count = total
+      active = index
     }
     surface.updateFind(query: "cat", visible: true)
     XCTAssertEqual(count, 3)
@@ -139,9 +181,8 @@ final class DocumentFindOptionsTests: XCTestCase {
     let surface = MarkdownEditorSurface(text: "Cat", fontSize: 14)
     let options = DocumentFindOptions(matchCase: true, wholeWords: true)
     var count = 0
-    surface.onFindStateChanged = {
-      count = $0
-      _ = $1
+    surface.onFindStateChanged = { total, _, _ in
+      count = total
     }
     surface.updateFind(query: "cat", visible: true, options: options)
     XCTAssertEqual(count, 0)

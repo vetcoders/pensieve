@@ -25,6 +25,8 @@ struct HTMLEmitter: MarkupVisitor {
   private let source: String
   private var sourceIndex: SourceIndex?
 
+  private let exportLinks: HTMLExportLinks?
+
   /// Where each emitted task checkbox's list item starts in `source` (cmark
   /// 1-based line and UTF-8 column), in emission order. The checkbox carries
   /// its position in this array as `data-vc-task`, so a click in the preview
@@ -36,7 +38,8 @@ struct HTMLEmitter: MarkupVisitor {
     return " data-vc-task=\"\(taskMarkers.count - 1)\""
   }
 
-  init(source: String) {
+  init(source: String, exportLinks: HTMLExportLinks? = nil) {
+    self.exportLinks = exportLinks
     self.source = source
   }
 
@@ -85,7 +88,7 @@ struct HTMLEmitter: MarkupVisitor {
     // Preserve raw HTML; this matches CommonMark spec and how preview was
     // expected to behave for embedded snippets.
     let anchor = nextAnchorAttr()
-    return "<div\(anchor)>\(html.rawHTML)</div>"
+    return "<div\(anchor)>\(exportLinks?.rawHTML(html.rawHTML) ?? html.rawHTML)</div>"
   }
 
   mutating func visitThematicBreak(_ thematicBreak: ThematicBreak) -> String {
@@ -128,36 +131,36 @@ struct HTMLEmitter: MarkupVisitor {
   }
 
   mutating func visitTable(_ table: Table) -> String {
-    var html = ""
-    html += visit(table.head)
-    html += visit(table.body)
-    return wrappedBlock("table", inner: html)
+    let alignments = table.columnAlignments
+    let head = tableRow(table.head, tag: "th", alignments: alignments)
+    let rows = table.body.children.map { tableRow($0, tag: "td", alignments: alignments) }.joined()
+    let html = "<table><thead>\(head)</thead><tbody>\(rows)</tbody></table>"
+    return "<div class=\"vc-table-scroll\"\(nextAnchorAttr())>\(html)</div>"
   }
 
-  mutating func visitTableHead(_ tableHead: Table.Head) -> String {
-    let cells = tableHead.children.map { child -> String in
-      if let cell = child as? Table.Cell {
-        let inner = cell.children.map { visit($0) }.joined()
-        return "<th>\(inner)</th>"
+  private mutating func tableRow(
+    _ row: any Markup, tag: String, alignments: [Table.ColumnAlignment?]
+  ) -> String {
+    let cells = row.children.enumerated().map { index, cell -> String in
+      let attribute: String
+      switch alignments.indices.contains(index) ? alignments[index] : nil {
+      case .left: attribute = " style=\"text-align:left\""
+      case .center: attribute = " style=\"text-align:center\""
+      case .right: attribute = " style=\"text-align:right\""
+      case nil: attribute = ""
       }
-      return visit(child)
+      let value = (cell as? Table.Cell)?.plainText ?? ""
+      let wrapping: String
+      if value.split(whereSeparator: \.isWhitespace).contains(where: { $0.count > 40 }) {
+        wrapping = " class=\"vc-long-token\""
+      } else if value.count <= 12, value.contains("-"), !value.contains(where: \.isWhitespace) {
+        wrapping = " class=\"vc-short-label\""
+      } else {
+        wrapping = ""
+      }
+      return "<\(tag)\(attribute)\(wrapping)>\(visit(cell))</\(tag)>"
     }.joined()
-    return "<thead><tr>\(cells)</tr></thead>"
-  }
-
-  mutating func visitTableBody(_ tableBody: Table.Body) -> String {
-    let rows = tableBody.children.map { visit($0) }.joined()
-    return "<tbody>\(rows)</tbody>"
-  }
-
-  mutating func visitTableRow(_ tableRow: Table.Row) -> String {
-    let cells = tableRow.children.map { visit($0) }.joined()
     return "<tr>\(cells)</tr>"
-  }
-
-  mutating func visitTableCell(_ tableCell: Table.Cell) -> String {
-    let inner = tableCell.children.map { visit($0) }.joined()
-    return "<td>\(inner)</td>"
   }
 
   // MARK: - Inline
@@ -191,7 +194,7 @@ struct HTMLEmitter: MarkupVisitor {
   }
 
   mutating func visitInlineHTML(_ inlineHTML: InlineHTML) -> String {
-    inlineHTML.rawHTML
+    exportLinks?.rawHTML(inlineHTML.rawHTML) ?? inlineHTML.rawHTML
   }
 
   mutating func visitLink(_ link: Link) -> String {
@@ -199,14 +202,14 @@ struct HTMLEmitter: MarkupVisitor {
     rendersWikilinks = false
     let inner = link.children.map { visit($0) }.joined()
     rendersWikilinks = previousRendersWikilinks
-    let href = link.destination.map(Self.escapeAttribute) ?? ""
+    let href = link.destination.map { Self.escapeAttribute(exportLinks?.reference($0) ?? $0) } ?? ""
     let title = link.title.map { " title=\"\(Self.escapeAttribute($0))\"" } ?? ""
     return "<a href=\"\(href)\"\(title)>\(inner)</a>"
   }
 
   mutating func visitImage(_ image: Image) -> String {
     let alt = image.plainText
-    let src = image.source.map(Self.escapeAttribute) ?? ""
+    let src = image.source.map { Self.escapeAttribute(exportLinks?.reference($0) ?? $0) } ?? ""
     let title = image.title.map { " title=\"\(Self.escapeAttribute($0))\"" } ?? ""
     return "<img src=\"\(src)\" alt=\"\(Self.escapeAttribute(alt))\"\(title) />"
   }
