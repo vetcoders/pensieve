@@ -447,7 +447,7 @@ final class PensieveSmokeTests: XCTestCase {
   }
 
   @MainActor
-  func testPreviewAutoReloadOnAppliesTypingUpdatesAfterDebounce() {
+  func testPreviewAutoReloadOnAppliesTypingUpdatesAfterDebounce() async {
     let themeManager = ThemeManager()
     let coordinator = PreviewRepresentable.Coordinator(themeManager: themeManager)
     let sink = RecordingPreviewSink()
@@ -467,8 +467,11 @@ final class PensieveSmokeTests: XCTestCase {
     )
 
     coordinator.submit(request: initial, autoReload: true, initial: true)
+    let applied = expectation(description: "Preview applies the debounced edit")
+    sink.onLoad = { applied.fulfill() }
     coordinator.submit(request: typed, autoReload: true, initial: false)
-    RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+    XCTAssertEqual(coordinator.pipeline.lastApplied?.markdown, "before")
+    await fulfillment(of: [applied], timeout: 5)
 
     XCTAssertEqual(coordinator.pipeline.lastApplied?.markdown, "after typing")
     XCTAssertEqual(sink.loadedDocuments.count, 2)
@@ -8248,9 +8251,11 @@ final class PensieveSmokeTests: XCTestCase {
 
 private final class RecordingPreviewSink: PreviewSink {
   var loadedDocuments: [PreviewDocument] = []
+  var onLoad: (() -> Void)?
 
   func load(document: PreviewDocument) {
     loadedDocuments.append(document)
+    onLoad?()
   }
 }
 

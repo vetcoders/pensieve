@@ -19,7 +19,19 @@ struct DocumentFindOptions: Equatable, Sendable {
     // Put the constraints inside the expression so alternatives and lazy
     // quantifiers can backtrack to a match that ends on a word boundary.
     let word = #"[\p{L}\p{M}\p{N}\p{Pc}]"#
-    return try NSRegularExpression(pattern: "(?<!\(word))(?:\(query))(?!\(word))", options: options)
+    let prefix = "(?<!\(word))(?:"
+    let suffix = ")(?!\(word))"
+    if let wrapped = try? NSRegularExpression(pattern: prefix + query + suffix, options: options) {
+      return wrapped
+    }
+    // ICU permits a line comment or a quoted literal to end at EOF. Close
+    // that lexical context explicitly before supplying the boundary suffix.
+    if let uncommented = try? NSRegularExpression(
+      pattern: prefix + query + "\n" + suffix, options: options)
+    {
+      return uncommented
+    }
+    return try NSRegularExpression(pattern: prefix + query + #"\E"# + suffix, options: options)
   }
 
   private func accepts(_ range: NSRange, in text: NSString) -> Bool {

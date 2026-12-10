@@ -19,7 +19,13 @@ final class TablePDFExportTests: XCTestCase {
       }
       tableMarkdown += "\n"
     }
-    let html = MarkdownRenderer().render(tableMarkdown + "After both tables.").body
+    let rawCells = String(repeating: "<td>12345678</td>", count: 32)
+    tableMarkdown += """
+      <div><section><table><tr>\(rawCells)<td><table><tr><td>RAWCELLEND</td></tr></table></td></tr></table></section></div>
+
+      After all tables.
+      """
+    let html = MarkdownRenderer().render(tableMarkdown).body
     let document = PreviewDocument.make(
       body: html, css: "", fontSize: 16, skin: .graphite, baseURL: nil)
     let complete = expectation(description: "Native WebKit generated PDF")
@@ -31,8 +37,11 @@ final class TablePDFExportTests: XCTestCase {
     await fulfillment(of: [complete], timeout: 45)
     if let exportError { throw exportError }
     let pdf = try XCTUnwrap(PDFDocument(url: output))
-    for marker in ["END-16", "END-64", "After both tables."] {
-      let selection = try XCTUnwrap(pdf.findString(marker).first, "Missing PDF text: \(marker)")
+    for marker in ["END-16", "END-64", "RAWCELLEND", "After all tables."] {
+      let selection = try XCTUnwrap(
+        pdf.findString(marker).first,
+        "Missing PDF text: \(marker). Page: \(String(describing: pdf.page(at: 0)?.bounds(for: .mediaBox))). Text: \(pdf.string ?? "")"
+      )
       let page = try XCTUnwrap(selection.pages.first)
       let bounds = selection.bounds(for: page)
       XCTAssertFalse(bounds.isEmpty)

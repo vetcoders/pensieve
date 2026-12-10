@@ -66,6 +66,42 @@ final class DocumentFindOptionsTests: XCTestCase {
     }
   }
 
+  func testWholeWordsAcceptsICUEndOfPatternCommentsAndQuotes() async {
+    let source = "cat cats cat# catted" as NSString
+    let options = DocumentFindOptions(wholeWords: true, useRegex: true)
+    for pattern in ["(?x)cat # explanation", #"\Qcat"#] {
+      let result = await options.regexMatches(in: source as String, query: pattern)
+      XCTAssertEqual(result.status, .ready)
+      XCTAssertEqual(
+        result.ranges, [NSRange(location: 0, length: 3), NSRange(location: 9, length: 3)])
+    }
+  }
+
+  @MainActor
+  func testQueuedRegexReplacementsAdvancePastInsertedMatches() async {
+    let surface = MarkdownEditorSurface(text: "cat cat", fontSize: 14)
+    let changed = expectation(description: "Both replacements applied")
+    changed.expectedFulfillmentCount = 2
+    surface.onTextChanged = { _ in changed.fulfill() }
+    surface.updateFind(query: "cat", visible: true, options: .init(useRegex: true))
+    surface.replaceCurrentFindMatch(query: "cat", replacement: "cats")
+    surface.replaceCurrentFindMatch(query: "cat", replacement: "cats")
+    await fulfillment(of: [changed], timeout: 3)
+    XCTAssertEqual(surface.textStorage.string, "cats cats")
+  }
+
+  @MainActor
+  func testNavigationAfterQueuedReplaceAllPreservesTheReplacement() async {
+    let surface = MarkdownEditorSurface(text: "cat cat", fontSize: 14)
+    let changed = expectation(description: "Replace All applied")
+    surface.onTextChanged = { _ in changed.fulfill() }
+    surface.updateFind(query: "cat", visible: true, options: .init(useRegex: true))
+    surface.replaceAllFindMatches(query: "cat", replacement: "dog")
+    surface.selectFindMatch(direction: .forward)
+    await fulfillment(of: [changed], timeout: 3)
+    XCTAssertEqual(surface.textStorage.string, "dog dog")
+  }
+
   func testExpiredRegexBudgetDiscardsAllRanges() async {
     let options = DocumentFindOptions(useRegex: true)
     let result = await options.regexMatches(in: "one two", query: "one", budget: .zero)
