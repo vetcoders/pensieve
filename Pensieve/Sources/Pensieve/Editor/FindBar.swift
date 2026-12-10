@@ -8,10 +8,11 @@ struct FindBar: View {
   // "3 of 12" while navigating, "12 found" before the first jump, "No results"
   // when the query matches nothing — shown inline in the bar's search area.
   private var findCountLabel: String {
-    if appState.findOptions.useRegex,
-      (try? appState.findOptions.expression(for: appState.findQuery)) == nil
-    {
-      return "Invalid pattern"
+    switch appState.windowModel.findStatus {
+    case .searching: return "Searching…"
+    case .invalidPattern: return "Invalid pattern"
+    case .timedOut: return "Search timed out"
+    case .ready: break
     }
     let total = appState.findMatchCount
     if total == 0 { return "No results" }
