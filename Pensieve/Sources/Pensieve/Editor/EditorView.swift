@@ -47,7 +47,8 @@ struct EditorView: View {
         isDirty: documentDirty,
         onDocumentChanged: controller.documentDidChange,
         onCloseFindBar: closeFindBar,
-        onFindStateChanged: { total, active in
+        onFindStateChanged: { total, active, status in
+          appState.windowModel.findStatus = status
           appState.findMatchCount = total
           appState.findActiveMatchIndex = active
         },
@@ -200,7 +201,7 @@ struct EditorRepresentable: NSViewRepresentable {
   let onCloseFindBar: @MainActor () -> Void
   // Defaults to a no-op so find-navigation tests that build the representable
   // directly need not wire the count callback they do not exercise.
-  var onFindStateChanged: @MainActor (Int, Int?) -> Void = { _, _ in }
+  var onFindStateChanged: @MainActor (Int, Int?, DocumentFindStatus) -> Void = { _, _, _ in }
   // Caret/selection sink for the status bar; no-op default for the same reason.
   var onSelectionChanged: @MainActor (Int, Int) -> Void = { _, _ in }
   var onAutocompleteErrorChanged: @MainActor (String?) -> Void = { _ in }
@@ -231,7 +232,8 @@ struct EditorRepresentable: NSViewRepresentable {
     isDirty: Binding<Bool>,
     onDocumentChanged: @escaping @MainActor () -> Void,
     onCloseFindBar: @escaping @MainActor () -> Void,
-    onFindStateChanged: @escaping @MainActor (Int, Int?) -> Void = { _, _ in },
+    onFindStateChanged: @escaping @MainActor (Int, Int?, DocumentFindStatus) -> Void = { _, _, _ in
+    },
     onSelectionChanged: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
     onAutocompleteErrorChanged: @escaping @MainActor (String?) -> Void = { _ in },
     onRewritePreviewChanged: @escaping @MainActor (AIRewritePreview?) -> Void = { _ in }
@@ -287,9 +289,9 @@ struct EditorRepresentable: NSViewRepresentable {
     surface.onCloseFindBar = {
       self.onCloseFindBar()
     }
-    surface.onFindStateChanged = { total, active in
+    surface.onFindStateChanged = { total, active, status in
       DispatchQueue.main.async {
-        self.onFindStateChanged(total, active)
+        self.onFindStateChanged(total, active, status)
       }
     }
     surface.onSelectionChanged = { caret, selectionLength in
@@ -513,7 +515,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
 
   var onTextChanged: ((String) -> Void)?
   var onCloseFindBar: (() -> Void)?
-  var onFindStateChanged: ((Int, Int?) -> Void)?
+  var onFindStateChanged: ((Int, Int?, DocumentFindStatus) -> Void)?
   /// Reports (caret UTF-16 offset, selection UTF-16 length) for the status bar.
   var onSelectionChanged: ((Int, Int) -> Void)?
   var onAutocompleteErrorChanged: ((String?) -> Void)?
@@ -561,6 +563,10 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   private var inkUnderFindWashes: [(range: NSRange, color: NSColor?)] = []
   private var findMatches: [NSRange] = []
   private var findMatchesNeedRefresh = true
+  private var regexSearch: Task<Void, Never>?
+  private var pendingFindActions: [(MarkdownEditorSurface) -> Void] = []
+  private var findStatus: DocumentFindStatus = .ready
+  private var lastNotifiedFindStatus: DocumentFindStatus?
   private var activeFindMatchIndex: Int?
   private var isFindBarVisible = false
   private var hasNotifiedFindState = false
@@ -712,6 +718,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
       // claim the model is in sync with characters that are no longer there.
       self?.syncedTextObject = nil
       self?.findMatchesNeedRefresh = true
+      self?.cancelRegexSearch()
     }
     // The gutter no longer counts its row numbers off the enumeration (which is
     // what forced every repaint to lay out the whole document); it starts at the
@@ -1706,7 +1713,15 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     textStorage.endEditing()
   }
 
+  private func cancelRegexSearch() {
+    regexSearch?.cancel()
+    regexSearch = nil
+    pendingFindActions.removeAll()
+  }
+
   func clearFindHighlights() {
+    cancelRegexSearch()
+    findStatus = .ready
     removeFindHighlights()
     findMatches = []
     findMatchesNeedRefresh = true
@@ -1716,8 +1731,12 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
 
   func selectFindMatch(direction: FindDirection) {
     guard !findQuery.isEmpty else { return }
-    if findMatches.isEmpty || findMatchesNeedRefresh {
+    if findMatchesNeedRefresh {
       refreshFindMatches()
+    }
+    if regexSearch != nil {
+      pendingFindActions.append { $0.selectFindMatch(direction: direction) }
+      return
     }
     guard !findMatches.isEmpty else { return }
 
@@ -1752,6 +1771,12 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
 
   func replaceCurrentFindMatch(query: String, replacement: String) {
     updateFind(query: query, visible: true, options: findOptions)
+    if regexSearch != nil {
+      pendingFindActions.append {
+        $0.replaceCurrentFindMatch(query: query, replacement: replacement)
+      }
+      return
+    }
     if activeFindMatchIndex == nil {
       selectFindMatch(direction: .forward)
     }
@@ -1765,14 +1790,19 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     textStorage.replaceCharacters(in: range, with: replacement)
     textContentStorage.refreshHighlighting()
     textView.setSelectedRange(
-      NSRange(location: range.location, length: (replacement as NSString).length))
+      NSRange(location: range.location + (replacement as NSString).length, length: 0))
     textView.didChangeText()
+    self.activeFindMatchIndex = nil
     refreshFindMatches()
     selectFindMatch(direction: .forward)
   }
 
   func replaceAllFindMatches(query: String, replacement: String) {
     updateFind(query: query, visible: true, options: findOptions)
+    if regexSearch != nil {
+      pendingFindActions.append { $0.replaceAllFindMatches(query: query, replacement: replacement) }
+      return
+    }
     guard !findMatches.isEmpty else { return }
 
     let fullRange = NSRange(location: 0, length: (textStorage.string as NSString).length)
@@ -1798,19 +1828,49 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     guard range.length > 0, NSMaxRange(range) <= (textStorage.string as NSString).length else {
       return ""
     }
-    return (textStorage.string as NSString).substring(with: range)
+    let selection = (textStorage.string as NSString).substring(with: range)
+    return findOptions.useRegex ? NSRegularExpression.escapedPattern(for: selection) : selection
   }
 
   private func refreshFindMatches() {
+    cancelRegexSearch()
     removeFindHighlights()
     findMatchesNeedRefresh = false
+    findStatus = .ready
     guard !findQuery.isEmpty else {
       findMatches = []
       activeFindMatchIndex = nil
       return
     }
 
-    findMatches = findOptions.matches(in: textStorage.string as NSString, query: findQuery)
+    if findOptions.useRegex {
+      findMatches = []
+      activeFindMatchIndex = nil
+      findStatus = .searching
+      let snapshot = textStorage.string
+      let options = findOptions
+      let query = findQuery
+      regexSearch = Task { [weak self] in
+        let result = await options.regexMatches(in: snapshot, query: query)
+        guard !Task.isCancelled, let self else { return }
+        self.regexSearch = nil
+        self.findStatus = result.status
+        self.publishFindMatches(result.ranges)
+        let actions = self.pendingFindActions
+        self.pendingFindActions.removeAll()
+        if result.status == .ready {
+          for action in actions { action(self) }
+        }
+      }
+      notifyFindStateChanged()
+      return
+    }
+    publishFindMatches(
+      findOptions.literalMatches(in: textStorage.string as NSString, query: findQuery))
+  }
+
+  private func publishFindMatches(_ ranges: [NSRange]) {
+    findMatches = ranges
     if let activeFindMatchIndex, !findMatches.indices.contains(activeFindMatchIndex) {
       self.activeFindMatchIndex = nil
     }
@@ -1974,13 +2034,15 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   private func notifyFindStateChanged() {
     if hasNotifiedFindState,
       lastNotifiedFindCount == findMatches.count,
-      lastNotifiedFindActiveIndex == activeFindMatchIndex
+      lastNotifiedFindActiveIndex == activeFindMatchIndex,
+      lastNotifiedFindStatus == findStatus
     {
       return
     }
     hasNotifiedFindState = true
     lastNotifiedFindCount = findMatches.count
     lastNotifiedFindActiveIndex = activeFindMatchIndex
-    onFindStateChanged?(findMatches.count, activeFindMatchIndex)
+    lastNotifiedFindStatus = findStatus
+    onFindStateChanged?(findMatches.count, activeFindMatchIndex, findStatus)
   }
 }
