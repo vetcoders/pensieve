@@ -26,7 +26,7 @@ messages over a private bundled NSXPC connection. The app does not open model fi
   hotwords. Whisper DTW output is carried through when the checkpoint provides word timings.
 
 The process and cancellation terminology follows the shared runtime direction in x9bus PR 145.
-Pensieve resolves and downloads models inside XPC; x9bus passes a resolved model directory to
+Pensieve resolves and downloads models inside XPC. x9bus passes a resolved model directory to
 its worker. Pensieve also uses a single resident model rather than independent audio and text
 Metal streams.
 

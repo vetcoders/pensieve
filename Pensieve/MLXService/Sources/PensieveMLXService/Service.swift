@@ -71,7 +71,8 @@ actor ServiceScheduler {
       if reapWhenIdle { exit(0) }
       idle?.cancel()
       idle = Task {
-        do { try await Task.sleep(for: .seconds(300)) } catch { return }
+        // The default sleep tolerance can extend a five-minute timer.
+        do { try await Task.sleep(for: .seconds(300), tolerance: .zero) } catch { return }
         guard running == nil, pending.isEmpty else { return }
         exit(0)
       }
