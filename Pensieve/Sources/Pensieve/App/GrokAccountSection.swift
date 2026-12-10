@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Settings ▸ AI: the Grok (xAI) account Ask can use. Everything shown is
-/// either read from the codescribe FFI — signed in, status copy, where Ask is
+/// either read from the native account runtime — signed in, status copy, where Ask is
 /// routed — or is the in-flight device-code attempt. Pensieve persists none of
 /// it.
 struct GrokAccountSection: View {

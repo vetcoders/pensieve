@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Synchronization
 import XCTest
 
@@ -44,7 +43,7 @@ final class AskSubmissionTests: XCTestCase {
   private func makeHost() -> WorkspaceToolHost {
     WorkspaceToolHost(
       search: { _, _ in #"{"matches":[]}"# }, containsPath: { _ in false },
-      readFile: { _ in throw CsError.Agent(msg: "no files in this fixture") })
+      readFile: { _ in throw AskAgentError.failure(msg: "no files in this fixture") })
   }
 
   func testEmptyQuestionAndUnreadyProviderDoNotStartTheAgent() {
@@ -98,8 +97,8 @@ private final class ImmediateAskAgent: AskAgentStreaming, @unchecked Sendable {
   ) -> Bool { false }
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost, provider: CsDocumentProvider?,
-    listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting, provider: AskProviderConfiguration?,
+    listener: AskAgentListening
   ) async throws
     -> String
   {

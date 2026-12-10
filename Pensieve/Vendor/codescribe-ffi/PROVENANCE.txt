@@ -1,7 +1,0 @@
-codescribe-root=/Users/maciejgad/vc-workspace/vetcoders/codescribe
-codescribe-head=be9a1de987b136654be95dcfe283e4bd7c4d53d5
-codescribe-describe=v0.16.0-62-gbe9a1de98
-ffi-profile=release
-dylib-sha256=845e239608729314919334d7a57933b65e336a81f28b52361615e2a9b3a86325
-built-at=2026-10-09T18:33:19Z
-host=div0

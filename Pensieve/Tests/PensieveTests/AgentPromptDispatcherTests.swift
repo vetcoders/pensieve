@@ -349,7 +349,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: TranscriptionService(cadenceCommitNanoseconds: 0),
       agentPromptLauncher: launcher
     )
     let emptyDraft = DispatchIntent(
@@ -371,7 +370,7 @@ final class AgentPromptDispatcherTests: XCTestCase {
   }
 
   @MainActor
-  func testConfirmDispatchReturnsSuccessOutcomeAndUpdatesStatus() async {
+  func testConfirmDispatchReturnsSuccessOutcome() async {
     let documentURL = URL(fileURLWithPath: "/tmp/pensieve-dispatch-note.md").standardizedFileURL
     let rootURL = URL(fileURLWithPath: "/tmp/pensieve-dispatch-root", isDirectory: true)
       .standardizedFileURL
@@ -381,7 +380,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       document: DocumentRef(id: documentURL),
       text: "# Plan",
       isDirty: false)
-    let service = TranscriptionService(cadenceCommitNanoseconds: 0)
     let launcher = RecordingAgentPromptLauncher(
       result: AgentDispatchMetadata(
         runID: "work-260615-success",
@@ -398,7 +396,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: service,
       agentPromptLauncher: launcher
     )
 
@@ -422,9 +419,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
     XCTAssertEqual(statusLine, expectedStatusLine)
     XCTAssertNil(appState.lastError)
     XCTAssertEqual(
-      service.dispatchStatus,
-      "\(expectedStatusLine) · run: work-260615-success")
-    XCTAssertEqual(
       launcher.requests(),
       [
         RecordingAgentPromptLauncher.Request(
@@ -447,7 +441,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       document: DocumentRef(id: documentURL),
       text: "# Plan",
       isDirty: false)
-    let service = TranscriptionService(cadenceCommitNanoseconds: 0)
     let launcher = RecordingAgentPromptLauncher(
       result: AgentDispatchMetadata(
         runID: "work-260810-unconfirmed",
@@ -462,7 +455,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: service,
       agentPromptLauncher: launcher
     )
 
@@ -487,9 +479,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       "Accepted pensieve-dispatch-unconfirmed.md → workflow (codex) in "
         + "pensieve-dispatch-root; worker launch unconfirmed")
     XCTAssertNil(appState.lastError)
-    XCTAssertEqual(
-      service.dispatchStatus,
-      "\(statusLine) · run: work-260810-unconfirmed")
   }
 
   @MainActor
@@ -502,7 +491,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       document: DocumentRef(id: documentURL),
       text: "# Plan",
       isDirty: false)
-    let service = TranscriptionService(cadenceCommitNanoseconds: 0)
     let launcher = RecordingAgentPromptLauncher(
       result: AgentDispatchMetadata(
         runID: "work-260615-failed",
@@ -516,7 +504,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: service,
       agentPromptLauncher: launcher
     )
 
@@ -544,7 +531,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
         reportPath: "/tmp/reports/failed.md",
         observeAgent: "codex"))
     XCTAssertEqual(appState.lastError, "Dispatch failed (exit 2): failed receipt")
-    XCTAssertEqual(service.dispatchStatus, "Dispatch failed (exit 2): failed receipt")
     XCTAssertEqual(launcher.requests().map(\.payload), [.file(documentURL.path)])
   }
 
@@ -558,7 +544,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: TranscriptionService(cadenceCommitNanoseconds: 0),
       agentPromptLauncher: launcher
     )
 
@@ -583,7 +568,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       document: DocumentRef(id: documentURL),
       text: "# Plan",
       isDirty: false)
-    let service = TranscriptionService(cadenceCommitNanoseconds: 0)
     let launcher = RecordingAgentPromptLauncher(
       result: AgentDispatchMetadata(
         runID: "work-current-doc",
@@ -597,7 +581,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: service,
       agentPromptLauncher: launcher,
       agentWorkspaceRoot: workspaceRoot
     )
@@ -641,7 +624,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
     let appState = AppState()
     appState.documentSession.createUntitled(title: "Scratch.md")
     appState.documentSession.text = "ship the plan"
-    let service = TranscriptionService(cadenceCommitNanoseconds: 0)
     let launcher = RecordingAgentPromptLauncher(
       result: AgentDispatchMetadata(
         runID: "work-untitled-doc",
@@ -655,7 +637,6 @@ final class AgentPromptDispatcherTests: XCTestCase {
       appState: appState,
       folderManager: .shared,
       documentStore: .shared,
-      transcriptionService: service,
       agentPromptLauncher: launcher,
       agentWorkspaceRoot: workspaceRoot
     )
@@ -696,6 +677,7 @@ private final class RecordingAgentPromptLauncher: AgentPromptLaunching, Sendable
     let agents: [String]
     let payload: AgentDispatchPayload
     let workingDirectoryURL: URL
+    var options = AgentDispatchOptions()
   }
 
   private struct State: Sendable {
@@ -719,7 +701,8 @@ private final class RecordingAgentPromptLauncher: AgentPromptLaunching, Sendable
     workflow: String,
     agents: [String],
     payload: AgentDispatchPayload,
-    workingDirectoryURL: URL
+    workingDirectoryURL: URL,
+    options: AgentDispatchOptions
   ) throws -> AgentDispatchMetadata {
     state.withLock { state in
       state.recordedRequests.append(
@@ -727,7 +710,7 @@ private final class RecordingAgentPromptLauncher: AgentPromptLaunching, Sendable
           workflow: workflow,
           agents: agents,
           payload: payload,
-          workingDirectoryURL: workingDirectoryURL.standardizedFileURL))
+          workingDirectoryURL: workingDirectoryURL.standardizedFileURL, options: options))
     }
     return result
   }

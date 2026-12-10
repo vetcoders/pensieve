@@ -188,12 +188,13 @@ final class FolderManager {
   /// ownership of the activity display (it bumped the generation before cancelling this
   /// task), and when there is nothing to clear. This is the ONLY clear point for the
   /// background path, so every early `return` in the build task tears the spinner down.
-  private func finishOpenFlow(generation: UInt64, into appState: AppState) {
+  private func finishOpenFlow(generation: UInt64, into appState: AppState?) {
     guard generation == openFlowGeneration else { return }
+    workspaceBuildTask = nil
     // A completed value-returning task still owns its full scan result.
     // Only this generation may release the current cancellation handle.
     workspaceValidationTask = nil
-    guard appState.workspaceActivity != nil else { return }
+    guard let appState, appState.workspaceActivity != nil else { return }
     setOpenActivity(nil, into: appState)
   }
 
@@ -627,6 +628,18 @@ final class FolderManager {
 
     openResolvedWorkspaceInBackground(
       rootURLs: restored.rootURLs, fileURLs: restored.fileURLs, into: appState)
+  }
+
+  /// Rebuilds the persisted workspace for a mid-session launcher or new tab ONLY
+  /// when `appState` does not already hold (or build) a workspace tree. All tabs
+  /// in a running process share one `WorkspaceStore`, so an unconditional restore
+  /// on every `⌘T` / Dock reopen would cancel an in-flight build or re-walk a
+  /// workspace tree that is already live and watched.
+  func restoreLastFolderInBackgroundIfNeeded(into appState: AppState) {
+    if workspaceBuildTask != nil || !appState.workspaceTree.isEmpty {
+      return
+    }
+    restoreLastFolderInBackground(into: appState)
   }
 
   func waitForPendingWorkspaceBuild() async {
@@ -1431,6 +1444,7 @@ final class FolderManager {
   ///   Only `removeRoot`'s last-root path does this.
   func closeWorkspace(into appState: AppState, deferringIndexMaintenance: Bool = false) {
     workspaceBuildTask?.cancel()
+    workspaceBuildTask = nil
     workspaceValidationTask?.cancel()
     workspaceValidationTask = nil
     // Take ownership of the activity display so the cancelled build's terminal clear
@@ -1487,6 +1501,7 @@ final class FolderManager {
   ) {
     let rootURLs = uniqueRoots(requestedRootURLs)
     workspaceBuildTask?.cancel()
+    workspaceBuildTask = nil
     workspaceValidationTask?.cancel()
     workspaceValidationTask = nil
     openFlowGeneration &+= 1
@@ -1674,7 +1689,8 @@ final class FolderManager {
       lastWorkspaceSignature = persistedSignature
       if persistPresentationCache {
         do {
-          try cacheStore.writeWorkspaceScans(scans, for: identity)
+          // This gate runs on the main actor; a large tree's cache comes from the off-main writers.
+          try cacheStore.writeWorkspaceScansWithinLaunchBudget(scans, for: identity)
         } catch {
           // The manifest/index verdict remains valid even if this optional acceleration artifact
           // cannot be written. Keep the correct no-reindex result and retry migration next launch.
@@ -1695,6 +1711,7 @@ final class FolderManager {
   ) {
     let rootURLs = uniqueRoots(requestedRootURLs)
     workspaceBuildTask?.cancel()
+    workspaceBuildTask = nil
     workspaceValidationTask?.cancel()
     workspaceValidationTask = nil
     openFlowGeneration &+= 1
@@ -1766,15 +1783,44 @@ final class FolderManager {
       probe: workspaceValidationProbe
     )
     workspaceValidationTask = validationTask
+    // A presentation cache too large for the synchronous restore above decodes off the main actor
+    // while the walk runs. Started here, published by the build task below, never after it.
+    let deferredPresentation =
+      hasStalePresentation
+      ? nil : startDeferredPresentationDecode(rootURLs: rootURLs, into: appState)
 
     workspaceBuildTask = Task { [weak self, weak appState] in
-      guard let self, let appState else { return }
+      guard let self else { return }
       // EVERY exit from this task — cancellation guard, workspace mismatch, or the
       // normal tail — must tear the `.opening`/`.indexing` presentation down, unless a
       // newer open flow already owns the display. A bare `return` here used to leave
       // the "Opening Workspace" spinner on screen forever (e.g. an ad-hoc file opened
       // mid-walk fails the workspace match; `applyRefresh` cancels the build outright).
       defer { self.finishOpenFlow(generation: generation, into: appState) }
+      guard let appState else { return }
+      var expectedOpenFilePaths = expectedOpenFilePaths
+      if let deferredPresentation {
+        let cachedScans = await withTaskCancellationHandler {
+          await deferredPresentation.value
+        } onCancel: {
+          deferredPresentation.cancel()
+        }
+        // Published from inside this task, before the validation await, so the fresh walk always
+        // lands after it and the guards below keep one owner. The publish retires open files the
+        // cached tree owns, exactly as the fresh publish would; the expected list is re-baselined
+        // so those guards still catch only changes made outside this flow.
+        if let cachedScans, !Task.isCancelled, generation == self.openFlowGeneration,
+          self.buildStillOwnsWorkspace(
+            rootPaths: expectedRootPaths,
+            openFilePaths: expectedOpenFilePaths,
+            in: appState
+          ),
+          self.publishDeferredPresentation(
+            cachedScans, rootURLs: rootURLs, selection: selection, into: appState)
+        {
+          expectedOpenFilePaths = appState.openFiles.map { $0.url.standardizedFileURL.path }
+        }
+      }
       let validation: WorkspaceValidationResult
       do {
         validation = try await withTaskCancellationHandler {
@@ -1791,7 +1837,7 @@ final class FolderManager {
       }
 
       guard !Task.isCancelled, generation == self.openFlowGeneration,
-        self.matchesCurrentWorkspace(
+        self.buildStillOwnsWorkspace(
           rootPaths: expectedRootPaths,
           openFilePaths: expectedOpenFilePaths,
           in: appState
@@ -1812,7 +1858,7 @@ final class FolderManager {
       // Open the index OFF the main thread (coalesced — subsequent DB consumers reuse this pool).
       await self.indexDatabase.openInBackground(into: appState)
       guard !Task.isCancelled, generation == self.openFlowGeneration,
-        self.matchesCurrentWorkspace(
+        self.buildStillOwnsWorkspace(
           rootPaths: expectedRootPaths,
           openFilePaths: expectedOpenFilePaths,
           in: appState
@@ -1840,7 +1886,7 @@ final class FolderManager {
       let indexedCount = await self.indexDatabase.indexedDocumentCountInBackground(
         forRootPaths: roots.map { $0.standardizedFileURL.path }, appState: appState)
       guard !Task.isCancelled, generation == self.openFlowGeneration,
-        self.matchesCurrentWorkspace(
+        self.buildStillOwnsWorkspace(
           rootPaths: expectedRootPaths,
           openFilePaths: expectedOpenFilePaths,
           in: appState
@@ -2023,17 +2069,12 @@ final class FolderManager {
     into appState: AppState
   ) -> Bool {
     guard !rootURLs.isEmpty else { return false }
-    let standardizedRoots = rootURLs.map(\.standardizedFileURL).sorted { $0.path < $1.path }
-    let identity = WorkspaceIdentity.make(
-      roots: standardizedRoots,
-      bookmarkData: appState.bookmarkData ?? bookmarkStore.bookmarkData
-    )
-    guard let scans = try? cacheStore.readWorkspaceScans(for: identity) else {
+    let identity = presentationCacheIdentity(rootURLs: rootURLs, into: appState)
+    guard let scans = try? cacheStore.readWorkspaceScans(for: identity),
+      Self.cachedScans(scans, coverExactly: rootURLs)
+    else {
       return false
     }
-    let cachedRoots = scans.compactMap { $0.rootNode.url?.standardizedFileURL }
-      .sorted { $0.path < $1.path }
-    guard cachedRoots == standardizedRoots else { return false }
 
     applyWorkspaceScans(scans, into: appState)
     lastWorkspaceSignature = cacheStore.readSearchSignature(for: identity)
@@ -2041,6 +2082,65 @@ final class FolderManager {
     DebugTrace.log(
       "presentation cache restored roots=\(rootURLs.count) documents=\(appState.documents.count)")
     return true
+  }
+
+  /// The large-cache sibling of `restoreCachedWorkspace`: starts decoding a presentation cache that
+  /// exceeds the synchronous launch budget on a detached task. Only one `stat` runs here. The
+  /// background build task publishes the result through `publishDeferredPresentation`.
+  private func startDeferredPresentationDecode(
+    rootURLs: [URL], into appState: AppState
+  ) -> Task<[WorkspaceScan]?, Never>? {
+    guard !rootURLs.isEmpty else { return nil }
+    let identity = presentationCacheIdentity(rootURLs: rootURLs, into: appState)
+    let cacheStore = cacheStore
+    guard cacheStore.hasDeferredWorkspaceScans(for: identity) else { return nil }
+    return Task.detached(priority: .userInitiated) {
+      do {
+        return try cacheStore.readDeferredWorkspaceScans(for: identity)
+      } catch {
+        NSLog("%@", "Deferred presentation cache read failed: \(error)")
+        return nil
+      }
+    }
+  }
+
+  /// Publishes a deferred-decoded tree while the validation walk is still running. Unlike the
+  /// synchronous restore, this does not touch the `.md` search baseline: by now the validation job
+  /// owns that decision. A spinner that is still `.opening` gives way, as it does on the
+  /// synchronous cache path.
+  private func publishDeferredPresentation(
+    _ scans: [WorkspaceScan],
+    rootURLs: [URL],
+    selection: WorkspaceSelectionContext,
+    into appState: AppState
+  ) -> Bool {
+    guard Self.cachedScans(scans, coverExactly: rootURLs) else { return false }
+    applyWorkspaceScans(scans, into: appState)
+    selectRestoredDocument(selection, into: appState)
+    if appState.workspaceActivity?.kind == .opening {
+      setOpenActivity(nil, into: appState)
+    }
+    DebugTrace.log(
+      "presentation cache restored deferred roots=\(rootURLs.count) documents=\(appState.documents.count)"
+    )
+    return true
+  }
+
+  private func presentationCacheIdentity(
+    rootURLs: [URL], into appState: AppState
+  ) -> WorkspaceIdentity {
+    WorkspaceIdentity.make(
+      roots: rootURLs.map(\.standardizedFileURL).sorted { $0.path < $1.path },
+      bookmarkData: appState.bookmarkData ?? bookmarkStore.bookmarkData
+    )
+  }
+
+  /// A cache is only ever presented for the exact root set it was written for.
+  private static func cachedScans(_ scans: [WorkspaceScan], coverExactly rootURLs: [URL]) -> Bool {
+    let requested = rootURLs.map(\.standardizedFileURL).sorted { $0.path < $1.path }
+    let cached = scans.compactMap { $0.rootNode.url?.standardizedFileURL }
+      .sorted { $0.path < $1.path }
+    return cached == requested
   }
 
   /// Applies only the search side of a freshness snapshot. Presentation is independently
@@ -2188,14 +2288,20 @@ final class FolderManager {
     entries.reserveCapacity(documents.count)
     for document in documents {
       guard !Task.isCancelled else { return nil }
-      guard
-        let values = try? document.url.resourceValues(forKeys: [
-          .contentModificationDateKey, .fileSizeKey,
-        ])
-      else { return nil }
-      let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
-      let size = values.fileSize ?? 0
-      entries[document.url.standardizedFileURL.path] = FileSignature(mtime: mtime, size: size)
+      let fileSignature: (path: String, sig: FileSignature)? = autoreleasepool {
+        var url = document.url.standardizedFileURL
+        defer { url.removeAllCachedResourceValues() }
+        guard
+          let values = try? url.resourceValues(forKeys: [
+            .contentModificationDateKey, .fileSizeKey,
+          ])
+        else { return nil }
+        let mtime = values.contentModificationDate?.timeIntervalSince1970 ?? 0
+        let size = values.fileSize ?? 0
+        return (url.path, FileSignature(mtime: mtime, size: size))
+      }
+      guard let fileSignature else { return nil }
+      entries[fileSignature.path] = fileSignature.sig
     }
     return WorkspaceSignature(entries: entries)
   }
@@ -2607,6 +2713,25 @@ final class FolderManager {
       && appState.openFiles.map { $0.url.standardizedFileURL.path } == openFilePaths
   }
 
+  /// The in-flight build's own ownership check. Unlike `matchesCurrentWorkspace`
+  /// it tolerates files ADDED to the working set while the walk runs: an ad-hoc
+  /// file the user (or a document window loading its own document) opened
+  /// mid-walk does not change which roots are being built, and abandoning the
+  /// build for it left the sidebar empty for the rest of the process — the walk
+  /// of a large workspace takes long enough that this was the common case, and
+  /// nothing ever started another one. A file that LEFT the set, or any change
+  /// to the roots, still means the workspace is no longer the one this build was
+  /// started for.
+  private func buildStillOwnsWorkspace(
+    rootPaths: [String], openFilePaths: [String], in appState: AppState
+  ) -> Bool {
+    guard appState.workspaceRoots.map({ $0.url.standardizedFileURL.path }) == rootPaths else {
+      return false
+    }
+    let current = Set(appState.openFiles.map { $0.url.standardizedFileURL.path })
+    return openFilePaths.allSatisfy(current.contains)
+  }
+
   private func persistExcludedPaths(_ excluded: Set<String>, into appState: AppState) {
     appState.excludedWorkspacePaths = excluded
     do {
@@ -2706,6 +2831,7 @@ private enum WorkspaceDefaults {
     "dist",
     "DerivedData",
     "target",
+    "worktrees",
   ]
 }
 
@@ -2914,11 +3040,31 @@ enum WorkspaceScanner {
   ) throws -> [WorkspaceScan] {
     var scans: [WorkspaceScan] = []
     scans.reserveCapacity(rootURLs.count)
+    var uniqueRootURLs: [URL] = []
+    uniqueRootURLs.reserveCapacity(rootURLs.count)
     var scannedRoots: Set<String> = []
     for rootURL in rootURLs {
-      try cancellationCheck()
       guard scannedRoots.insert(BookmarkStore.rootIdentityPath(rootURL)).inserted else { continue }
-      let rootExclusions = WorkspaceExclusion.relativePaths(for: rootURL, from: exclusions)
+      uniqueRootURLs.append(rootURL)
+    }
+    let standardizedRoots = uniqueRootURLs.map(\.standardizedFileURL)
+    for (index, rootURL) in uniqueRootURLs.enumerated() {
+      try cancellationCheck()
+      let stdRoot = standardizedRoots[index]
+      var rootExclusions = WorkspaceExclusion.relativePaths(for: rootURL, from: exclusions)
+      // When a workspace contains nested roots (e.g. ~/.vibecrafted and
+      // ~/.vibecrafted/artifacts), the child root owns its subtree and walks it
+      // once as its own root scan; exclude that subtree from the ancestor root's
+      // traversal so files are never walked, listed, or indexed twice.
+      for (otherIndex, otherStdRoot) in standardizedRoots.enumerated()
+      where otherIndex != index && otherStdRoot.path != stdRoot.path
+        && contains(otherStdRoot, in: stdRoot)
+      {
+        let nestedRelPath = relativePath(for: otherStdRoot, root: stdRoot)
+        if !nestedRelPath.isEmpty {
+          rootExclusions.insert(nestedRelPath)
+        }
+      }
       scans.append(
         try scan(
           folder: rootURL,
@@ -3143,8 +3289,9 @@ enum WorkspaceScanner {
   )
     -> WorkspaceDirectoryEntry?
   {
-    let standardizedURL = url.standardizedFileURL
+    var standardizedURL = url.standardizedFileURL
     guard contains(standardizedURL, in: root) else { return nil }
+    defer { standardizedURL.removeAllCachedResourceValues() }
 
     // Classify the link itself before asking Foundation whether its target is a directory/file.
     // Symlinked folders/files are excluded wholesale: no external targets, no self-cycle edges.
@@ -3171,8 +3318,9 @@ enum WorkspaceScanner {
       return nil
     }
 
+    let cleanURL = URL(fileURLWithPath: standardizedURL.path, isDirectory: isDirectory)
     return WorkspaceDirectoryEntry(
-      url: standardizedURL,
+      url: cleanURL,
       relativePath: relativePath,
       isDirectory: isDirectory,
       isRegularFile: isRegularFile

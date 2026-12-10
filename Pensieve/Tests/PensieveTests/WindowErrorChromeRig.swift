@@ -74,7 +74,6 @@ final class WindowErrorChromeRig {
         .defaultAppStorage(defaults)
         .environment(appState)
         .environmentObject(controller)
-        .environmentObject(controller.transcriptionService)
         .environmentObject(themeManager)))
     window.contentView = hosting
 

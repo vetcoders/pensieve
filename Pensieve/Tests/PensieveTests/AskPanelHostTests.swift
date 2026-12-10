@@ -64,7 +64,8 @@ final class AskPanelHostTests: XCTestCase {
     first.settle()
     let thread = fixture.controller.threads.thread(for: fixture.controller.activeThreadID)
     thread.draft = "Keep this draft when switching documents"
-    thread.appendDictation("One conversation")
+    thread.restore(
+      turns: [AskTurn(role: .dictation, text: "One conversation")], draft: thread.draft)
     let second = WindowErrorChromeRig(
       defaults: defaults, askSession: fixture.controller, commandSurface: context)
     defer { second.tearDown() }

@@ -3,7 +3,7 @@
 <!-- Per-repo, agent-agnostic instructions. Edit below this line. -->
 
 Native macOS markdown editor. Swift 6 / SwiftPM, AppKit + SwiftUI, GRDB for the
-search index, a vendored Rust FFI dylib (`qube-ffi`) for the Vista bridge.
+search index and native Swift runtimes for account sign-in and Ask.
 
 ## Before you change anything
 
@@ -64,7 +64,7 @@ workspaces, files, drafts, recents, and window state. Use
 and `-clean` companions for the same experiment, or `make ui-smoke` for an
 automated ephemeral run. Each independent scenario owns a unique,
 manifest-scoped runtime identity, verifies trusted build provenance and exact
-executable/FFI payloads before launch, and fails closed rather than touching
+executable payload before launch, and fails closed rather than touching
 `io.vetcoders.pensieve` or production state. Historical or dirty-source runs
 are explicitly labelled and are not release evidence. Low-level identity,
 cleanup, compatibility and evidence rules live only in the canonical
@@ -107,9 +107,11 @@ finding, add it there with a reason — do not sprinkle inline ignores.
 ## Release
 
 ```bash
-make release            # signed + notarized .app + .dmg (Developer ID)
-make release-appstore   # sandbox-signed .app + .pkg (Mac App Store)
-make install-app        # local install into /Applications
+make release-prepare VERSION=patch  # bump VERSION + sync docs/index.html + close CHANGELOG.md
+make release                        # local signed + notarized .app + .dmg (publishes nothing)
+make publish                        # stamp docs/index.html + GitHub Release (--latest) + internal shelf
+make release-appstore               # sandbox-signed .app + .pkg (Mac App Store)
+make install-app                    # local install into /Applications
 ```
 
 Both release lanes are gated by `make gates`. The App Store lane has its own
@@ -172,11 +174,10 @@ and never let a test reach a real keychain — `scripts/test-build-keychain.sh`
 shims `security` and `launchctl` on `PATH` and asserts the absence of that call
 in the sessions that could pop a panel.
 
-**The download page's checksum is stamped, not typed.** A lane that produces a
-notarized DMG (`make release`, `make release-clean`, `make notarize`) rewrites
+**The download page's checksum is stamped, not typed.** The publishing lane (`make publish`, `scripts/build-release.sh --publish` / `--publish-only`) rewrites
 the single `class="sha"` slot in `docs/index.html` with the SHA-256 of the DMG
-it just built, then verifies it — so commit `docs/index.html` together with the
-release. Local lanes (`make release-local`, also with `NOTARIZE=true`,
+it just built or verified, then verifies it — so commit `docs/index.html` together with the
+release. Local lanes (`make release`, `make release-clean`, `make notarize`, `make release-local`, also with `NOTARIZE=true`,
 `make release-appstore`, any `--no-notarize` or `--no-publish` run) never touch
 or gate on the page, never create a GitHub release and never copy to the
 internal shelf: the repo deliberately
@@ -201,12 +202,14 @@ run instead of being silently overwritten.
 
 **The notarized lane publishes that DMG to GitHub Releases.** After the checksum is stamped, `publish_notarized_github_release` uploads the stapled DMG, the stable `Pensieve.dmg` alias, and `SHA256SUMS.txt` to tag `v<version>+<commit>` and marks that release latest. That is what `releases/latest/download/Pensieve.dmg` resolves to. The upload refuses a DMG whose staple does not validate, then checks the uploaded `Pensieve.dmg` digest against the stamp. Local lanes and the App Store lane do not call it. The internal shelf copy is not this publish: a shelf root that exists but cannot be written is a warning, and the script continues.
 
+**A reused DMG is opened before it is published.** `--publish-only`, and `--publish` when it finds a valid app and DMG in `dist/` and selects reuse on its own, do not rebuild the DMG. Its file name carries the version and commit, and its signature and staple prove it was notarized, but neither proves which build is inside: a notarized DMG from another build, copied or renamed to that path, would pass both. `verify_reused_dmg_contents` therefore attaches the image read-only at a temporary mount point and runs the same provenance verifier on the app inside it that every other lane runs on `dist/Pensieve.app`, before the alias is written, the page stamped or anything uploaded. An encrypted image is refused before attach so no passphrase prompt can appear, a `Pensieve.app` that is a symlink is refused, and a mount that cannot be detached fails the run. A refusal here means the DMG is not this commit's build: rebuild it with `make notarize` or `make release-clean`, which do not take the reuse path.
+
 `scripts/lib/landing-page.sh` is a release runtime input like every other
 release helper, so a release refuses to run with uncommitted edits to it and
 seals it into the provenance digest. The release enumerates its helpers by hand
 in several places — the snapshot archive in `scripts/build-release.sh`, the
 digest and status lists in `scripts/lib/build-provenance.sh`, and the
-dirty-input status list in `scripts/lib/isolated-app.sh` — and a helper added to
+release status lists shared with the smoke harness — and a helper added to
 some of them but not all breaks a release lane rather than failing a test. A
 helper is therefore added to EVERY such list at once;
 `scripts/test-landing-page.sh` checks that structurally, by requiring any

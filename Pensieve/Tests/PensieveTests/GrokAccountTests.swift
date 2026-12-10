@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Foundation
 import Synchronization
 import XCTest
@@ -19,23 +18,23 @@ final class GrokAccountTests: XCTestCase {
     XCTAssertEqual(AskReadiness.chipLabel(for: .grok(accountAuthorized: false)), "Grok: sign in")
   }
 
-  func testAskProviderFollowsTheAssistiveLaneAndTheFFIAccount() {
+  func testAskProviderFollowsTheSelectedProviderAndAccountState() {
     let authorizedOnGrok = GrokAccountSnapshot(
-      providers: [Self.grokRow(signedIn: true)], assistiveLane: Self.lane("xai-responses"))
+      providers: [Self.grokRow(signedIn: true)], assistiveProviderID: "xai-responses")
     XCTAssertEqual(
       authorizedOnGrok.askProvider(apiKey: ""), .grok(accountAuthorized: true),
       "an empty API key field must not matter once Ask is routed to Grok")
     XCTAssertTrue(AskReadiness.isReady(authorizedOnGrok.askProvider(apiKey: "")))
 
     let signedOutOnGrok = GrokAccountSnapshot(
-      providers: [Self.grokRow(signedIn: false)], assistiveLane: Self.lane("xai-responses"))
+      providers: [Self.grokRow(signedIn: false)], assistiveProviderID: "xai-responses")
     XCTAssertEqual(
       signedOutOnGrok.askProvider(apiKey: "sk-test"), .grok(accountAuthorized: false),
       "an API key must not make Grok ready")
     XCTAssertFalse(AskReadiness.isReady(signedOutOnGrok.askProvider(apiKey: "sk-test")))
 
     let authorizedButOnOpenAI = GrokAccountSnapshot(
-      providers: [Self.grokRow(signedIn: true)], assistiveLane: Self.lane("openai-responses"))
+      providers: [Self.grokRow(signedIn: true)], assistiveProviderID: "openai-responses")
     XCTAssertEqual(authorizedButOnOpenAI.askProvider(apiKey: ""), .apiKey(""))
     XCTAssertFalse(AskReadiness.isReady(authorizedButOnOpenAI.askProvider(apiKey: "")))
     XCTAssertTrue(AskReadiness.isReady(authorizedButOnOpenAI.askProvider(apiKey: "sk-test")))
@@ -47,14 +46,14 @@ final class GrokAccountTests: XCTestCase {
         Self.openAIRow(),
         Self.grokRow(signedIn: true, message: "signed in as vet@example.com"),
       ],
-      assistiveLane: Self.lane("xai-responses"))
+      assistiveProviderID: "xai-responses")
 
     XCTAssertTrue(snapshot.isSignedIn)
     XCTAssertTrue(snapshot.isLoginConfigured)
     XCTAssertEqual(snapshot.statusMessage, "signed in as vet@example.com")
     XCTAssertTrue(snapshot.askUsesGrok)
 
-    let missing = GrokAccountSnapshot(providers: [Self.openAIRow()], assistiveLane: Self.lane(""))
+    let missing = GrokAccountSnapshot(providers: [Self.openAIRow()], assistiveProviderID: "")
     XCTAssertEqual(missing, .unknown, "no xAI row means no account, not a guess")
   }
 
@@ -95,7 +94,7 @@ final class GrokAccountTests: XCTestCase {
 
   // MARK: - Failure wording
 
-  func testCodescribeFailuresBecomeReadableCases() {
+  func testAccountFailuresBecomeReadableCases() {
     XCTAssertEqual(
       GrokLoginFailure.classify(
         status: "failed",
@@ -132,29 +131,29 @@ final class GrokAccountTests: XCTestCase {
       .other("account auth failed: nope"))
     XCTAssertEqual(
       GrokLoginFailure.classify(status: "idle", message: " "),
-      .other("codescribe returned status idle."))
+      .other("The account runtime returned status idle."))
 
     for failure: GrokLoginFailure in [
       .expired, .denied, .timedOut, .offline, .notConfigured, .unavailableInSandbox, .other("x"),
     ] {
       XCTAssertFalse(failure.message.isEmpty)
-      XCTAssertFalse(failure.message.contains("CsError"), "no enum dumps in user copy")
+      XCTAssertFalse(failure.message.contains("AskAgentError"), "no enum dumps in user copy")
     }
   }
 
   func testBridgeErrorDetailIsTheMessageNotTheEnumDump() {
     XCTAssertEqual(
-      GrokLoginFailure.detail(of: CsError.Config(msg: "account auth HTTP failed: offline")),
+      GrokLoginFailure.detail(of: AskAgentError.failure(msg: "account auth HTTP failed: offline")),
       "account auth HTTP failed: offline")
     XCTAssertEqual(
-      GrokLoginFailure.classify(CsError.Config(msg: "account auth HTTP failed: dns error")),
+      GrokLoginFailure.classify(AskAgentError.failure(msg: "account auth HTTP failed: dns error")),
       .offline)
   }
 
   // MARK: - Login state machine
 
   func testSignInShowsTheCodeWhilePendingThenBecomesAuthorized() async throws {
-    let bridge = FakeCodescribeAccountBridge(gateAwait: true)
+    let bridge = FakeGrokAccountBridge(gateAwait: true)
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
     await account.refresh()
     XCTAssertFalse(account.snapshot.isSignedIn)
@@ -174,7 +173,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testExpiredCodeFailsReadablyInsteadOfStayingPending() async {
-    let bridge = FakeCodescribeAccountBridge(
+    let bridge = FakeGrokAccountBridge(
       awaitResult: .success(
         Self.finished(
           "failed", "account auth failed: xAI device code expired - please re-run login")))
@@ -189,7 +188,7 @@ final class GrokAccountTests: XCTestCase {
 
   func testDeniedAndTimedOutAttemptsEndInReadableFailures() async {
     let denied = GrokAccount(
-      bridge: FakeCodescribeAccountBridge(
+      bridge: FakeGrokAccountBridge(
         awaitResult: .success(
           Self.finished("failed", "account auth failed: xAI device authorization was denied"))),
       signInAllowed: true)
@@ -197,7 +196,7 @@ final class GrokAccountTests: XCTestCase {
     XCTAssertEqual(denied.phase, .failed(.denied))
 
     let timedOut = GrokAccount(
-      bridge: FakeCodescribeAccountBridge(
+      bridge: FakeGrokAccountBridge(
         awaitResult: .success(
           Self.finished(
             "timeout", "sign-in was not completed within 300s; device authorization abandoned"))),
@@ -207,9 +206,9 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testOfflineStartFailsBeforeAnyCodeIsShown() async {
-    let bridge = FakeCodescribeAccountBridge(
+    let bridge = FakeGrokAccountBridge(
       startResult: .failure(
-        CsError.Config(msg: "account auth HTTP failed: error sending request for url")))
+        AskAgentError.failure(msg: "account auth HTTP failed: error sending request for url")))
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
 
     await account.signIn()
@@ -222,7 +221,7 @@ final class GrokAccountTests: XCTestCase {
     var result = Self.started()
     result.authUrl = nil
     result.clientIdConfigured = false
-    let bridge = FakeCodescribeAccountBridge(startResult: .success(result))
+    let bridge = FakeGrokAccountBridge(startResult: .success(result))
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
 
     await account.signIn()
@@ -232,7 +231,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testReportedSuccessWithoutStoredTokensIsNotAuthorized() async {
-    let bridge = FakeCodescribeAccountBridge(storesTokensOnApproval: false)
+    let bridge = FakeGrokAccountBridge(storesTokensOnApproval: false)
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
 
     await account.signIn()
@@ -244,7 +243,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testCancelWhilePendingReturnsAtOnceAndIgnoresTheLateAnswer() async {
-    let bridge = FakeCodescribeAccountBridge(gateAwait: true)
+    let bridge = FakeGrokAccountBridge(gateAwait: true)
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
 
     let signIn = Task { await account.signIn() }
@@ -264,7 +263,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testCancelWhileRequestingTheCodeClearsTheParkedLogin() async {
-    let bridge = FakeCodescribeAccountBridge(gateStart: true)
+    let bridge = FakeGrokAccountBridge(gateStart: true)
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
 
     let signIn = Task { await account.signIn() }
@@ -282,7 +281,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testASecondSignInCannotRaceAnUnfinishedStart() async {
-    let bridge = FakeCodescribeAccountBridge(gateStart: true)
+    let bridge = FakeGrokAccountBridge(gateStart: true)
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
 
     let first = Task { await account.signIn() }
@@ -296,7 +295,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testSignInIsRefusedWhereTheSandboxDeniesTheNetwork() async {
-    let bridge = FakeCodescribeAccountBridge()
+    let bridge = FakeGrokAccountBridge()
     let account = GrokAccount(bridge: bridge, signInAllowed: false)
 
     await account.signIn()
@@ -312,8 +311,8 @@ final class GrokAccountTests: XCTestCase {
 
   // MARK: - Sign out
 
-  func testSignOutRemovesTheAccountAndRereadsTheFFI() async {
-    let bridge = FakeCodescribeAccountBridge(signedIn: true, laneProviderID: "xai-responses")
+  func testSignOutRemovesTheAccountAndRefreshesStatus() async {
+    let bridge = FakeGrokAccountBridge(signedIn: true, laneProviderID: "xai-responses")
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
     await account.refresh()
     XCTAssertTrue(AskReadiness.isReady(account.snapshot.askProvider(apiKey: nil)))
@@ -331,8 +330,9 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testSignOutFailureIsReportedAndKeepsTheAccount() async {
-    let bridge = FakeCodescribeAccountBridge(
-      signedIn: true, signOutError: CsError.Config(msg: "account token storage failed: locked"))
+    let bridge = FakeGrokAccountBridge(
+      signedIn: true,
+      signOutError: AskAgentError.failure(msg: "account token storage failed: locked"))
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
 
     await account.signOut()
@@ -345,7 +345,7 @@ final class GrokAccountTests: XCTestCase {
   // MARK: - Ask routing
 
   func testGrokIsSelectableForAskOnlyOnceAuthorized() async {
-    let bridge = FakeCodescribeAccountBridge(laneProviderID: "openai-responses")
+    let bridge = FakeGrokAccountBridge(laneProviderID: "openai-responses")
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
     await account.refresh()
 
@@ -373,7 +373,7 @@ final class GrokAccountTests: XCTestCase {
   func testSignedInAccountOnTheAPIKeyLaneAdoptsGrokUntilPinned() async {
     let defaults = UserDefaults(suiteName: "pensieve.tests.grok-ask-lane")!
     defaults.removePersistentDomain(forName: "pensieve.tests.grok-ask-lane")
-    let bridge = FakeCodescribeAccountBridge(signedIn: true, laneProviderID: "openai-responses")
+    let bridge = FakeGrokAccountBridge(signedIn: true, laneProviderID: "openai-responses")
     let account = GrokAccount(bridge: bridge, signInAllowed: true, laneChoiceDefaults: defaults)
     await account.refresh()
     XCTAssertEqual(account.snapshot.askProvider(apiKey: ""), .apiKey(""))
@@ -397,7 +397,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testAskReturnsToTheAPIKeyProviderByItsSharedID() async {
-    let bridge = FakeCodescribeAccountBridge(signedIn: true, laneProviderID: "xai-responses")
+    let bridge = FakeGrokAccountBridge(signedIn: true, laneProviderID: "xai-responses")
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
     await account.refresh()
 
@@ -409,7 +409,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testChoosingTheAPIKeyProviderOffGrokStillHonorsTheExplicitChoice() async {
-    let bridge = FakeCodescribeAccountBridge(signedIn: true, laneProviderID: "openai-responses")
+    let bridge = FakeGrokAccountBridge(signedIn: true, laneProviderID: "openai-responses")
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
     await account.refresh()
 
@@ -422,8 +422,8 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testRefusedLaneSwitchIsReported() async {
-    let bridge = FakeCodescribeAccountBridge(
-      signedIn: true, laneError: CsError.Config(msg: "unknown provider: xai-responses"))
+    let bridge = FakeGrokAccountBridge(
+      signedIn: true, laneError: AskAgentError.failure(msg: "unknown provider: xai-responses"))
     let account = GrokAccount(bridge: bridge, signInAllowed: true)
     await account.refresh()
 
@@ -439,8 +439,8 @@ final class GrokAccountTests: XCTestCase {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     GrokAccount.pinAccount(CodexAccount.providerID, defaults: defaults)
-    let bridge = FakeCodescribeAccountBridge(
-      signedIn: true, laneError: CsError.Config(msg: "write refused"))
+    let bridge = FakeGrokAccountBridge(
+      signedIn: true, laneError: AskAgentError.failure(msg: "write refused"))
     let account = GrokAccount(bridge: bridge, laneChoiceDefaults: defaults)
     await account.refresh()
     await account.useGrokForAsk()
@@ -452,7 +452,7 @@ final class GrokAccountTests: XCTestCase {
   // MARK: - Refresh and isolation
 
   func testComposerRefreshIsCoalescedWithinTheStaleWindow() async {
-    let bridge = FakeCodescribeAccountBridge()
+    let bridge = FakeGrokAccountBridge()
     let clock = TestClock()
     let account = GrokAccount(
       bridge: bridge, signInAllowed: true, staleAfter: 30, now: { clock.now })
@@ -476,7 +476,7 @@ final class GrokAccountTests: XCTestCase {
 
     await account.signIn()
     XCTAssertEqual(
-      account.phase, .failed(.other("the codescribe account bridge is inert under XCTest")))
+      account.phase, .failed(.other("the account bridge is inert under XCTest")))
   }
 
   // MARK: - Helpers
@@ -497,46 +497,34 @@ final class GrokAccountTests: XCTestCase {
     return nil
   }
 
-  nonisolated static func grokRow(signedIn: Bool, message: String? = nil) -> CsProviderOption {
+  nonisolated static func grokRow(signedIn: Bool, message: String? = nil) -> OAuthAccountStatus {
     let status = message ?? (signedIn ? "signed in as vet@example.com" : "not signed in")
-    return CsProviderOption(
-      id: "xai-responses", kind: "vendor", displayName: "xAI (Grok)", wire: "responses",
-      endpoint: "https://api.x.ai/v1/responses", apiKeyAccount: "LLM_XAI_API_KEY",
-      apiKeySet: false, keyRequired: true, accountSignedIn: signedIn,
+    return OAuthAccountStatus(
+      id: "xai-responses", accountSignedIn: signedIn,
       accountLoginEnabled: true,
-      accountStatusMessage: status, accountIdentity: nil, oauthClientId: "shipped-client-id")
+      accountStatusMessage: status)
   }
 
-  nonisolated static func openAIRow() -> CsProviderOption {
-    CsProviderOption(
-      id: "openai-responses", kind: "vendor", displayName: "OpenAI", wire: "responses",
-      endpoint: "https://api.openai.com/v1/responses", apiKeyAccount: "LLM_OPENAI_API_KEY",
-      apiKeySet: true, keyRequired: true, accountSignedIn: false, accountLoginEnabled: true,
-      accountStatusMessage: "not signed in", accountIdentity: nil, oauthClientId: nil)
-  }
-
-  nonisolated static func lane(_ providerID: String) -> CsRuntimeLlmLane {
-    CsRuntimeLlmLane(
-      lane: .assistive, providerId: providerID, providerDisplayName: providerID, wire: "responses",
-      endpoint: "", model: "", keyAccount: "", keyPresent: false,
-      accountAuth: providerID == "xai-responses", available: true, unavailableReason: nil)
+  nonisolated static func openAIRow() -> OAuthAccountStatus {
+    OAuthAccountStatus(
+      id: "openai-responses", accountSignedIn: false, accountLoginEnabled: true,
+      accountStatusMessage: "not signed in")
   }
 
   /// Mirrors codescribe's device-code start verbatim (bridge/src/config.rs):
   /// the user code exists only inside this sentence.
   nonisolated static func started(
     code: String = "WXYZ-1234", url: String = "https://auth.x.ai/device"
-  ) -> CsAccountLoginResult {
-    CsAccountLoginResult(
-      providerId: "xai-responses", status: "started",
+  ) -> OAuthAccountLoginResult {
+    OAuthAccountLoginResult(
+      status: "started",
       message: "open the browser and approve access (code \(code) if asked)", authUrl: url,
-      signedIn: false, clientIdConfigured: true)
+      clientIdConfigured: true)
   }
 
-  nonisolated static func finished(_ status: String, _ message: String) -> CsAccountLoginResult {
-    CsAccountLoginResult(
-      providerId: "xai-responses", status: status, message: message, authUrl: nil,
-      signedIn: status == "signed_in", clientIdConfigured: true)
+  nonisolated static func finished(_ status: String, _ message: String) -> OAuthAccountLoginResult {
+    OAuthAccountLoginResult(
+      status: status, message: message, authUrl: nil, clientIdConfigured: true)
   }
 }
 
@@ -544,18 +532,18 @@ private final class TestClock {
   var now = Date(timeIntervalSince1970: 1_000_000)
 }
 
-/// In-memory stand-in for the codescribe account FFI. Semaphores let a test
+/// In-memory stand-in for the account runtime. Semaphores let a test
 /// hold `start` or `await` open — the way a real network request or device
 /// poll would — and observe the phase in between.
-private final class FakeCodescribeAccountBridge: CodescribeAccountBridging {
+private final class FakeGrokAccountBridge: OAuthAccountBridging {
   private struct State {
     var signedIn: Bool
     var laneProviderID: String
-    var startResult: Result<CsAccountLoginResult, CsError>
-    var awaitResult: Result<CsAccountLoginResult, CsError>
+    var startResult: Result<OAuthAccountLoginResult, AskAgentError>
+    var awaitResult: Result<OAuthAccountLoginResult, AskAgentError>
     var storesTokensOnApproval: Bool
-    var signOutError: CsError?
-    var laneError: CsError?
+    var signOutError: AskAgentError?
+    var laneError: AskAgentError?
     var laneWrites: [String] = []
     var signOutProviderIDs: [String] = []
     var awaitTimeouts: [UInt64] = []
@@ -571,12 +559,13 @@ private final class FakeCodescribeAccountBridge: CodescribeAccountBridging {
   init(
     signedIn: Bool = false,
     laneProviderID: String = "openai-responses",
-    startResult: Result<CsAccountLoginResult, CsError> = .success(GrokAccountTests.started()),
-    awaitResult: Result<CsAccountLoginResult, CsError> = .success(
+    startResult: Result<OAuthAccountLoginResult, AskAgentError> = .success(
+      GrokAccountTests.started()),
+    awaitResult: Result<OAuthAccountLoginResult, AskAgentError> = .success(
       GrokAccountTests.finished("signed_in", "signed in as vet@example.com")),
     storesTokensOnApproval: Bool = true,
-    signOutError: CsError? = nil,
-    laneError: CsError? = nil,
+    signOutError: AskAgentError? = nil,
+    laneError: AskAgentError? = nil,
     gateStart: Bool = false,
     gateAwait: Bool = false
   ) {
@@ -599,25 +588,25 @@ private final class FakeCodescribeAccountBridge: CodescribeAccountBridging {
   func releaseStart() { startGate?.signal() }
   func releaseAwait() { awaitGate?.signal() }
 
-  func availableProviders() -> [CsProviderOption] {
+  func availableProviders() -> [OAuthAccountStatus] {
     state.withLock { state in
       state.providerReads += 1
       return [GrokAccountTests.openAIRow(), GrokAccountTests.grokRow(signedIn: state.signedIn)]
     }
   }
 
-  func assistiveLane() -> CsRuntimeLlmLane {
-    GrokAccountTests.lane(state.withLock { $0.laneProviderID })
+  func assistiveProviderID() -> String {
+    state.withLock { $0.laneProviderID }
   }
 
-  func startAccountLogin(providerId: String) throws -> CsAccountLoginResult {
+  func startAccountLogin(providerId: String) throws -> OAuthAccountLoginResult {
     state.withLock { $0.startCount += 1 }
     startGate?.wait()
     return try state.withLock { $0.startResult }.get()
   }
 
   func awaitAccountLogin(providerId: String, timeoutSeconds: UInt64) throws
-    -> CsAccountLoginResult
+    -> OAuthAccountLoginResult
   {
     state.withLock { $0.awaitTimeouts.append(timeoutSeconds) }
     awaitGate?.wait()
@@ -642,10 +631,9 @@ private final class FakeCodescribeAccountBridge: CodescribeAccountBridging {
     }
   }
 
-  func setLaneProvider(lane: CsLlmLane, providerId: String) throws {
+  func setAssistiveProviderID(_ providerId: String) throws {
     try state.withLock { state in
       if let error = state.laneError { throw error }
-      XCTAssertEqual(lane, .assistive)
       state.laneWrites.append(providerId)
       state.laneProviderID = providerId
     }

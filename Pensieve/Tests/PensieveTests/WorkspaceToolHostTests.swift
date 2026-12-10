@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Synchronization
 import XCTest
 
@@ -49,23 +48,23 @@ final class WorkspaceToolHostTests: XCTestCase {
       })
   }
 
-  private func invoke(_ host: WorkspaceToolHost, _ name: String, _ args: [String: Any]) throws
+  private func invoke(_ host: WorkspaceToolHost, _ name: String, _ args: [String: Any]) async throws
     -> [String: Any]
   {
     let json = String(decoding: try JSONSerialization.data(withJSONObject: args), as: UTF8.self)
-    let output = try host.execute(name: name, argumentsJson: json)
+    let output = try await host.execute(name: name, argumentsJson: json)
     return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any])
   }
 
   private func agentMessage(_ error: any Error) -> String? {
-    guard case .Agent(let message) = error as? CsError else { return nil }
+    guard case .failure(let message) = error as? AskAgentError else { return nil }
     return message
   }
 
-  func testSearchCallsTheInjectedClosureAndReturnsItsJSON() throws {
+  func testSearchCallsTheInjectedClosureAndReturnsItsJSON() async throws {
     let calls = Calls()
     let toolHost = host(calls: calls)
-    let output = try toolHost.execute(
+    let output = try await toolHost.execute(
       name: "workspace_search", argumentsJson: #"{"query":"alpha beta","limit":7}"#)
     XCTAssertEqual(output, #"{"query":"alpha beta","count":1}"#)
     XCTAssertEqual(calls.searches, 1)
@@ -74,13 +73,13 @@ final class WorkspaceToolHostTests: XCTestCase {
     XCTAssertEqual(calls.reads, 0)
   }
 
-  func testOmittedSearchLimitIsFiveAndOutOfRangeDoesNotSearch() throws {
+  func testOmittedSearchLimitIsFiveAndOutOfRangeDoesNotSearch() async throws {
     let calls = Calls()
     let toolHost = host(calls: calls)
-    _ = try toolHost.execute(name: "workspace_search", argumentsJson: #"{"query":"alpha"}"#)
+    _ = try await toolHost.execute(name: "workspace_search", argumentsJson: #"{"query":"alpha"}"#)
     XCTAssertEqual(calls.lastLimit, 5)
-    XCTAssertThrowsError(
-      try toolHost.execute(
+    await assertAsyncThrows(
+      try await toolHost.execute(
         name: "workspace_search", argumentsJson: #"{"query":"alpha","limit":21}"#)
     ) { error in
       XCTAssertEqual(agentMessage(error), "Limit must be from 1 to 20.")
@@ -88,23 +87,24 @@ final class WorkspaceToolHostTests: XCTestCase {
     XCTAssertEqual(calls.searches, 1)
   }
 
-  func testEmptyQueryIsRejectedBeforeSearch() throws {
+  func testEmptyQueryIsRejectedBeforeSearch() async throws {
     let calls = Calls()
     let toolHost = host(calls: calls)
     for arguments in [#"{"query":""}"#, #"{"query":"  "}"#] {
-      XCTAssertThrowsError(try toolHost.execute(name: "workspace_search", argumentsJson: arguments))
-      { error in
+      await assertAsyncThrows(
+        try await toolHost.execute(name: "workspace_search", argumentsJson: arguments)
+      ) { error in
         XCTAssertEqual(agentMessage(error), "Missing required non-empty string field 'query'")
       }
     }
     XCTAssertEqual(calls.searches, 0)
   }
 
-  func testReadOutsideWorkspaceDoesNotReadTheFile() throws {
+  func testReadOutsideWorkspaceDoesNotReadTheFile() async throws {
     let calls = Calls()
     let toolHost = host(calls: calls)
-    XCTAssertThrowsError(
-      try toolHost.execute(name: "workspace_read", argumentsJson: #"{"path":"../secret.md"}"#)
+    await assertAsyncThrows(
+      try await toolHost.execute(name: "workspace_read", argumentsJson: #"{"path":"../secret.md"}"#)
     ) { error in
       XCTAssertEqual(agentMessage(error), "Path is outside this workspace.")
     }
@@ -112,25 +112,25 @@ final class WorkspaceToolHostTests: XCTestCase {
     XCTAssertEqual(calls.searches, 0)
   }
 
-  func testAllowedReadReturnsAtMostEightThousandCharacters() throws {
+  func testAllowedReadReturnsAtMostEightThousandCharacters() async throws {
     let calls = Calls()
     let toolHost = host(calls: calls, fileText: { _ in String(repeating: "a", count: 9_000) })
-    let result = try invoke(toolHost, "workspace_read", ["path": "notes/a.md"])
+    let result = try await invoke(toolHost, "workspace_read", ["path": "notes/a.md"])
     let text = try XCTUnwrap(result["text"] as? String)
     XCTAssertEqual(text.count, 8_000)
     XCTAssertEqual(result["total_characters"] as? Int, 9_000)
     XCTAssertEqual(result["next_offset"] as? Int, 8_000)
     XCTAssertEqual(calls.reads, 1)
-    let window = try invoke(
+    let window = try await invoke(
       toolHost, "workspace_read", ["path": "notes/a.md", "offset": 8_900, "limit": 8_000])
     XCTAssertEqual((window["text"] as? String)?.count, 100)
   }
 
-  func testDocumentReplaceRequiresAnExplicitOpen() throws {
+  func testDocumentReplaceRequiresAnExplicitOpen() async throws {
     let calls = Calls()
     let toolHost = host(calls: calls)
-    XCTAssertThrowsError(
-      try toolHost.execute(
+    await assertAsyncThrows(
+      try await toolHost.execute(
         name: "document_replace",
         argumentsJson: #"{"revision":"x","old_text":"a","new_text":"b"}"#)
     ) { error in
@@ -140,7 +140,7 @@ final class WorkspaceToolHostTests: XCTestCase {
     XCTAssertEqual(calls.reads, 0)
   }
 
-  func testCancellationDuringOpenRevokesTheLateDocumentHost() throws {
+  func testCancellationDuringOpenRevokesTheLateDocumentHost() async throws {
     let document = AskDocumentFixture.host(text: "live")
     let owner = Mutex<WorkspaceToolHost?>(nil)
     let host = WorkspaceToolHost(
@@ -150,18 +150,18 @@ final class WorkspaceToolHostTests: XCTestCase {
         return document
       })
     owner.withLock { $0 = host }
-    XCTAssertThrowsError(try invoke(host, "document_open", ["path": "inside.md"]))
+    await assertAsyncThrows(try await invoke(host, "document_open", ["path": "inside.md"]))
     XCTAssertFalse(document.isActive())
     XCTAssertFalse(host.isActive())
     owner.withLock { $0 = nil }
   }
 
-  func testDocumentHostRejectsWorkspaceSearch() throws {
+  func testDocumentHostRejectsWorkspaceSearch() async throws {
     let document = AskDocumentFixture.host(text: "open buffer")
-    XCTAssertThrowsError(
-      try document.execute(name: "workspace_search", argumentsJson: #"{"query":"open"}"#)
+    await assertAsyncThrows(
+      try await document.execute(name: "workspace_search", argumentsJson: #"{"query":"open"}"#)
     ) { error in
-      XCTAssertEqual(error as? CsError, .Agent(msg: "Unknown document tool."))
+      XCTAssertEqual(error as? AskAgentError, .failure(msg: "Unknown document tool."))
     }
   }
 }

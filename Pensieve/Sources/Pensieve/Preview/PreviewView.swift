@@ -20,6 +20,7 @@ import WebKit
 struct PreviewView: View {
   @Environment(AppState.self) private var appState
   @EnvironmentObject private var themeManager: ThemeManager
+  @EnvironmentObject private var controller: AppController
   private let scrollSyncCoordinator: ScrollSyncCoordinator?
 
   init(scrollSyncCoordinator: ScrollSyncCoordinator? = nil) {
@@ -34,9 +35,13 @@ struct PreviewView: View {
       skin: themeManager.skin,
       themeManager: themeManager,
       documentURL: appState.activeDocumentURL,
+      documentID: appState.documentSession.askThreadID,
       autoReload: appState.previewAutoReload,
       refreshToken: appState.previewRefreshToken,
-      scrollSyncCoordinator: scrollSyncCoordinator
+      scrollSyncCoordinator: scrollSyncCoordinator,
+      onTaskToggle: { [weak controller] click in
+        controller?.togglePreviewTask(click)
+      }
     )
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     // Backdrop behind the transparent WebView. Tied to the theme surface so a
@@ -59,9 +64,11 @@ struct PreviewRepresentable: NSViewRepresentable {
   let skin: PensieveTheme
   let themeManager: ThemeManager
   let documentURL: URL?
+  var documentID: UUID? = nil
   let autoReload: Bool
   let refreshToken: Int
   let scrollSyncCoordinator: ScrollSyncCoordinator?
+  var onTaskToggle: ((TaskListToggle.Click) -> Void)? = nil
 
   /// Base URL for relative resource resolution inside the preview WebView.
   /// File-first markdown: relative images/links belong to the note's folder.
@@ -81,6 +88,7 @@ struct PreviewRepresentable: NSViewRepresentable {
 
   func makeNSView(context: Context) -> PreviewWebView {
     let view = PreviewWebView(frame: .zero)
+    view.onTaskToggle = onTaskToggle
     context.coordinator.attach(view: view)
     context.coordinator.submit(request: currentRequest, autoReload: autoReload, initial: true)
     return view
@@ -94,6 +102,7 @@ struct PreviewRepresentable: NSViewRepresentable {
     // window's chrome instead. Compare-and-set inside, so an unchanged skin writes
     // nothing. Mirrors `EditorRepresentable.updateNSView`.
     nsView.applyThemeChrome(for: skin)
+    nsView.onTaskToggle = onTaskToggle
     context.coordinator.update(scrollSyncCoordinator: scrollSyncCoordinator)
     context.coordinator.submit(request: currentRequest, autoReload: autoReload, initial: false)
   }
@@ -110,7 +119,8 @@ struct PreviewRepresentable: NSViewRepresentable {
       theme: theme,
       skin: skin,
       documentURL: documentURL,
-      refreshToken: refreshToken
+      refreshToken: refreshToken,
+      documentID: documentID
     )
   }
 
@@ -194,15 +204,18 @@ struct PreviewRepresentable: NSViewRepresentable {
 
     /// True when the only difference between `previous` and `next` is the
     /// markdown payload or font size — the parts that live-stream as the
-    /// operator types or scrubs the slider. Theme, skin, documentURL, and
-    /// refreshToken are operator-triggered control changes; those always
-    /// pass through even when auto-reload is off.
+    /// operator types or scrubs the slider. Theme, skin, documentURL,
+    /// documentID and refreshToken are operator-triggered control changes;
+    /// those always pass through even when auto-reload is off. documentID is
+    /// what lets a switch between two untitled documents through: both have a
+    /// nil URL, and without it the pane kept showing the previous one.
     private func shouldGateUpdate(
       from previous: PreviewRenderRequest, to next: PreviewRenderRequest
     ) -> Bool {
       previous.theme == next.theme
         && previous.skin == next.skin
         && previous.documentURL == next.documentURL
+        && previous.documentID == next.documentID
         && previous.refreshToken == next.refreshToken
     }
 

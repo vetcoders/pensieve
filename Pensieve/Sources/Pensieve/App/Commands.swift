@@ -739,7 +739,9 @@ private struct ActivePensieveCommands: Commands {
       Button(appState.richMarkdownEnabled ? "Disable Rich Markdown" : "Enable Rich Markdown") {
         controller.toggleRichMarkdown()
       }
-      .keyboardShortcut("/", modifiers: [.command])
+      // Off plain ⌘/ (decyzja Macieja, 2026-11-20): editors bind ⌘/ to "toggle comment", and a
+      // stray press silently switched the buffer's rendering off.
+      .keyboardShortcut("/", modifiers: [.command, .option])
 
       Divider()
 
@@ -779,14 +781,6 @@ private struct ActivePensieveCommands: Commands {
 
     // Tab navigation (Quick Win)
     CommandGroup(after: .windowArrangement) {
-      Button(dictationMenuTitle) {
-        controller.toggleTranscriptionTafla()
-      }
-      .keyboardShortcut("d", modifiers: [.command, .option])
-      .accessibilityIdentifier("pensieve.dictation.menu.windowToggle")
-
-      Divider()
-
       Button("Show Next Tab") {
         controller.selectNextTab()
       }
@@ -1018,12 +1012,6 @@ private struct ActivePensieveCommands: Commands {
     appState.sidebarFocusedURL
       ?? appState.documentURL
       ?? appState.selectedDocumentID
-  }
-
-  private var dictationMenuTitle: String {
-    controller.isTranscriptionTaflaVisible
-      ? "Hide Dictation"
-      : "Show Dictation"
   }
 
   private func isDirectory(_ url: URL) -> Bool {
