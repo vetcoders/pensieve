@@ -86,8 +86,10 @@ enum WindowChromeRecipe {
   /// what lets the native split-view sidebar run its glass from the window top
   /// with the traffic lights on it. An opaque titlebar makes AppKit paint a
   /// full-width titlebar background across the sidebar column — the band that
-  /// clipped the sidebar header. SwiftUI declares the scene window transparent
-  /// on its own; this is the factory path's half of the same declaration.
+  /// clipped the sidebar header. A `WindowGroup` does not reliably keep
+  /// `titlebarAppearsTransparent` and `.fullSizeContentView` across attachment
+  /// and toolbar re-bridges, so `assertWindowChrome` heals both this factory
+  /// path and the scene-owned launcher.
   /// The preview's top inset no longer hangs on the titlebar's shape at all —
   /// see `assertPreviewTopInset`.
   static func apply(to window: NSWindow, title: String) {
@@ -581,6 +583,24 @@ enum WindowChromeRecipe {
     // merely because a descendant temporarily reports that host as `window`.
     guard DocumentWindowOwnership.isRootSurface(window) else { return false }
     var corrected = false
+
+    // Heal the transparent full-size unified titlebar on every root window.
+    // Scene-owned launchers lose it across attachment and toolbar re-bridges,
+    // and a dark opaque band then cuts across the sidebar. Toolbar style is
+    // written only when a toolbar exists, so a fixture without one stays quiet
+    // and a second pass reports no correction.
+    if window.styleMask.contains(.titled), !window.styleMask.contains(.fullSizeContentView) {
+      window.styleMask.insert(.fullSizeContentView)
+      corrected = true
+    }
+    if !window.titlebarAppearsTransparent {
+      window.titlebarAppearsTransparent = true
+      corrected = true
+    }
+    if window.toolbar != nil, window.toolbarStyle != toolbarStyle {
+      window.toolbarStyle = toolbarStyle
+      corrected = true
+    }
 
     let wantedBacking = titlebarGlassBackingColor(for: theme)
     let backingDisagrees = !colorsMatch(window.backgroundColor, wantedBacking)
@@ -1126,7 +1146,6 @@ struct WindowChromeSink: NSViewRepresentable {
 extension Scene {
   func pensieveDocumentWindowChrome() -> some Scene {
     self
-      .windowStyle(.titleBar)
       .windowToolbarStyle(.unified(showsTitle: true))
       .defaultSize(
         width: WindowChromeRecipe.toolbarFittingContentWidth,

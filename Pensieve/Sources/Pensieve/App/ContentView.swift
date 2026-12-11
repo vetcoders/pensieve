@@ -42,8 +42,22 @@ struct ContentView: View {
       wrappedValue: ProviderOnboardingSettingsTransition())
   }
 
+  /// `View ▸ Show/Hide Sidebar` writes `appState.sidebarVisible`. The split
+  /// view ignores that flag unless the column binding is the same value.
+  private var sidebarColumnVisibility: Binding<NavigationSplitViewVisibility> {
+    Binding(
+      get: { appState.sidebarVisible ? .all : .detailOnly },
+      set: { newValue in
+        let visible = newValue != .detailOnly
+        if appState.sidebarVisible != visible {
+          appState.sidebarVisible = visible
+        }
+      }
+    )
+  }
+
   var body: some View {
-    NavigationSplitView {
+    NavigationSplitView(columnVisibility: sidebarColumnVisibility) {
       SidebarView()
         .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 320)
     } detail: {
