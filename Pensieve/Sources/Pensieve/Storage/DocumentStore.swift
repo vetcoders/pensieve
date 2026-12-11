@@ -2477,12 +2477,14 @@ final class FolderManager {
             NSLog("%@", "Presentation cache write failed: \(error)")
           }
         }
-        await indexDatabase.upsertWorkspace(
-          identity: identity,
-          roots: rootURLs,
-          documents: documents,
-          appState: appState
-        )
+        guard
+          await indexDatabase.upsertWorkspace(
+            identity: identity,
+            roots: rootURLs,
+            documents: documents,
+            appState: appState
+          )
+        else { return }
 
         let finishedAt = Date()
         let durationMs = Int(finishedAt.timeIntervalSince(startedAt) * 1000)
