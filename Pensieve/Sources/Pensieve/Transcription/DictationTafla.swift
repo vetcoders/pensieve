@@ -64,7 +64,8 @@ final class DictationTake {
           Self.hotwords(activeText: activeText, openNotes: openNotes)
         }.value
         try Task.checkCancellation()
-        let pipeline = DictationPipeline(language: language, hotwords: hotwords)
+        let pipeline = DictationPipeline(
+          language: language, hotwords: hotwords, vadModel: Self.configuredVADModel)
         let result = try await pipeline.transcribe(frames) { update in
           self.show(update)
         }
@@ -138,6 +139,16 @@ final class DictationTake {
         .filter { seen.insert($0.lowercased()).inserted }.prefix(32))
   }
 
+  /// `PENSIEVE_VAD_MODEL=1` uses the bundled Silero id. Any other non-empty
+  /// value is a Hugging Face repo id. `off` leaves the pre-check disabled.
+  nonisolated static var configuredVADModel: String? {
+    switch ProcessInfo.processInfo.environment["PENSIEVE_VAD_MODEL"] {
+    case "1", "on", "true": DictationPipeline.defaultVADModel
+    case "0", "off", "false", "", nil: nil
+    case let value?: value
+    }
+  }
+
   nonisolated private static func terms(in markdown: String) -> [String] {
     let headings = markdown.split(whereSeparator: \.isNewline).compactMap { line -> String? in
       guard line.hasPrefix("#") else { return nil }
@@ -157,6 +168,12 @@ struct DictationTafla: View {
   let start: () -> Void
   let insert: () -> Void
   let close: () -> Void
+  var activeText: String = ""
+  @State private var reader = ReadAloudController()
+
+  private var readAloudText: String {
+    take.transcript.isEmpty ? activeText : take.transcript
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
@@ -164,6 +181,7 @@ struct DictationTafla: View {
         Label("Dictation", systemImage: "mic").font(.headline)
         Spacer()
         Picker("Language", selection: $take.language) {
+          Text("Auto").tag(MLXTranscriptionLanguage.auto)
           Text("PL").tag(MLXTranscriptionLanguage.polish)
           Text("EN").tag(MLXTranscriptionLanguage.english)
         }
@@ -186,7 +204,7 @@ struct DictationTafla: View {
       }
       .defaultScrollAnchor(.bottom)
       .frame(minHeight: 34, maxHeight: 112)
-      if let error = take.error {
+      if let error = take.error ?? reader.error {
         Text(error).font(.caption).foregroundStyle(.secondary)
       } else if take.phase == .requestingPermission {
         Text("Waiting for microphone access…").font(.caption).foregroundStyle(.secondary)
@@ -210,6 +228,21 @@ struct DictationTafla: View {
             .accessibilityLabel("Last word timestamp")
         }
         Spacer()
+        Button(
+          reader.phase == .idle ? "Read Aloud" : "Stop Reading",
+          systemImage: reader.phase == .idle ? "speaker.wave.2" : "stop.fill"
+        ) {
+          if reader.phase == .idle {
+            reader.speak(readAloudText, language: take.language)
+          } else {
+            reader.stop()
+          }
+        }
+        .disabled(
+          reader.phase == .idle
+            && readAloudText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        )
+        .accessibilityIdentifier("pensieve.dictation.readAloud")
         Button("Insert", systemImage: "text.insert", action: insert)
           .disabled(!canInsert || take.isBusy || take.transcript.isEmpty)
           .accessibilityIdentifier("pensieve.dictation.insert")

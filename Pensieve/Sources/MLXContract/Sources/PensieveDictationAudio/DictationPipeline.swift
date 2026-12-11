@@ -16,22 +16,28 @@ public enum DictationUpdate: Sendable {
 /// contribute to the terminal transcript, and repeated text stays distinct.
 public struct DictationPipeline: Sendable {
   public static let defaultModel = "openai/whisper-base"
+  public static let defaultVADModel = "mlx-community/silero-vad"
   public static let windowSamples = 24 * DictationPCMConverter.sampleRate
   public static let previewSamples = 2 * DictationPCMConverter.sampleRate
+  /// Padding kept around each detected speech span before it reaches Whisper.
+  public static let speechPaddingSeconds = 0.150
 
   private let client: any OnDeviceMLXSessionProtocol
   private let language: MLXTranscriptionLanguage
   private let model: String
   private let hotwords: [String]
+  private let vadModel: String?
 
   public init(
     client: any OnDeviceMLXSessionProtocol = PensieveMLXClient(),
-    language: MLXTranscriptionLanguage, model: String = Self.defaultModel, hotwords: [String]
+    language: MLXTranscriptionLanguage, model: String = Self.defaultModel, hotwords: [String],
+    vadModel: String? = nil
   ) {
     self.client = client
     self.language = language
     self.model = model
     self.hotwords = hotwords
+    self.vadModel = vadModel.flatMap { $0.isEmpty ? nil : $0 }
   }
 
   public func transcribe<Frames: AsyncSequence>(
@@ -95,15 +101,20 @@ public struct DictationPipeline: Sendable {
     guard pcm.contains(where: { $0 != 0 }) else {
       return DictationTranscript(text: "", words: [])
     }
-    let request = MLXRequest(
-      operation: .transcribe(pcm16kMono: pcm, language: language, hotwords: hotwords), model: model)
     return try await withThrowingTaskGroup(of: DictationTranscript.self) { tasks in
       tasks.addTask {
+        guard let window = try await self.speechWindow(pcm) else {
+          return DictationTranscript(text: "", words: [])
+        }
+        let request = MLXRequest(
+          operation: .transcribe(
+            pcm16kMono: window, language: self.language, hotwords: self.hotwords),
+          model: self.model)
         let timeOffset = Double(sampleOffset) / Double(DictationPCMConverter.sampleRate)
         var transcript: DictationTranscript?
-        for try await event in client.events(for: request) {
+        for try await event in self.client.events(for: request) {
           if case .transcription(let text, let tag, let words) = event {
-            guard tag == language else { throw MLXServiceError.invalidRequest }
+            guard self.accepts(tag) else { throw MLXServiceError.invalidRequest }
             transcript = DictationTranscript(
               text: text.trimmingCharacters(in: .whitespacesAndNewlines),
               words: words.map {
@@ -123,5 +134,61 @@ public struct DictationPipeline: Sendable {
       guard let transcript = try await tasks.next() else { throw MLXServiceError.interrupted }
       return transcript
     }
+  }
+
+  /// Auto keeps Polish, English, and an unresolved tag. An explicit selection
+  /// still has to match the event exactly.
+  private func accepts(_ tag: MLXTranscriptionLanguage) -> Bool {
+    switch language {
+    case .auto: tag == .auto || tag == .polish || tag == .english
+    case .polish, .english: tag == language
+    }
+  }
+
+  /// `nil` means the window is silent and Whisper must not run.
+  /// A missing VAD model falls open to the original samples.
+  private func speechWindow(_ pcm: [Float]) async throws -> [Float]? {
+    guard let vadModel else { return pcm }
+    let request = MLXRequest(operation: .detectSpeech(pcm16kMono: pcm), model: vadModel)
+    do {
+      var ranges: [Range<Double>]?
+      for try await event in client.events(for: request) {
+        if case .speechRanges(let detected) = event { ranges = detected }
+      }
+      guard let ranges else { return pcm }
+      if ranges.isEmpty { return nil }
+      let spoken = Self.speechSamples(in: pcm, ranges: ranges)
+      return spoken.isEmpty ? nil : spoken
+    } catch MLXServiceError.modelUnavailable {
+      return pcm
+    }
+  }
+
+  /// Speech ranges arrive in seconds. Each span grows by `speechPaddingSeconds`
+  /// and is clamped to the window before the spans are concatenated.
+  static func speechSamples(in pcm: [Float], ranges: [Range<Double>]) -> [Float] {
+    let rate = Double(DictationPCMConverter.sampleRate)
+    let pad = speechPaddingSeconds
+    var spans: [Range<Int>] = []
+    spans.reserveCapacity(ranges.count)
+    for range in ranges {
+      let start = max(0, Int(((range.lowerBound - pad) * rate).rounded(.down)))
+      let end = min(pcm.count, Int(((range.upperBound + pad) * rate).rounded(.up)))
+      if start < end { spans.append(start..<end) }
+    }
+    guard !spans.isEmpty else { return [] }
+    spans.sort { $0.lowerBound < $1.lowerBound }
+    var merged: [Range<Int>] = []
+    for span in spans {
+      if let last = merged.last, span.lowerBound <= last.upperBound {
+        merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, span.upperBound)
+      } else {
+        merged.append(span)
+      }
+    }
+    var samples: [Float] = []
+    samples.reserveCapacity(merged.reduce(0) { $0 + $1.count })
+    for span in merged { samples.append(contentsOf: pcm[span]) }
+    return samples
   }
 }

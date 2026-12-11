@@ -18,7 +18,9 @@ enum DictationSmoke {
     guard args.count >= 4, let language = MLXTranscriptionLanguage(rawValue: args[0]),
       ["openai/whisper-tiny", DictationPipeline.defaultModel].contains(args[1])
     else {
-      print("usage: PensieveMLXSmoke --dictation pl-PL|en-US owner/tiny-or-base output.json file…")
+      print(
+        "usage: PensieveMLXSmoke --dictation auto|pl-PL|en-US owner/tiny-or-base output.json file…"
+      )
       throw Smoke.Failure.usage
     }
     let pipeline = DictationPipeline(language: language, model: args[1], hotwords: [])

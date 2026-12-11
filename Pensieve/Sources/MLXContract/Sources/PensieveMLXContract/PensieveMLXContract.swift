@@ -10,13 +10,28 @@ public enum MLXPriority: String, Codable, Sendable {
 }
 
 public enum MLXTranscriptionLanguage: String, CaseIterable, Codable, Sendable {
+  case auto = "auto"
   case polish = "pl-PL"
   case english = "en-US"
 
-  public var whisperCode: String {
+  /// Whisper ISO 639-1 code. `nil` asks the engine to detect the language.
+  public var whisperCode: String? {
     switch self {
+    case .auto: nil
     case .polish: "pl"
     case .english: "en"
+    }
+  }
+
+  /// Tag carried on a transcription event.
+  /// An explicit selection stays put. Auto maps a detected Whisper code, and
+  /// anything other than Polish or English stays `.auto`.
+  public func tag(detected code: String?) -> MLXTranscriptionLanguage {
+    guard self == .auto else { return self }
+    switch code?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "pl", "polish": return .polish
+    case "en", "english": return .english
+    default: return .auto
     }
   }
 }
