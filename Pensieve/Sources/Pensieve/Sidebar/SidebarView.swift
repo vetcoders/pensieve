@@ -50,17 +50,22 @@ struct SidebarView: View {
     VStack(spacing: 0) {
       header
 
-      if !appState.hasWorkspaceContent, windowRegistry.openDocuments.isEmpty {
-        if Self.showsEmptyPlaceholder(isEmpty: true, activity: appState.workspaceActivity) {
-          emptyState
+      Group {
+        if !appState.hasWorkspaceContent, windowRegistry.openDocuments.isEmpty {
+          if Self.showsEmptyPlaceholder(isEmpty: true, activity: appState.workspaceActivity) {
+            emptyState
+          } else {
+            openingPlaceholder
+          }
+        } else if appState.isSearchingWorkspace {
+          searchResults
         } else {
-          openingPlaceholder
+          explorer
         }
-      } else if appState.isSearchingWorkspace {
-        searchResults
-      } else {
-        explorer
       }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+      sidebarFooter
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .onAppear {
@@ -110,6 +115,7 @@ struct SidebarView: View {
         .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
         .help("New File")
+        .foregroundStyle(Color(Self.chromeAccentColor(for: themeManager.skin.tokens)))
         .accessibilityIdentifier("pensieve.sidebar.newFile")
 
         Button("New Folder", systemImage: "folder.badge.plus") {
@@ -119,6 +125,11 @@ struct SidebarView: View {
         .buttonStyle(.borderless)
         .help("New Folder")
         .disabled(rootCreationURL == nil)
+        .foregroundStyle(
+          rootCreationURL == nil
+            ? Color.secondary
+            : Color(Self.chromeAccentColor(for: themeManager.skin.tokens))
+        )
         .accessibilityIdentifier("pensieve.sidebar.newFolder")
       }
 
@@ -207,9 +218,67 @@ struct SidebarView: View {
     .pickerStyle(.segmented)
     .labelsHidden()
     .controlSize(.small)
+    .tint(Color(Self.chromeAccentColor(for: themeManager.skin.tokens)))
     .accessibilityIdentifier("pensieve.sidebar.tabStrip")
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
+  }
+
+  /// Theme and flavor stay reachable when the editor status bar is hidden
+  /// (Welcome, cold launch, empty workspace). No opaque fill: the split view's
+  /// Liquid Glass capsule is the sidebar material.
+  private var sidebarFooter: some View {
+    VStack(spacing: 0) {
+      Rectangle()
+        .fill(themeBorder.opacity(0.45))
+        .frame(height: 0.5)
+
+      Menu {
+        Picker("Theme", selection: $themeManager.skin) {
+          ForEach(PensieveTheme.allCases) { skin in
+            Label(skin.displayName, systemImage: skin.systemImage).tag(skin)
+          }
+        }
+        .pickerStyle(.menu)
+
+        Picker("Flavor", selection: $themeManager.current) {
+          ForEach(ThemeManager.Theme.allCases) { flavor in
+            Text(flavor.displayName).tag(flavor)
+          }
+        }
+        .pickerStyle(.menu)
+      } label: {
+        HStack(spacing: 6) {
+          Circle()
+            .fill(Color(Self.chromeAccentColor(for: themeManager.skin.tokens)))
+            .frame(width: 6, height: 6)
+          Image(systemName: themeManager.skin.systemImage)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(themeText)
+          Text(themeManager.skin.displayName)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(themeText)
+          Spacer(minLength: 4)
+          Text(themeManager.current.displayName)
+            .font(.system(size: 10))
+            .foregroundStyle(themeMuted)
+          Image(systemName: "chevron.up.chevron.down")
+            .font(.system(size: 10))
+            .foregroundStyle(themeMuted)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .menuStyle(.borderlessButton)
+      .padding(.horizontal, 10)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+      .help("Reading theme")
+      .accessibilityIdentifier("pensieve.sidebar.themePicker")
+    }
+    .frame(height: 28)
+    .frame(maxWidth: .infinity)
   }
 
   private var openFilesList: some View {
