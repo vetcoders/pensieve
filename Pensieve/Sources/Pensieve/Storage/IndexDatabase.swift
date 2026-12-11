@@ -8,6 +8,7 @@ final class IndexDatabase {
   static let shared = IndexDatabase()
 
   private var databasePool: DatabasePool?
+  private var semanticBackfillTask: Task<Void, Never>?
   private(set) var databaseURL: URL?
   private let configuredDatabaseURL: URL?
   private let searchIndexBatchSize: Int
@@ -282,6 +283,7 @@ final class IndexDatabase {
     // Set in the same one-way step, so "the funnel is closed" and "an accepted write must stop
     // building" can never disagree. See `terminationLatch`.
     terminationLatch.close()
+    semanticBackfillTask?.cancel()
     pendingIndexBatchTruncationRetry?.cancel()
     pendingIndexBatchTruncationRetry = nil
     // Past the latch nothing is owed: `scheduleIndexBatchMaintenance()` refuses anyway, so a
@@ -481,7 +483,11 @@ final class IndexDatabase {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
     let pool = try DatabasePool(path: url.path, configuration: makeConfiguration())
+    try makeMigrator().migrate(pool)
+    return pool
+  }
 
+  nonisolated static func makeMigrator() -> DatabaseMigrator {
     var migrator = DatabaseMigrator()
     migrator.registerMigration("mvp_workspace_search_fts") { db in
       try db.execute(
@@ -499,8 +505,38 @@ final class IndexDatabase {
           """)
     }
     registerIndexV2Migrations(&migrator)
-    try migrator.migrate(pool)
-    return pool
+    migrator.registerMigration("b2_v3_document_chunk_embeddings") { db in
+      try db.execute(
+        sql: """
+          ALTER TABLE document_chunks ADD COLUMN embedding BLOB;
+          ALTER TABLE document_chunks ADD COLUMN embedding_model TEXT;
+          ALTER TABLE document_chunks ADD COLUMN updated_at INTEGER;
+          CREATE TABLE document_embedding_state (
+              document_id INTEGER PRIMARY KEY REFERENCES documents(id),
+              embedding_model TEXT NOT NULL
+          );
+
+          -- The scaffolding permitted duplicate slots. Keep the earliest row in each.
+          DELETE FROM document_chunks WHERE id NOT IN (
+              SELECT MIN(id) FROM document_chunks GROUP BY document_id, chunk_index
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_document_chunks_doc_idx
+          ON document_chunks(document_id, chunk_index);
+
+          CREATE TRIGGER documents_bd_chunks BEFORE DELETE ON documents BEGIN
+              DELETE FROM document_chunks WHERE document_id = OLD.id;
+              DELETE FROM document_embedding_state WHERE document_id = OLD.id;
+          END;
+
+          CREATE TRIGGER documents_au_invalidate_embeddings
+          AFTER UPDATE OF body ON documents
+          WHEN OLD.body IS NOT NEW.body
+          BEGIN
+              DELETE FROM document_embedding_state WHERE document_id = NEW.id;
+          END;
+          """)
+    }
+    return migrator
   }
 
   /// B-2 IndexDatabase v2 schema (I-01, Wave A foundation).
@@ -922,6 +958,7 @@ final class IndexDatabase {
         // on it through `drainPendingIndexWrites()`, which tracks it, rather than through
         // `waitForPendingReindex()`, which no longer does.
         await self.scheduleIndexBatchMaintenance()
+        await self.startSemanticBackfill(documents: documents, pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         Self.logAbandonedWriteAfterTermination("reindexInBackground")
@@ -1234,6 +1271,7 @@ final class IndexDatabase {
         // inside `performMaintenanceInBackground` keeps this to a no-op until the log actually grows.
         // Armed rather than awaited — see `scheduleIndexBatchMaintenance()`.
         await self.scheduleIndexBatchMaintenance()
+        await self.startSemanticBackfill(documents: documents, pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         Self.logAbandonedWriteAfterTermination("updateSearchIndexInBackground")
@@ -1999,6 +2037,7 @@ final class IndexDatabase {
         // takes. The WAL-size throttle keeps a small save free: it stats one file and returns.
         // Armed rather than awaited — see `scheduleIndexBatchMaintenance()`.
         await self.scheduleIndexBatchMaintenance()
+        await self.startSemanticBackfill(documents: [document], pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         // R17 routing: an abandonment is a decision the quit made, not an error the user can act on,
@@ -2041,6 +2080,97 @@ final class IndexDatabase {
       report(error, appState: appState, action: "search Pensieve index")
       return []
     }
+  }
+
+  /// Embed the current indexed body. A concurrent save or deletion supersedes this work.
+  func indexDocumentEmbeddings(
+    workspaceID: String, relativePath: String, markdown: String,
+    provider: any DocumentEmbeddingProviding
+  ) async throws {
+    guard let pool = await ensureOpenInBackground(into: nil) else { return }
+    let latch = terminationLatch
+    try await SemanticChunkIndex.update(
+      workspaceID: workspaceID, path: relativePath, markdown: markdown,
+      provider: provider, pool: pool,
+      checkWrite: { try Self.abandonIfClosedForTermination(latch) })
+  }
+
+  func semanticSearch(
+    queryVector: [Float], documents: [DocumentRef], limit: Int = 20,
+    minimumSimilarity: Float = 0.25
+  ) throws -> [WorkspaceSearchResult] {
+    guard !documents.isEmpty, let query = SemanticChunkIndex.Vector(queryVector),
+      let pool = ensureOpen(into: nil)
+    else { return [] }
+    return try Self.rankSemanticMatches(
+      queryVector: query, documents: documents, limit: limit,
+      minimumSimilarity: minimumSimilarity, model: nil, pool: pool)
+  }
+
+  func hybridSearchInBackground(
+    query: String, documents: [DocumentRef], limit: Int = 20,
+    embeddingProvider: (any DocumentEmbeddingProviding)? = nil
+  ) async -> [WorkspaceSearchResult] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !documents.isEmpty, limit > 0 else { return [] }
+
+    async let lexical = searchInBackground(query: trimmed, documents: documents, limit: limit)
+    guard let provider = embeddingProvider,
+      let vector = try? await provider.embed(trimmed), !Task.isCancelled,
+      let queryVector = SemanticChunkIndex.Vector(vector),
+      let pool = await ensureOpenInBackground(into: nil)
+    else { return await lexical }
+
+    let model = provider.model
+    let semantic = try? await Task.detached(priority: .userInitiated) {
+      try Self.rankSemanticMatches(
+        queryVector: queryVector, documents: documents, limit: limit,
+        minimumSimilarity: 0.25, model: model, pool: pool)
+    }.value
+    startSemanticBackfill(documents: documents, provider: provider, pool: pool)
+    guard let semantic, !semantic.isEmpty else { return await lexical }
+    return SemanticChunkIndex.fuse(lexical: await lexical, semantic: semantic, limit: limit)
+  }
+
+  private nonisolated static func rankSemanticMatches(
+    queryVector: SemanticChunkIndex.Vector, documents: [DocumentRef], limit: Int,
+    minimumSimilarity: Float, model: String?, pool: DatabasePool
+  ) throws -> [WorkspaceSearchResult] {
+    try SemanticChunkIndex.search(
+      query: queryVector, documents: documents, limit: limit, minimumSimilarity: minimumSimilarity,
+      model: model, scope: semanticScope(for: documents), pool: pool)
+  }
+
+  private nonisolated static func semanticScope(for documents: [DocumentRef])
+    -> (predicate: String, arguments: StatementArguments)
+  {
+    let scope = searchScope(for: documents)
+    return scopePredicate(rootScopes: Array(scope.rootScopes), includeAdHoc: scope.includeAdHoc)
+  }
+
+  /// Writes prime the index, and Ask backfills any remaining FTS-only documents (including
+  /// cached workspaces opened without a reindex). A single utility pass keeps XPC outside SQLite.
+  private func startSemanticBackfill(
+    documents: [DocumentRef],
+    provider: (any DocumentEmbeddingProviding)? = DefaultMLXEmbeddingProvider.ifAvailable(),
+    pool: DatabasePool
+  ) {
+    guard !documents.isEmpty, let provider, semanticBackfillTask == nil,
+      !terminationLatch.isClosedForTermination
+    else { return }
+    let latch = terminationLatch
+    semanticBackfillTask = Task.detached(priority: .utility) { [weak self] in
+      try? await SemanticChunkIndex.backfill(
+        documents: documents, provider: provider, scope: Self.semanticScope(for: documents),
+        pool: pool,
+        checkWrite: { try Self.abandonIfClosedForTermination(latch) })
+      await self?.finishSemanticBackfill()
+    }
+  }
+
+  private func finishSemanticBackfill() {
+    semanticBackfillTask = nil
+    scheduleIndexBatchMaintenance()
   }
 
   func backlinksInBackground(
@@ -2219,6 +2349,7 @@ final class IndexDatabase {
         }
         malloc_zone_pressure_relief(nil, 0)
       }.value
+      startSemanticBackfill(documents: documents, pool: pool)
     } catch is IndexWriteAbandonedAfterTermination {
       Self.logAbandonedWriteAfterTermination("upsertWorkspace")
     } catch {

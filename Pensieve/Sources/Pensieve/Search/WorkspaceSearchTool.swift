@@ -1,12 +1,6 @@
 import Foundation
 
-/// Agent-facing search over the current workspace's `document_fts` index.
-///
-/// The sidebar keeps `IndexDatabase.search` (default limit 50, its own ~160
-/// character window). This tool does not add a method to that hub: it calls
-/// `search` and then reads each hit's file for a snippet of at most 320
-/// characters. Result order is whatever `search` already returned — bm25, then
-/// date — and is not re-sorted by `updated_at`.
+/// Agent-facing workspace search with up to 320 characters of on-disk context per hit.
 @MainActor
 enum WorkspaceSearchTool {
   /// Name the host cut binds. This cut only owns the contract behind it.
@@ -51,13 +45,15 @@ enum WorkspaceSearchTool {
 
   /// Production callbacks keep GRDB and full-file snippet work off the UI actor.
   static func workspaceSearchInBackground(
-    query: String, limit: Int? = nil, documents: [DocumentRef], database: IndexDatabase
+    query: String, limit: Int? = nil, documents: [DocumentRef], database: IndexDatabase,
+    embeddingProvider: (any DocumentEmbeddingProviding)? = DefaultMLXEmbeddingProvider.ifAvailable()
   ) async throws -> String {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { throw Failure.missingQuery }
     let resolvedLimit = try resolveLimit(limit)
-    let results = await database.searchInBackground(
-      query: trimmed, documents: documents, limit: resolvedLimit)
+    let results = await database.hybridSearchInBackground(
+      query: trimmed, documents: documents, limit: resolvedLimit,
+      embeddingProvider: embeddingProvider)
     return try await Task.detached(priority: .userInitiated) {
       try autoreleasepool { try encode(query: trimmed, results: results) }
     }.value
@@ -130,22 +126,20 @@ enum WorkspaceSearchTool {
     return formatter.string(from: date)
   }
 
-  /// Snippet is cut from the file on disk, not from `WorkspaceSearchResult.snippet`.
-  /// The index window is about 160 characters and is the sidebar's, not the tool's.
+  /// Cut from the file on disk, using a semantic chunk prefix if no query term is present.
   nonisolated private static func fileSnippet(for result: WorkspaceSearchResult, query: String)
     -> String
   {
     let url = result.document.url.standardizedFileURL
     guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
-    let collapsed =
-      text
-      .replacingOccurrences(of: "\n", with: " ")
-      .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let collapsed = collapseWhitespace(text)
     guard !collapsed.isEmpty else { return "" }
     guard collapsed.count > snippetCharacterLimit else { return collapsed }
 
-    let anchor = matchStart(in: collapsed, query: query) ?? collapsed.startIndex
+    let anchor =
+      matchStart(in: collapsed, query: query)
+      ?? result.semanticSnippet.flatMap { semanticStart(in: collapsed, chunk: $0) }
+      ?? collapsed.startIndex
     let anchorOffset = collapsed.distance(from: collapsed.startIndex, to: anchor)
     let startOffset = max(0, anchorOffset - snippetCharacterLimit / 2)
     let start = collapsed.index(collapsed.startIndex, offsetBy: startOffset)
@@ -163,6 +157,17 @@ enum WorkspaceSearchTool {
       return String(collapsed[back..<end].prefix(snippetCharacterLimit))
     }
     return String(collapsed[start..<end].prefix(snippetCharacterLimit))
+  }
+
+  nonisolated private static func collapseWhitespace(_ text: String) -> String {
+    text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  nonisolated private static func semanticStart(in text: String, chunk: String) -> String.Index? {
+    let collapsed = collapseWhitespace(chunk)
+    guard !collapsed.isEmpty else { return nil }
+    return text.range(of: String(collapsed.prefix(80)))?.lowerBound
   }
 
   nonisolated private static func matchStart(in text: String, query: String) -> String.Index? {
