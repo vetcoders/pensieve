@@ -29,7 +29,7 @@ lists_file_inside() {
 
 # A cleaned source package: no .build at all yet (the --clean path).
 PKG_DIR="$fixture/Pensieve"
-mkdir -p "$PKG_DIR"
+mkdir -p "$PKG_DIR/MLXService"
 (
     # shellcheck disable=SC1091
     source "$fixture/lease.sh"
@@ -38,12 +38,15 @@ mkdir -p "$PKG_DIR"
     self="$(/bin/sh -c 'echo "$PPID"')"
     /usr/sbin/lsof -n -w -Fn -p "$self" | lists_file_inside "$PKG_DIR/.build" \
         || die "FAIL: the lease block holds no open file inside $PKG_DIR/.build"
+    /usr/sbin/lsof -n -w -Fn -p "$self" | lists_file_inside "$PKG_DIR/MLXService/.build" \
+        || die "FAIL: the lease block holds no open file inside $PKG_DIR/MLXService/.build"
     # swift, codesign and friends inherit the hold. Asked about a live child, not
     # about lsof itself: lsof closes inherited descriptors when it starts.
     /bin/sleep 5 &
     child=$!
     inherited=0
     /usr/sbin/lsof -n -w -Fn -p "$child" | lists_file_inside "$PKG_DIR/.build" || inherited=$?
+    /usr/sbin/lsof -n -w -Fn -p "$child" | lists_file_inside "$PKG_DIR/MLXService/.build" || inherited=$?
     kill "$child" 2>/dev/null || true
     wait "$child" 2>/dev/null || true
     [[ "$inherited" == 0 ]] || die "FAIL: a child process of the release does not inherit the hold"
@@ -52,14 +55,23 @@ mkdir -p "$PKG_DIR"
 if /usr/sbin/lsof -n -w -Fn -p "$$" | lists_file_inside "$PKG_DIR/.build"; then
     die "FAIL: the hold leaked into the caller after the release subshell ended"
 fi
+if /usr/sbin/lsof -n -w -Fn -p "$$" | lists_file_inside "$PKG_DIR/MLXService/.build"; then
+    die "FAIL: the MLXService hold leaked into the caller after the release subshell ended"
+fi
 
-# A symlinked .build is refused, like every other release cleanup of that path.
-rm -rf "$PKG_DIR/.build"
+# A symlinked .build (or MLXService/.build) is refused, like every other release cleanup of that path.
+rm -rf "$PKG_DIR/.build" "$PKG_DIR/MLXService/.build"
 mkdir -p "$fixture/elsewhere"
 ln -s "$fixture/elsewhere" "$PKG_DIR/.build"
 # shellcheck disable=SC1091
 if (source "$fixture/lease.sh") 2>/dev/null; then
     die "FAIL: the lease block accepted a symlinked SwiftPM build root"
+fi
+rm -f "$PKG_DIR/.build"
+ln -s "$fixture/elsewhere" "$PKG_DIR/MLXService/.build"
+# shellcheck disable=SC1091
+if (source "$fixture/lease.sh") 2>/dev/null; then
+    die "FAIL: the lease block accepted a symlinked MLXService SwiftPM build root"
 fi
 
 # Ordering: the hold is taken before the source graph is resolved and before the
