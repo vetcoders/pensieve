@@ -68,8 +68,7 @@ final class CodexAccountTests: XCTestCase {
   }
 
   func testSignedInAccountOnTheAPIKeyLaneAdoptsCodexUntilPinned() async {
-    let defaults = UserDefaults(suiteName: "pensieve.tests.codex-ask-lane")!
-    defaults.removePersistentDomain(forName: "pensieve.tests.codex-ask-lane")
+    let defaults = makeEphemeralDefaults(prefix: "pensieve.tests.codex-ask-lane")
     let bridge = FakeCodexAccountBridge(signedIn: true, laneProviderID: "anthropic-messages")
     let account = CodexAccount(bridge: bridge, signInAllowed: true, laneChoiceDefaults: defaults)
     await account.refresh()
@@ -108,8 +107,7 @@ final class CodexAccountTests: XCTestCase {
   }
 
   func testAPinnedGrokLaneIsNotStolenByCodex() async {
-    let defaults = UserDefaults(suiteName: "pensieve.tests.codex-respects-grok-pin")!
-    defaults.removePersistentDomain(forName: "pensieve.tests.codex-respects-grok-pin")
+    let defaults = makeEphemeralDefaults(prefix: "pensieve.tests.codex-respects-grok-pin")
     GrokAccount.pinAccount(GrokAccount.providerID, defaults: defaults)
     let bridge = FakeCodexAccountBridge(
       signedIn: true, grokSignedIn: true, laneProviderID: "anthropic-messages")
@@ -122,9 +120,7 @@ final class CodexAccountTests: XCTestCase {
   }
 
   func testBothAccountSurfacesFollowEveryExplicitSelectionIncludingOpenAIAPIKey() async {
-    let suite = "pensieve.tests.ask-routing.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = makeEphemeralDefaults(prefix: "pensieve.tests.ask-routing")
     let bridge = FakeCodexAccountBridge(
       signedIn: true, grokSignedIn: true, laneProviderID: "xai-responses")
     let state = AskAccountState(bridge: bridge, defaults: defaults)
