@@ -1098,7 +1098,6 @@ document/workspace root may host it. A background root cannot reopen the panel
 or overwrite its presentation. Ask visibility/mode preferences are read once by
 the application owner and written by it, rather than mirrored by every tab.
 
-Ask and Dictation use the current Pensieve theme for their glass, native
-appearance, text and controls. Their native traffic lights are hidden; the
-in-content close control is the single visible dismiss affordance. Native
-resizing and Ask's Always on Top toggle remain available.
+Ask uses the current Pensieve theme for its glass, native appearance, text and
+controls. Its in-content close button dismisses the panel. Native resizing and
+Ask's Always on Top toggle remain available.

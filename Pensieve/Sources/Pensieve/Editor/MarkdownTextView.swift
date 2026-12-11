@@ -277,11 +277,47 @@ class MarkdownTextView: NSTextView {
       addSubview(ghostField)
     }
     ghostField.stringValue = suggestion
-    ghostField.font = font ?? MonoFontResolver.font(family: monoFamily, size: 14)
+    ghostField.font = autocompleteGhostFont(caretLocation: caretLocation)
     ghostField.sizeToFit()
     ghostField.setFrameOrigin(
       autocompleteGhostOrigin(caretLocation: caretLocation, size: ghostField.frame.size))
     autocompleteGhostField = ghostField
+  }
+
+  /// Face the visible ghost is drawn in; `nil` while no ghost is shown.
+  var autocompleteGhostFont: NSFont? { autocompleteGhostField?.font }
+
+  /// The ghost wears the face of the text it continues: the font of the character before the
+  /// caret, or of the line's first character when the caret opens a line. It used to read
+  /// `NSTextView.font`, which is the FIRST character's rendered face — a heading on most markdown
+  /// documents — so every suggestion came out bold and heading-sized (2026-11-19). Same trap
+  /// `applyTheme` documents for the caret.
+  private func autocompleteGhostFont(caretLocation: Int) -> NSFont {
+    if let storage = textStorage, storage.length > 0 {
+      let text = storage.string as NSString
+      let location = min(max(caretLocation, 0), storage.length)
+      let isLineBreak: (Int) -> Bool = { index in
+        let character = text.character(at: index)
+        return character == 0x0A || character == 0x0D
+      }
+      let probe: Int? =
+        if location > 0, !isLineBreak(location - 1) {
+          location - 1
+        } else if location < storage.length, !isLineBreak(location) {
+          location
+        } else {
+          nil
+        }
+      if let probe {
+        if let face = storage.attribute(.font, at: probe, effectiveRange: nil) as? NSFont {
+          return face
+        }
+      }
+    }
+    if let face = typingAttributes[.font] as? NSFont {
+      return face
+    }
+    return MonoFontResolver.font(family: monoFamily, size: 14)
   }
 
   func dismissAutocompleteGhost() {
@@ -463,23 +499,39 @@ class MarkdownTextView: NSTextView {
 
   @discardableResult
   func pasteTableIfNeeded(from pasteboard: NSPasteboard) -> Bool {
-    guard tableTidyOnPaste else { return false }
     guard let raw = pasteboard.string(forType: .string) else { return false }
-    guard TableNormalizer.containsTableSmell(raw) else { return false }
+    return pasteTableIfNeeded(raw)
+  }
 
-    let normalized = TableNormalizer.normalize(raw, asciiSafe: asciiSafeTables)
-    guard normalized != raw else { return false }
-
-    let insertionRange = selectedRange()
-    guard let textStorage, NSMaxRange(insertionRange) <= (textStorage.string as NSString).length
-    else {
+  @discardableResult
+  func pasteTableIfNeeded(_ raw: String) -> Bool {
+    guard isEditable, tableTidyOnPaste, TableNormalizer.containsTableSmell(raw) else {
       return false
     }
-    textStorage.replaceCharacters(in: insertionRange, with: normalized)
-    setSelectedRange(
-      NSRange(location: insertionRange.location + (normalized as NSString).length, length: 0))
-    didChangeText()
-    registerSmartPasteUndo(location: insertionRange.location, current: normalized, replacement: raw)
+    let insertionRange = selectedRange()
+    let source = string
+    guard let selection = Range(insertionRange, in: source) else { return false }
+    let normalized = TableNormalizer.normalize(
+      raw, asciiSafe: asciiSafeTables, source: .paste, prefix: source[..<selection.lowerBound],
+      suffix: source[selection.upperBound...])
+    guard normalized != raw else { return false }
+    if !selection.isEmpty {
+      // AppKit undo restores the actual text replaced by this paste.
+      _ = insertTextAtSelection(normalized)
+      return true
+    }
+
+    // With no selection the existing first Undo restores the raw clipboard
+    // text. Avoid registering both AppKit's insertion and the custom undo
+    // for the same range in one undo group.
+    let manager = undoManager
+    manager?.disableUndoRegistration()
+    let accepted = insertTextAtSelection(normalized)
+    manager?.enableUndoRegistration()
+    if accepted {
+      registerSmartPasteUndo(
+        location: insertionRange.location, current: normalized, replacement: raw)
+    }
     return true
   }
 
@@ -499,48 +551,6 @@ class MarkdownTextView: NSTextView {
       NSRange(location: insertionRange.location + (text as NSString).length, length: 0))
     didChangeText()
     return true
-  }
-
-  /// Inserts speech at the current selection as prose rather than gluing the
-  /// transcript to adjacent Markdown tokens. Dictation commonly arrives
-  /// trimmed, so the editor owns boundary whitespace using the surrounding
-  /// UTF-16 selection that AppKit already uses.
-  @discardableResult
-  func insertDictationAtSelection(_ transcript: String) -> Bool {
-    let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !cleaned.isEmpty else { return false }
-
-    let selection = selectedRange()
-    let source = string as NSString
-    guard NSMaxRange(selection) <= source.length else { return false }
-
-    var insertion = cleaned
-    if selection.location > 0 {
-      let previous = source.substring(with: NSRange(location: selection.location - 1, length: 1))
-      if Self.dictationNeedsLeadingSpace(after: previous) {
-        insertion = " " + insertion
-      }
-    }
-
-    let trailingLocation = NSMaxRange(selection)
-    if trailingLocation < source.length {
-      let next = source.substring(with: NSRange(location: trailingLocation, length: 1))
-      if Self.dictationNeedsTrailingSpace(before: next) {
-        insertion += " "
-      }
-    }
-
-    return insertTextAtSelection(insertion)
-  }
-
-  private static func dictationNeedsLeadingSpace(after character: String) -> Bool {
-    guard character.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
-    return character.rangeOfCharacter(from: CharacterSet(charactersIn: "([{“‘")) == nil
-  }
-
-  private static func dictationNeedsTrailingSpace(before character: String) -> Bool {
-    guard character.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
-    return character.rangeOfCharacter(from: CharacterSet(charactersIn: ".,!?;:)]}”’")) == nil
   }
 
   private func registerSmartPasteUndo(location: Int, current: String, replacement: String) {

@@ -56,6 +56,8 @@
     <string>public.app-category.productivity</string>
     <key>NSHumanReadableCopyright</key>
     <string>𝚅𝚒𝚋𝚎𝚌𝚛𝚊𝚏𝚝𝚎𝚍. with AI Agents by Vetcoders (c)2024-2026 LibraxisAI</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Pensieve uses the microphone to transcribe dictation on this Mac.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSSupportsAutomaticTermination</key>
@@ -70,10 +72,6 @@
          unbundled binary (no Info.plist, so no such promise) entered it every time. -->
     <key>NSSupportsSuddenTermination</key>
     <false/>
-    <key>NSMicrophoneUsageDescription</key>
-    <string>Pensieve needs access to your microphone to transcribe your speech into text.</string>
-    <key>NSSpeechRecognitionUsageDescription</key>
-    <string>Pensieve needs access to speech recognition to transcribe your voice notes.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>CFBundleDocumentTypes</key>

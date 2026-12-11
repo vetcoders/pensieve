@@ -51,7 +51,7 @@ final class TableNormalizerTests: XCTestCase {
     )
   }
 
-  func testContinuationRowsMergeIntoPreviousRow() {
+  func testEmptyLeadingCellIsAnIndependentMarkdownRow() {
     let input = """
       | Item | Notes |
       |------|-------|
@@ -60,15 +60,7 @@ final class TableNormalizerTests: XCTestCase {
       | B | done |
       """
 
-    XCTAssertEqual(
-      TableNormalizer.normalize(input),
-      """
-      | Item | Notes |
-      |---|---|
-      | A | first wrapped |
-      | B | done |
-      """
-    )
+    XCTAssertEqual(TableNormalizer.normalize(input), input)
   }
 
   func testRaggedAmbiguousInputIsLeftUnchanged() {
@@ -113,19 +105,12 @@ final class TableNormalizerTests: XCTestCase {
       | \u{2318}C | \u{2713} |
       """
 
-    XCTAssertEqual(
-      TableNormalizer.normalize(input),
-      """
-      | Key | Done |
-      |---|---|
-      | \u{2318}C | \u{2713} |
-      """
-    )
+    XCTAssertEqual(TableNormalizer.normalize(input), input)
     XCTAssertEqual(
       TableNormalizer.normalize(input, asciiSafe: true),
       """
       | Key | Done |
-      |---|---|
+      |-----|------|
       | CmdC | [x] |
       """
     )
@@ -135,6 +120,87 @@ final class TableNormalizerTests: XCTestCase {
     XCTAssertEqual(TableNormalizer.normalize(""), "")
     XCTAssertEqual(TableNormalizer.normalize("plain\ntext"), "plain\ntext")
     XCTAssertFalse(TableNormalizer.containsTableSmell("plain\ntext"))
+  }
+
+  func testExistingTablesAndCodeRetainEveryCellAndLineEnding() {
+    let source = [
+      "– prose", "| A | B |", "|:---|---:|", #"| A\|B | 17 |"#,
+      "| | 10 mg |", "| - | - |", "", "```text", "| a | b |", "| c | d |", "```", "",
+    ]
+    .joined(separator: "\r\n")
+    XCTAssertEqual(TableNormalizer.normalize(source, asciiSafe: true), source)
+  }
+
+  func testAmbiguousWidthIsNeverTruncatedToTheMajorityWidth() {
+    let source = "| a | b |\n| x | y | 17 |\n| c | d |"
+    XCTAssertEqual(TableNormalizer.normalize(source), source)
+  }
+
+  func testUnicodeSeparatorsCannotCloseCodeFenceOrShiftSelectionLines() {
+    let rows = "│ A │ B │\r\n│ 1 │ 2 │"
+    for separator in ["\u{2028}", "\u{2029}"] {
+      let prefix = "```text\rcode" + separator + "```\r\n"
+      let suffix = "\n```"
+      let source = prefix + rows + suffix
+      XCTAssertEqual(TableNormalizer.normalize(source), source)
+      XCTAssertEqual(
+        TableNormalizer.normalize(rows, source: .paste, prefix: prefix[...], suffix: suffix[...]),
+        rows)
+      XCTAssertEqual(
+        TableNormalizer.normalize(rows, source: .paste, prefix: ("partial" + separator)[...]),
+        rows)
+    }
+  }
+
+  func testAutomaticPastePreservesNegativeMarkdownFixtures() {
+    for input in [
+      "| A | B |\n| xxx | yyy |\n| 1 | 2 |",
+      "| A | B |\n| 1 | 2 |",
+      "| A | B | C |\n| --- | --- |\n| 1 | 2 | 3 |",
+    ] {
+      XCTAssertEqual(TableNormalizer.normalize(input, source: .paste), input)
+    }
+  }
+
+  @MainActor
+  func testSelectionInsideFenceIsProtectedForPasteAndExplicitTidy() {
+    let terminal = "│ A │ B │\n│ 1 │ 2 │"
+    let text = "préface 🐕\n```text\n" + terminal + "\n```"
+    let surface = MarkdownEditorSurface(text: text, fontSize: 14)
+    surface.textView.setSelectedRange((text as NSString).range(of: terminal))
+    XCTAssertFalse(surface.tidyTable(asciiSafe: false))
+    XCTAssertFalse(surface.textView.pasteTableIfNeeded(terminal))
+    XCTAssertEqual(surface.textStorage.string, text)
+  }
+
+  @MainActor
+  func testReplacingSelectionWithTerminalTableCanUndoBackToOriginalDocument() {
+    let text = "avant 🐕\nà remplacer\naprès"
+    let surface = MarkdownEditorSurface(text: text, fontSize: 14)
+    surface.textView.setSelectedRange((text as NSString).range(of: "à remplacer"))
+    XCTAssertTrue(surface.textView.pasteTableIfNeeded("│ A │ B │\n│ 1 │ 2 │"))
+    let pasted = "avant 🐕\n| A | B |\n|---|---|\n| 1 | 2 |\naprès"
+    XCTAssertEqual(surface.textStorage.string, pasted)
+    surface.textView.undoManager?.undo()
+    XCTAssertEqual(surface.textStorage.string, text)
+    surface.textView.undoManager?.redo()
+    XCTAssertEqual(surface.textStorage.string, pasted)
+  }
+
+  func testLiteralPipesInBoxDrawnCellsDoNotCreateColumns() {
+    let source = "│ a|b │ c │\n│ d|e │ f │"
+    XCTAssertEqual(TableNormalizer.normalize(source, source: .paste), source)
+  }
+
+  @MainActor
+  func testUndoOfSmartPasteAtCaretRestoresRawTerminalText() {
+    let raw = "│ A │ B │\n│ 1 │ 2 │"
+    let surface = MarkdownEditorSurface(text: "", fontSize: 14)
+    XCTAssertTrue(surface.textView.pasteTableIfNeeded(raw))
+    surface.textView.undoManager?.undo()
+    XCTAssertEqual(surface.textStorage.string, raw)
+    surface.textView.undoManager?.redo()
+    XCTAssertEqual(surface.textStorage.string, "| A | B |\n|---|---|\n| 1 | 2 |")
   }
 
   func testContainsTableSmellRecognizesBoxAndPipeRows() {

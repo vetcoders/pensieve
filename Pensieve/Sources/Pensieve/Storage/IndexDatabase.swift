@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import GRDB
 import os
@@ -7,6 +8,7 @@ final class IndexDatabase {
   static let shared = IndexDatabase()
 
   private var databasePool: DatabasePool?
+  private var semanticBackfillTask: Task<Void, Never>?
   private(set) var databaseURL: URL?
   private let configuredDatabaseURL: URL?
   private let searchIndexBatchSize: Int
@@ -281,6 +283,7 @@ final class IndexDatabase {
     // Set in the same one-way step, so "the funnel is closed" and "an accepted write must stop
     // building" can never disagree. See `terminationLatch`.
     terminationLatch.close()
+    semanticBackfillTask?.cancel()
     pendingIndexBatchTruncationRetry?.cancel()
     pendingIndexBatchTruncationRetry = nil
     // Past the latch nothing is owed: `scheduleIndexBatchMaintenance()` refuses anyway, so a
@@ -480,7 +483,11 @@ final class IndexDatabase {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
     let pool = try DatabasePool(path: url.path, configuration: makeConfiguration())
+    try makeMigrator().migrate(pool)
+    return pool
+  }
 
+  nonisolated static func makeMigrator() -> DatabaseMigrator {
     var migrator = DatabaseMigrator()
     migrator.registerMigration("mvp_workspace_search_fts") { db in
       try db.execute(
@@ -498,8 +505,38 @@ final class IndexDatabase {
           """)
     }
     registerIndexV2Migrations(&migrator)
-    try migrator.migrate(pool)
-    return pool
+    migrator.registerMigration("b2_v3_document_chunk_embeddings") { db in
+      try db.execute(
+        sql: """
+          ALTER TABLE document_chunks ADD COLUMN embedding BLOB;
+          ALTER TABLE document_chunks ADD COLUMN embedding_model TEXT;
+          ALTER TABLE document_chunks ADD COLUMN updated_at INTEGER;
+          CREATE TABLE document_embedding_state (
+              document_id INTEGER PRIMARY KEY REFERENCES documents(id),
+              embedding_model TEXT NOT NULL
+          );
+
+          -- The scaffolding permitted duplicate slots. Keep the earliest row in each.
+          DELETE FROM document_chunks WHERE id NOT IN (
+              SELECT MIN(id) FROM document_chunks GROUP BY document_id, chunk_index
+          );
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_document_chunks_doc_idx
+          ON document_chunks(document_id, chunk_index);
+
+          CREATE TRIGGER documents_bd_chunks BEFORE DELETE ON documents BEGIN
+              DELETE FROM document_chunks WHERE document_id = OLD.id;
+              DELETE FROM document_embedding_state WHERE document_id = OLD.id;
+          END;
+
+          CREATE TRIGGER documents_au_invalidate_embeddings
+          AFTER UPDATE OF body ON documents
+          WHEN OLD.body IS NOT NEW.body
+          BEGIN
+              DELETE FROM document_embedding_state WHERE document_id = NEW.id;
+          END;
+          """)
+    }
+    return migrator
   }
 
   /// B-2 IndexDatabase v2 schema (I-01, Wave A foundation).
@@ -921,6 +958,7 @@ final class IndexDatabase {
         // on it through `drainPendingIndexWrites()`, which tracks it, rather than through
         // `waitForPendingReindex()`, which no longer does.
         await self.scheduleIndexBatchMaintenance()
+        await self.startSemanticBackfill(documents: documents, pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         Self.logAbandonedWriteAfterTermination("reindexInBackground")
@@ -1198,6 +1236,21 @@ final class IndexDatabase {
   /// `true`, so a failed delta never advances the persisted cross-launch baseline. Discardable for
   /// non-persisting callers.
   @discardableResult
+  /// Indexes ONE document that was just created, and touches no other row.
+  ///
+  /// Deliberately not `reindexInBackground(documents: [document])`. A reindex REPLACES the
+  /// workspaces its documents belong to: it is handed a workspace's whole document set and
+  /// tombstones every row of that workspace it was not handed. Given a single new file it
+  /// therefore removed every sibling from the index, and search found nothing but the new file
+  /// until the refresh that follows a create re-read the whole workspace from disk and wrote it
+  /// back. A created document is an addition, so it goes through the incremental path.
+  func indexCreatedDocumentInBackground(
+    _ document: DocumentRef, appState: AppState? = nil
+  ) async -> Bool {
+    await updateSearchIndexInBackground(
+      upserting: [document], deletingPaths: [], appState: appState)
+  }
+
   func updateSearchIndexInBackground(
     upserting documents: [DocumentRef],
     deletingPaths: [String],
@@ -1233,6 +1286,7 @@ final class IndexDatabase {
         // inside `performMaintenanceInBackground` keeps this to a no-op until the log actually grows.
         // Armed rather than awaited — see `scheduleIndexBatchMaintenance()`.
         await self.scheduleIndexBatchMaintenance()
+        await self.startSemanticBackfill(documents: documents, pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         Self.logAbandonedWriteAfterTermination("updateSearchIndexInBackground")
@@ -1928,7 +1982,10 @@ final class IndexDatabase {
     do {
       try pool.write { db in
         try Self.ensureWorkspaceRow(for: record, in: db)
-        try Self.upsertDocument(record, in: db)
+        // The caller's live text was written at the file's mtime, so that second is the only
+        // sound lower bound on when this body was current (see the stat skip in
+        // `prepareWorkspaceWritePlan`).
+        try Self.upsertDocument(record, indexedAt: record.mtime, in: db)
       }
       refreshSearchResults(in: appState)
     } catch {
@@ -1987,7 +2044,8 @@ final class IndexDatabase {
           try pool.write { db in
             try Self.abandonIfClosedForTermination(latch)
             try Self.ensureWorkspaceRow(for: record, in: db)
-            try Self.upsertDocument(record, in: db)
+            // Same lower bound as the sync `index(document:body:)`: the live text's own mtime.
+            try Self.upsertDocument(record, indexedAt: record.mtime, in: db)
           }
         }.value
         await self.refreshSearchResultsInBackground(in: appState)
@@ -1998,6 +2056,7 @@ final class IndexDatabase {
         // takes. The WAL-size throttle keeps a small save free: it stats one file and returns.
         // Armed rather than awaited — see `scheduleIndexBatchMaintenance()`.
         await self.scheduleIndexBatchMaintenance()
+        await self.startSemanticBackfill(documents: [document], pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         // R17 routing: an abandonment is a decision the quit made, not an error the user can act on,
@@ -2040,6 +2099,97 @@ final class IndexDatabase {
       report(error, appState: appState, action: "search Pensieve index")
       return []
     }
+  }
+
+  /// Embed the current indexed body. A concurrent save or deletion supersedes this work.
+  func indexDocumentEmbeddings(
+    workspaceID: String, relativePath: String, markdown: String,
+    provider: any DocumentEmbeddingProviding
+  ) async throws {
+    guard let pool = await ensureOpenInBackground(into: nil) else { return }
+    let latch = terminationLatch
+    try await SemanticChunkIndex.update(
+      workspaceID: workspaceID, path: relativePath, markdown: markdown,
+      provider: provider, pool: pool,
+      checkWrite: { try Self.abandonIfClosedForTermination(latch) })
+  }
+
+  func semanticSearch(
+    queryVector: [Float], documents: [DocumentRef], limit: Int = 20,
+    minimumSimilarity: Float = 0.25
+  ) throws -> [WorkspaceSearchResult] {
+    guard !documents.isEmpty, let query = SemanticChunkIndex.Vector(queryVector),
+      let pool = ensureOpen(into: nil)
+    else { return [] }
+    return try Self.rankSemanticMatches(
+      queryVector: query, documents: documents, limit: limit,
+      minimumSimilarity: minimumSimilarity, model: nil, pool: pool)
+  }
+
+  func hybridSearchInBackground(
+    query: String, documents: [DocumentRef], limit: Int = 20,
+    embeddingProvider: (any DocumentEmbeddingProviding)? = nil
+  ) async -> [WorkspaceSearchResult] {
+    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, !documents.isEmpty, limit > 0 else { return [] }
+
+    async let lexical = searchInBackground(query: trimmed, documents: documents, limit: limit)
+    guard let provider = embeddingProvider,
+      let vector = try? await provider.embed(trimmed), !Task.isCancelled,
+      let queryVector = SemanticChunkIndex.Vector(vector),
+      let pool = await ensureOpenInBackground(into: nil)
+    else { return await lexical }
+
+    let model = provider.model
+    let semantic = try? await Task.detached(priority: .userInitiated) {
+      try Self.rankSemanticMatches(
+        queryVector: queryVector, documents: documents, limit: limit,
+        minimumSimilarity: 0.25, model: model, pool: pool)
+    }.value
+    startSemanticBackfill(documents: documents, provider: provider, pool: pool)
+    guard let semantic, !semantic.isEmpty else { return await lexical }
+    return SemanticChunkIndex.fuse(lexical: await lexical, semantic: semantic, limit: limit)
+  }
+
+  private nonisolated static func rankSemanticMatches(
+    queryVector: SemanticChunkIndex.Vector, documents: [DocumentRef], limit: Int,
+    minimumSimilarity: Float, model: String?, pool: DatabasePool
+  ) throws -> [WorkspaceSearchResult] {
+    try SemanticChunkIndex.search(
+      query: queryVector, documents: documents, limit: limit, minimumSimilarity: minimumSimilarity,
+      model: model, scope: semanticScope(for: documents), pool: pool)
+  }
+
+  private nonisolated static func semanticScope(for documents: [DocumentRef])
+    -> (predicate: String, arguments: StatementArguments)
+  {
+    let scope = searchScope(for: documents)
+    return scopePredicate(rootScopes: Array(scope.rootScopes), includeAdHoc: scope.includeAdHoc)
+  }
+
+  /// Writes prime the index, and Ask backfills any remaining FTS-only documents (including
+  /// cached workspaces opened without a reindex). A single utility pass keeps XPC outside SQLite.
+  private func startSemanticBackfill(
+    documents: [DocumentRef],
+    provider: (any DocumentEmbeddingProviding)? = DefaultMLXEmbeddingProvider.ifAvailable(),
+    pool: DatabasePool
+  ) {
+    guard !documents.isEmpty, let provider, semanticBackfillTask == nil,
+      !terminationLatch.isClosedForTermination
+    else { return }
+    let latch = terminationLatch
+    semanticBackfillTask = Task.detached(priority: .utility) { [weak self] in
+      try? await SemanticChunkIndex.backfill(
+        documents: documents, provider: provider, scope: Self.semanticScope(for: documents),
+        pool: pool,
+        checkWrite: { try Self.abandonIfClosedForTermination(latch) })
+      await self?.finishSemanticBackfill()
+    }
+  }
+
+  private func finishSemanticBackfill() {
+    semanticBackfillTask = nil
+    scheduleIndexBatchMaintenance()
   }
 
   func backlinksInBackground(
@@ -2165,8 +2315,8 @@ final class IndexDatabase {
       // search hits. For single-root the per-root id IS `identity.workspaceID`
       // byte-for-byte, so this is a no-op there. The merged identity still anchors the
       // workspaces REGISTRY row below (manifest / scan_session / stats key on it).
-      let records = await Task.detached(priority: .utility) {
-        documents.compactMap(Self.documentWriteRecord)
+      let plan = await Task.detached(priority: .utility) {
+        Self.prepareWorkspaceWritePlan(for: documents, pool: pool)
       }.value
       guard
         databaseURL.map({ FileManager.default.fileExists(atPath: $0.path) }) ?? true
@@ -2174,43 +2324,61 @@ final class IndexDatabase {
         return
       }
       try await Task.detached(priority: .utility) {
+        // A mounted root the scan returned NO documents for never enters the plan, so the
+        // per-workspace loop below cannot reach its old rows: a parent root whose every file now
+        // lies under a newly mounted child root (the scanner excludes that subtree from the
+        // parent's walk), or a root whose last document was deleted. This commit is the complete
+        // snapshot of every mounted root (`commitWorkspaceManifest` hands over all of
+        // `appState.documents` together with the full root set), so such a root owns no rows any
+        // more. Keyed exactly as the plan keys document rows (`make(rootURL:)` on the
+        // standardized root). A root that DID contribute candidates stays with the loop.
+        let rootsWithoutDocuments = roots.map {
+          WorkspaceIdentity.make(rootURL: $0.standardizedFileURL, bookmarkData: nil).workspaceID
+        }.filter { !plan.documentWorkspaceIDs.contains($0) }
+        // Bounded below by the plan's read start, so a caller-supplied `lastSeenAt` can never
+        // stamp a row as indexed later than its body was actually read (see the stat skip in
+        // `prepareWorkspaceWritePlan`). In production `lastSeenAt` is taken before the plan, so
+        // this is the identity.
+        let indexedAt = min(
+          lastSeenAt, Date(timeIntervalSince1970: TimeInterval(plan.readLowerBound)))
         try pool.write { db in
           try Self.abandonIfClosedForTermination(latch)
           // The REGISTRY row for the whole N-root workspace (manifest / scan_session /
           // stats anchor). Document rows below live under their per-root workspace_ids.
           try Self.upsertWorkspace(identity: identity, roots: roots, lastSeenAt: lastSeenAt, in: db)
 
-          // Group the documents by their per-root workspace_id, then run the SAME
-          // per-workspace writer the single-root path always used (`indexed_at =
+          // Group the candidate documents by their per-root workspace_id, then run the
+          // SAME per-workspace writer the single-root path always used (`indexed_at =
           // lastSeenAt`, unchanged-row skip, batched `didInsertBatch` observability) —
-          // once per group instead of once under the merged identity. Single-root has
-          // exactly one group whose id IS `identity.workspaceID`, so its write is
-          // byte-identical; multi-root fans out to one group per root.
-          let recordsByWorkspace = Dictionary(grouping: records, by: \.workspaceID)
-          for (workspaceID, group) in recordsByWorkspace {
+          // once per touched workspace instead of once under the merged identity.
+          let recordsByWorkspace = Dictionary(grouping: plan.records, by: \.workspaceID)
+          for (workspaceID, canonicalPath) in plan.canonicalByWorkspace {
             try Self.abandonIfClosedForTermination(latch)
             // FK target: the per-root workspaces row, mapped to its real canonical_path
             // so the search full-path reconstruction (canonical_path || '/' || path)
             // stays correct for every root.
             try Self.ensureWorkspaceRow(
-              workspaceID: workspaceID, canonicalPath: group[0].canonicalPath, in: db)
-            try Self.upsertDocuments(
-              records: group.map {
-                IndexDocumentRecord(
-                  path: $0.path, title: $0.title, body: $0.body,
-                  mtime: $0.mtime, size: $0.size, isAdHoc: $0.isAdHoc)
-              },
-              workspaceID: workspaceID,
-              indexedAt: lastSeenAt,
-              batchSize: batchSize,
-              didInsertBatch: didInsertBatch,
-              latch: latch,
-              in: db
-            )
+              workspaceID: workspaceID, canonicalPath: canonicalPath, in: db)
+            if let group = recordsByWorkspace[workspaceID], !group.isEmpty {
+              try Self.upsertDocuments(
+                records: group,
+                workspaceID: workspaceID,
+                indexedAt: indexedAt,
+                batchSize: batchSize,
+                didInsertBatch: didInsertBatch,
+                latch: latch,
+                in: db
+              )
+            }
             try Self.tombstoneDocumentsNotIn(
-              paths: group.map(\.path), workspaceID: workspaceID, in: db)
+              paths: Array(plan.keptPathsByWorkspace[workspaceID] ?? []),
+              workspaceID: workspaceID,
+              in: db)
           }
-          if recordsByWorkspace.isEmpty {
+          for workspaceID in rootsWithoutDocuments {
+            try Self.tombstoneDocumentsNotIn(paths: [], workspaceID: workspaceID, in: db)
+          }
+          if plan.canonicalByWorkspace.isEmpty {
             // No documents this commit: preserve the legacy empty-wipe under the
             // workspace identity (single-root → its own rows; multi-root W_AB owns
             // no document rows, so this is a harmless no-op).
@@ -2218,7 +2386,9 @@ final class IndexDatabase {
               paths: [], workspaceID: identity.workspaceID, in: db)
           }
         }
+        malloc_zone_pressure_relief(nil, 0)
       }.value
+      startSemanticBackfill(documents: documents, pool: pool)
     } catch is IndexWriteAbandonedAfterTermination {
       Self.logAbandonedWriteAfterTermination("upsertWorkspace")
     } catch {
@@ -2288,55 +2458,60 @@ final class IndexDatabase {
     didInsertBatch: (@Sendable (Int) -> Void)?,
     latch: TerminationLatch
   ) throws {
-    let records = documents.compactMap { documentWriteRecord(from: $0) }
+    let plan = prepareWorkspaceWritePlan(for: documents, pool: pool)
 
     try pool.write { db in
       try abandonIfClosedForTermination(latch)
       // Workspaces represented in this reindex (so tombstoning is scoped to them),
       // each mapped to its REAL canonical_path so the search full-path
       // reconstruction (canonical_path || '/' || path) is correct.
-      var canonicalByWorkspace: [String: String] = [:]
-      for record in records where canonicalByWorkspace[record.workspaceID] == nil {
-        canonicalByWorkspace[record.workspaceID] = record.canonicalPath
-      }
-      let touchedWorkspaces = Set(canonicalByWorkspace.keys)
-      for (workspaceID, canonicalPath) in canonicalByWorkspace {
+      let touchedWorkspaces = Set(plan.canonicalByWorkspace.keys)
+      for (workspaceID, canonicalPath) in plan.canonicalByWorkspace {
         try ensureWorkspaceRow(workspaceID: workspaceID, canonicalPath: canonicalPath, in: db)
       }
 
       var batch: [DocumentWriteRecord] = []
       batch.reserveCapacity(batchSize)
-      var keptPathsByWorkspace: [String: Set<String>] = [:]
 
-      for record in records {
-        keptPathsByWorkspace[record.workspaceID, default: []].insert(record.path)
+      for record in plan.records {
         // Skip the write (and the count) when the stored row already matches —
         // the unchanged-relaunch / double-write-collapse case.
-        if try existingDocumentMatches(record, in: db) {
+        let resolvedRecord = try autoreleasepool { () -> DocumentWriteRecord? in
+          guard let body = record.resolvedBody() else { return nil }
+          guard try !existingDocumentMatches(record, withBody: body, in: db) else {
+            return nil
+          }
+          var resolved = record
+          resolved.inlineBody = body
+          resolved.bodyURL = nil
+          return resolved
+        }
+        guard let resolvedRecord else {
           continue
         }
-        batch.append(record)
+        batch.append(resolvedRecord)
         if batch.count == batchSize {
           try abandonIfClosedForTermination(latch)
-          try upsertDocuments(batch, in: db)
+          try upsertDocuments(batch, indexedAt: plan.readLowerBound, in: db)
           didInsertBatch?(batch.count)
           batch.removeAll(keepingCapacity: true)
         }
       }
       if !batch.isEmpty {
         try abandonIfClosedForTermination(latch)
-        try upsertDocuments(batch, in: db)
+        try upsertDocuments(batch, indexedAt: plan.readLowerBound, in: db)
         didInsertBatch?(batch.count)
       }
 
       // Tombstone removed docs ONLY within the workspaces this reindex covered.
       for workspaceID in touchedWorkspaces {
         try tombstoneDocumentsNotIn(
-          paths: Array(keptPathsByWorkspace[workspaceID] ?? []),
+          paths: Array(plan.keptPathsByWorkspace[workspaceID] ?? []),
           workspaceID: workspaceID,
           in: db)
       }
     }
+    malloc_zone_pressure_relief(nil, 0)
   }
 
   /// Incremental apply, documents-as-source: upserts ONLY the supplied docs and
@@ -2363,6 +2538,9 @@ final class IndexDatabase {
   ) throws {
     // Read bodies off the write transaction so a slow/failed disk read can't
     // hold the write lock open. A doc whose body cannot be read is skipped.
+    // `indexed_at` is the second these reads STARTED, not the commit time — see the
+    // stat skip in `prepareWorkspaceWritePlan`.
+    let readLowerBound = Int(Date().timeIntervalSince1970)
     let records = documents.compactMap { documentWriteRecord(from: $0) }
 
     try pool.write { db in
@@ -2380,20 +2558,24 @@ final class IndexDatabase {
         // the changed docs before this delta runs (the double-write collapse).
         // A genuine delta (watcher/refresh) almost always sees a real change, so
         // this only suppresses redundant re-writes.
-        if try existingDocumentMatches(record, in: db) {
+        let shouldWrite = try autoreleasepool { () -> Bool in
+          guard let body = record.resolvedBody() else { return false }
+          return try !existingDocumentMatches(record, withBody: body, in: db)
+        }
+        if !shouldWrite {
           continue
         }
         batch.append(record)
         if batch.count == batchSize {
           try abandonIfClosedForTermination(latch)
-          try upsertDocuments(batch, in: db)
+          try upsertDocuments(batch, indexedAt: readLowerBound, in: db)
           didInsertBatch?(batch.count)
           batch.removeAll(keepingCapacity: true)
         }
       }
       if !batch.isEmpty {
         try abandonIfClosedForTermination(latch)
-        try upsertDocuments(batch, in: db)
+        try upsertDocuments(batch, indexedAt: readLowerBound, in: db)
         didInsertBatch?(batch.count)
       }
     }
@@ -2468,22 +2650,269 @@ final class IndexDatabase {
 
   /// True when the stored `documents` row for `(workspace_id, path)` already
   /// byte-matches the candidate (title/body/mtime/size) — i.e. an upsert would be
-  /// a no-op. Used by `replaceSearchIndex` to skip (and not count) unchanged docs.
+  /// a no-op. Used by `replaceSearchIndex` and `upsertWorkspace` to skip (and not
+  /// count) unchanged docs without reading `body` out of SQLite when metadata differs.
   private nonisolated static func existingDocumentMatches(
-    _ record: DocumentWriteRecord, in db: Database
+    _ record: DocumentWriteRecord, withBody body: String, in db: Database
   ) throws -> Bool {
-    let row = try Row.fetchOne(
+    let metaRow = try Row.fetchOne(
       db,
       sql: """
-        SELECT title, body, mtime, size FROM documents
+        SELECT title, mtime, size FROM documents
         WHERE workspace_id = ? AND path = ? LIMIT 1
         """,
       arguments: [record.workspaceID, record.path])
-    guard let row else { return false }
-    return (row["title"] as String) == record.title
-      && (row["body"] as String) == record.body
-      && (row["mtime"] as Int) == record.mtime
-      && (row["size"] as Int) == record.size
+    guard
+      let metaRow,
+      (metaRow["mtime"] as Int) == record.mtime,
+      (metaRow["size"] as Int) == record.size,
+      (metaRow["title"] as String) == record.title
+    else { return false }
+    guard
+      let storedBody = try String.fetchOne(
+        db,
+        sql: """
+          SELECT body FROM documents
+          WHERE workspace_id = ? AND path = ? LIMIT 1
+          """,
+        arguments: [record.workspaceID, record.path])
+    else { return false }
+    return storedBody == body
+  }
+
+  /// Maximum cumulative UTF-8 bytes of document bodies kept inline in
+  /// `PreparedWorkspaceWritePlan.records` before remaining candidates defer body
+  /// loading to per-record `autoreleasepool` reads during the write pass.
+  private nonisolated static let maxInlineWritePlanBodyBytes = 4 * 1024 * 1024
+
+  private struct PreparedWorkspaceWritePlan: Sendable {
+    var records: [DocumentWriteRecord]
+    var canonicalByWorkspace: [String: String]
+    var keptPathsByWorkspace: [String: Set<String>]
+    /// Every workspace_id at least one input document resolved to (before shadowing or read
+    /// failures), so `upsertWorkspace` can tell a mounted root with no documents at all.
+    var documentWorkspaceIDs: Set<String>
+    /// Whole second taken before any file was statted or read for this plan: the `indexed_at`
+    /// its records are written with.
+    var readLowerBound: Int
+  }
+
+  /// Builds the candidate `DocumentWriteRecord` set and per-workspace path inventory
+  /// for `upsertWorkspace` and `replaceSearchIndex` without loading unchanged historical
+  /// document bodies into memory, and bounds inline candidate bodies to
+  /// `maxInlineWritePlanBodyBytes` so cold reindexing 100k+ files never retains gigabytes
+  /// of `String` buffers simultaneously.
+  private nonisolated static func prepareWorkspaceWritePlan(
+    for documents: [DocumentRef],
+    pool: DatabasePool
+  ) -> PreparedWorkspaceWritePlan {
+    guard !documents.isEmpty else {
+      return PreparedWorkspaceWritePlan(
+        records: [], canonicalByWorkspace: [:], keptPathsByWorkspace: [:],
+        documentWorkspaceIDs: [], readLowerBound: Int(Date().timeIntervalSince1970))
+    }
+
+    struct ResolvedDocMeta {
+      var document: DocumentRef
+      var url: URL
+      var workspaceID: String
+      var canonicalPath: String
+      var storedPath: String
+      var isAdHoc: Bool
+    }
+
+    var rootIdentityCache: [URL: WorkspaceIdentity] = [:]
+    var rawResolvedDocs: [ResolvedDocMeta] = []
+    rawResolvedDocs.reserveCapacity(documents.count)
+    var touchedWorkspaceIDs = Set<String>()
+    var canonicalByWorkspace: [String: String] = [:]
+
+    for document in documents {
+      let url = document.url.standardizedFileURL
+      if !document.isAdHoc, let rootURL = document.rootURL {
+        let stdRoot = rootURL.standardizedFileURL
+        let identity: WorkspaceIdentity
+        if let cached = rootIdentityCache[stdRoot] {
+          identity = cached
+        } else {
+          let created = WorkspaceIdentity.make(rootURL: stdRoot, bookmarkData: nil)
+          rootIdentityCache[stdRoot] = created
+          identity = created
+        }
+        let storedPath = document.relativePath ?? url.lastPathComponent
+        touchedWorkspaceIDs.insert(identity.workspaceID)
+        if canonicalByWorkspace[identity.workspaceID] == nil {
+          canonicalByWorkspace[identity.workspaceID] = identity.canonicalRootURL.path
+        }
+        rawResolvedDocs.append(
+          ResolvedDocMeta(
+            document: document,
+            url: url,
+            workspaceID: identity.workspaceID,
+            canonicalPath: identity.canonicalRootURL.path,
+            storedPath: storedPath,
+            isAdHoc: false
+          ))
+      } else {
+        touchedWorkspaceIDs.insert(Self.adHocWorkspaceID)
+        rawResolvedDocs.append(
+          ResolvedDocMeta(
+            document: document,
+            url: url,
+            workspaceID: Self.adHocWorkspaceID,
+            canonicalPath: "",
+            storedPath: url.path,
+            isAdHoc: true
+          ))
+      }
+    }
+
+    // When a caller supplies documents from nested roots (e.g. ~/.vibecrafted and
+    // ~/.vibecrafted/artifacts), attribute each standardized file path once to its
+    // most specific (deepest) root so the parent workspace never double-indexes it
+    // and tombstones any historical duplicate rows under the parent workspace_id.
+    var bestIndexByFilePath: [String: Int] = [:]
+    bestIndexByFilePath.reserveCapacity(rawResolvedDocs.count)
+    for (index, meta) in rawResolvedDocs.enumerated() {
+      let filePath = meta.url.path
+      if let existingIndex = bestIndexByFilePath[filePath] {
+        let existing = rawResolvedDocs[existingIndex]
+        if (!meta.isAdHoc && existing.isAdHoc)
+          || meta.canonicalPath.count > existing.canonicalPath.count
+        {
+          bestIndexByFilePath[filePath] = index
+        }
+      } else {
+        bestIndexByFilePath[filePath] = index
+      }
+    }
+    let resolvedDocs: [ResolvedDocMeta]
+    var shadowedWorkspaces = Set<String>()
+    if bestIndexByFilePath.count == rawResolvedDocs.count {
+      resolvedDocs = rawResolvedDocs
+    } else {
+      let chosenIndices = Set(bestIndexByFilePath.values)
+      resolvedDocs = rawResolvedDocs.enumerated().compactMap { index, meta in
+        if chosenIndices.contains(index) {
+          return meta
+        }
+        if !meta.isAdHoc {
+          shadowedWorkspaces.insert(meta.workspaceID)
+        }
+        return nil
+      }
+    }
+
+    let existingStats: [String: [String: (mtime: Int, size: Int, indexedAt: Int)]] =
+      (try? pool.read { db in
+        var result: [String: [String: (mtime: Int, size: Int, indexedAt: Int)]] = [:]
+        for wsID in touchedWorkspaceIDs {
+          let rows = try Row.fetchAll(
+            db,
+            sql: "SELECT path, mtime, size, indexed_at FROM documents WHERE workspace_id = ?",
+            arguments: [wsID]
+          )
+          var byPath: [String: (mtime: Int, size: Int, indexedAt: Int)] = [:]
+          byPath.reserveCapacity(rows.count)
+          for row in rows {
+            let path: String = row["path"]
+            let mtime: Int = row["mtime"]
+            let size: Int = row["size"]
+            let indexedAt: Int = row["indexed_at"]
+            byPath[path] = (mtime, size, indexedAt)
+          }
+          result[wsID] = byPath
+        }
+        return result
+      }) ?? [:]
+
+    let now = Date().timeIntervalSince1970
+    let readLowerBound = Int(now)
+    var records: [DocumentWriteRecord] = []
+    var keptPathsByWorkspace: [String: Set<String>] = [:]
+    var activeWorkspaces = Set<String>()
+    var inlineBodyBytes = 0
+
+    for meta in resolvedDocs {
+      autoreleasepool {
+        var statURL = meta.url
+        defer { statURL.removeAllCachedResourceValues() }
+        let values = try? statURL.resourceValues(forKeys: [
+          .contentModificationDateKey, .fileSizeKey, .isReadableKey,
+        ])
+        // Skip the read only when the stored (whole-second mtime, size) can still tell an edit
+        // apart. It cannot for a "racily clean" row: one whose body was read in the SAME second
+        // as its mtime, since a later same-size write within that second leaves both unchanged
+        // forever. `indexed_at` is the second the row's read started (every writer stores that
+        // lower bound, never its commit time), so `indexed_at > mtime` proves the read began
+        // after the stored mtime's second ended: any later write would carry a later mtime.
+        // A racy row is re-read and content-compared instead, and keeps its `indexed_at` when
+        // the body still matches (an unchanged row is never rewritten).
+        if let modifiedAt = values?.contentModificationDate?.timeIntervalSince1970,
+          let fileSize = values?.fileSize,
+          values?.isReadable == true,
+          now - modifiedAt >= 2.0,
+          let existing = existingStats[meta.workspaceID]?[meta.storedPath],
+          existing.mtime == Int(modifiedAt),
+          existing.size == fileSize,
+          existing.indexedAt > existing.mtime
+        {
+          activeWorkspaces.insert(meta.workspaceID)
+          if canonicalByWorkspace[meta.workspaceID] == nil {
+            canonicalByWorkspace[meta.workspaceID] = meta.canonicalPath
+          }
+          keptPathsByWorkspace[meta.workspaceID, default: []].insert(meta.storedPath)
+          return
+        }
+
+        guard let body = try? String(contentsOf: meta.url, encoding: .utf8) else { return }
+        let modifiedAt =
+          values?.contentModificationDate?.timeIntervalSince1970 ?? now
+        let size = values?.fileSize ?? body.utf8.count
+        let docTitle = title(fromMarkdown: body, fallback: meta.document.title)
+        let keepInline = inlineBodyBytes + size <= Self.maxInlineWritePlanBodyBytes
+        if keepInline {
+          inlineBodyBytes += size
+        }
+        let record = DocumentWriteRecord(
+          workspaceID: meta.workspaceID,
+          canonicalPath: meta.canonicalPath,
+          path: meta.storedPath,
+          title: docTitle,
+          body: keepInline ? body : nil,
+          bodyURL: keepInline ? nil : meta.url,
+          mtime: Int(modifiedAt),
+          size: size,
+          isAdHoc: meta.isAdHoc
+        )
+        activeWorkspaces.insert(meta.workspaceID)
+        if canonicalByWorkspace[meta.workspaceID] == nil {
+          canonicalByWorkspace[meta.workspaceID] = meta.canonicalPath
+        }
+        keptPathsByWorkspace[meta.workspaceID, default: []].insert(meta.storedPath)
+        records.append(record)
+      }
+    }
+
+    // If a workspace had documents passed in, only keep canonicalByWorkspace entries
+    // for workspaces that either had at least one readable document OR had all their
+    // documents shadowed by a nested child root (so tombstoneDocumentsNotIn cleans
+    // any stale duplicate rows in the parent workspace).
+    if activeWorkspaces.isEmpty && shadowedWorkspaces.isEmpty {
+      canonicalByWorkspace.removeAll()
+    } else {
+      canonicalByWorkspace = canonicalByWorkspace.filter { wsID, _ in
+        activeWorkspaces.contains(wsID) || shadowedWorkspaces.contains(wsID)
+      }
+    }
+
+    return PreparedWorkspaceWritePlan(
+      records: records,
+      canonicalByWorkspace: canonicalByWorkspace,
+      keptPathsByWorkspace: keptPathsByWorkspace,
+      documentWorkspaceIDs: touchedWorkspaceIDs,
+      readLowerBound: readLowerBound
+    )
   }
 
   /// Resolves a `DocumentRef` (+ on-disk body) to a `DocumentWriteRecord`. Returns
@@ -2586,17 +3015,24 @@ final class IndexDatabase {
   }
 
   private nonisolated static func upsertDocuments(
-    _ records: [DocumentWriteRecord], in db: Database
+    _ records: [DocumentWriteRecord], indexedAt: Int, in db: Database
   ) throws {
     for record in records {
-      try upsertDocument(record, in: db)
+      try autoreleasepool {
+        try upsertDocument(record, indexedAt: indexedAt, in: db)
+      }
     }
   }
 
-  private nonisolated static func upsertDocument(_ record: DocumentWriteRecord, in db: Database)
+  /// `indexedAt` must be a LOWER bound on when `record`'s body was current on disk — the second
+  /// its read started, never the commit time — because the stat skip in
+  /// `prepareWorkspaceWritePlan` trusts a row only when `indexed_at > mtime`.
+  private nonisolated static func upsertDocument(
+    _ record: DocumentWriteRecord, indexedAt: Int, in db: Database
+  )
     throws
   {
-    let now = Int(Date().timeIntervalSince1970)
+    guard let body = record.inlineBody ?? record.resolvedBody() else { return }
     try db.execute(
       sql: """
         INSERT INTO documents
@@ -2614,11 +3050,11 @@ final class IndexDatabase {
         record.workspaceID,
         record.path,
         record.title,
-        record.body,
+        body,
         record.mtime,
         record.size,
         record.isAdHoc ? 1 : 0,
-        now,
+        indexedAt,
       ])
   }
 
@@ -2654,7 +3090,7 @@ final class IndexDatabase {
   }
 
   private nonisolated static func upsertDocuments(
-    records: [IndexDocumentRecord],
+    records: [DocumentWriteRecord],
     workspaceID: String,
     indexedAt: Date,
     batchSize: Int = 1,
@@ -2665,74 +3101,47 @@ final class IndexDatabase {
     let timestamp = Int(indexedAt.timeIntervalSince1970)
     var changedInBatch = 0
     for record in records {
-      // INCREMENTAL: only (re)write a row whose indexed content (title/body/mtime/
-      // size) is new or changed. An unchanged re-upsert is not just a no-op for the
-      // content — its `ON CONFLICT DO UPDATE` still fires the `documents` AU trigger,
-      // which deletes + reinserts the row's entry in the external-content
-      // `document_fts`. Re-committing all N documents on a cold open therefore
-      // re-tokenizes the WHOLE workspace even when a single file changed — the
-      // "Indexing N" reindex storm. Skipping the matching rows means only the
-      // genuinely added/modified file fires a trigger, so a file add/remove is cheap.
-      // Removed paths are tombstoned by the caller's `tombstoneDocumentsNotIn`.
-      let changed = try !workspaceDocumentMatches(record, workspaceID: workspaceID, in: db)
-      guard changed else { continue }
-      try db.execute(
-        sql: """
-          INSERT INTO documents
-              (workspace_id, path, title, body, mtime, size, is_ad_hoc, indexed_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(workspace_id, path) DO UPDATE SET
-              title = excluded.title,
-              body = excluded.body,
-              mtime = excluded.mtime,
-              size = excluded.size,
-              is_ad_hoc = excluded.is_ad_hoc,
-              indexed_at = excluded.indexed_at
-          """,
-        arguments: [
-          workspaceID,
-          record.path,
-          record.title,
-          record.body,
-          record.mtime,
-          record.size,
-          record.isAdHoc ? 1 : 0,
-          timestamp,
-        ]
-      )
+      let didChange = try autoreleasepool { () -> Bool in
+        guard let body = record.resolvedBody() else { return false }
+        let changed = try !existingDocumentMatches(record, withBody: body, in: db)
+        guard changed else { return false }
+        try db.execute(
+          sql: """
+            INSERT INTO documents
+                (workspace_id, path, title, body, mtime, size, is_ad_hoc, indexed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(workspace_id, path) DO UPDATE SET
+                title = excluded.title,
+                body = excluded.body,
+                mtime = excluded.mtime,
+                size = excluded.size,
+                is_ad_hoc = excluded.is_ad_hoc,
+                indexed_at = excluded.indexed_at
+            """,
+          arguments: [
+            workspaceID,
+            record.path,
+            record.title,
+            body,
+            record.mtime,
+            record.size,
+            record.isAdHoc ? 1 : 0,
+            timestamp,
+          ]
+        )
+        return true
+      }
+      guard didChange else { continue }
       changedInBatch += 1
       if changedInBatch == batchSize {
         didInsertBatch?(changedInBatch)
         changedInBatch = 0
-        // The workspace-manifest twin of the reindex/delta batch consultation, and the same
-        // granularity: a batch is never STARTED after the latch closed. Placed here rather than at
-        // the head of the loop because this writer batches per WRITTEN row — an unchanged row is
-        // skipped before it counts, so "start of a batch" is the boundary, not the iteration.
         try abandonIfClosedForTermination(latch)
       }
     }
     if changedInBatch > 0 {
       didInsertBatch?(changedInBatch)
     }
-  }
-
-  /// True when the stored `documents` row for `(workspaceID, record.path)` already
-  /// byte-matches the candidate's indexed content (title/body/mtime/size).
-  private nonisolated static func workspaceDocumentMatches(
-    _ record: IndexDocumentRecord, workspaceID: String, in db: Database
-  ) throws -> Bool {
-    let row = try Row.fetchOne(
-      db,
-      sql: """
-        SELECT title, body, mtime, size FROM documents
-        WHERE workspace_id = ? AND path = ? LIMIT 1
-        """,
-      arguments: [workspaceID, record.path])
-    guard let row else { return false }
-    return (row["title"] as String) == record.title
-      && (row["body"] as String) == record.body
-      && (row["mtime"] as Int) == record.mtime
-      && (row["size"] as Int) == record.size
   }
 
   private nonisolated static func tombstoneDocumentsNotIn(
@@ -2745,17 +3154,18 @@ final class IndexDatabase {
       return
     }
 
-    let placeholders = Array(repeating: "?", count: paths.count).joined(separator: ", ")
-    var arguments: StatementArguments = [workspaceID]
-    arguments += StatementArguments(paths)
-    try db.execute(
-      sql: """
-        DELETE FROM documents
-        WHERE workspace_id = ?
-          AND path NOT IN (\(placeholders))
-        """,
-      arguments: arguments
-    )
+    let keptSet = Set(paths)
+    let staleIDs = try Row.fetchAll(
+      db,
+      sql: "SELECT id, path FROM documents WHERE workspace_id = ?",
+      arguments: [workspaceID]
+    ).compactMap { row -> Int64? in
+      let path: String = row["path"]
+      return keptSet.contains(path) ? nil : (row["id"] as Int64)
+    }
+    for staleID in staleIDs {
+      try db.execute(sql: "DELETE FROM documents WHERE id = ?", arguments: [staleID])
+    }
   }
 
   private nonisolated static func title(fromMarkdown body: String, fallback: String) -> String {
@@ -3351,19 +3761,39 @@ private struct DocumentWriteRecord: Sendable {
   var canonicalPath: String
   var path: String
   var title: String
-  var body: String
+  var inlineBody: String?
+  var bodyURL: URL?
   var mtime: Int
   var size: Int
   var isAdHoc: Bool
-}
 
-private struct IndexDocumentRecord: Sendable {
-  var path: String
-  var title: String
-  var body: String
-  var mtime: Int
-  var size: Int
-  var isAdHoc: Bool
+  init(
+    workspaceID: String,
+    canonicalPath: String,
+    path: String,
+    title: String,
+    body: String? = nil,
+    bodyURL: URL? = nil,
+    mtime: Int,
+    size: Int,
+    isAdHoc: Bool
+  ) {
+    self.workspaceID = workspaceID
+    self.canonicalPath = canonicalPath
+    self.path = path
+    self.title = title
+    self.inlineBody = body
+    self.bodyURL = bodyURL
+    self.mtime = mtime
+    self.size = size
+    self.isAdHoc = isAdHoc
+  }
+
+  func resolvedBody() -> String? {
+    if let inlineBody { return inlineBody }
+    guard let bodyURL else { return nil }
+    return try? String(contentsOf: bodyURL, encoding: .utf8)
+  }
 }
 
 /// Lock-guarded mirror of `IndexDatabase.isClosedForTermination`, readable from the detached

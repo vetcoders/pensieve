@@ -7,8 +7,8 @@
 # Callers may therefore use it from both the release pipeline and isolated-app
 # validation without inheriting process-wide policy.
 
-PENSIEVE_BUILD_PROVENANCE_SCHEMA_VERSION="2"
-PENSIEVE_BUILD_RECIPE_SCHEMA="pensieve-release-v2"
+PENSIEVE_BUILD_PROVENANCE_SCHEMA_VERSION="4"
+PENSIEVE_BUILD_RECIPE_SCHEMA="pensieve-release-v4"
 PENSIEVE_BUILD_PROVENANCE_RESOURCE="PensieveBuildProvenance.plist"
 
 build_provenance_error() {
@@ -467,26 +467,30 @@ build_provenance_git_checkout_digest() {
             return 1
         fi
         if ! /usr/bin/cmp -s "$expected_oids_file" "$actual_oids_file"; then
-            # The slow path runs only on rejection and gives the operator the
-            # first exact file instead of a checkout-wide generic error.
+            # Git checks out paths pinned with eol=crlf as CRLF. Compare their
+            # exact checkout representation to the pinned blob and continue
+            # hashing the compiler-visible bytes. Do not execute Git filters.
             while IFS= read -r -d '' record; do
                 metadata="${record%%$'\t'*}"
                 relative="${record#*$'\t'}"
                 mode="${metadata%% *}"
                 case "$mode" in 100644|100755) ;; *) continue ;; esac
                 object_id="${metadata##* }"
-                actual_object_id="$(/usr/bin/git -C "$checkout" hash-object \
-                    --no-filters -- "$relative" 2>/dev/null)" || actual_object_id=""
+                IFS= read -r actual_object_id <&3 || actual_object_id=""
                 [[ "$actual_object_id" == "$object_id" ]] && continue
+                if [[ "$(/usr/bin/git -C "$checkout" check-attr --source HEAD eol -- "$relative")" == *": eol: crlf" ]] \
+                    && [[ "$(
+                        /usr/bin/git -C "$checkout" cat-file blob "$object_id" \
+                            | /usr/bin/perl -pe 's/(?<!\r)\n/\r\n/g' \
+                            | /usr/bin/git -C "$checkout" hash-object --stdin --no-filters
+                    )" == "$actual_object_id" ]]; then
+                    continue
+                fi
                 /bin/rm -R "$work_dir"
                 build_provenance_error \
                     "SwiftPM checkout file bytes differ from committed blob: $checkout/$relative"
                 return 1
-            done <"$tree_file"
-            /bin/rm -R "$work_dir"
-            build_provenance_error \
-                "SwiftPM checkout file bytes differ from committed tree: $checkout"
-            return 1
+            done <"$tree_file" 3<"$actual_oids_file"
         fi
         printf 'working-tree-object-ids-v1\0' >>"$records_file"
         /bin/cat "$actual_oids_file" >>"$records_file" || {
@@ -598,7 +602,6 @@ build_provenance_git_checkout_digest() {
 
 build_provenance_runtime_input_status() {
     local repo_root="$1"
-    local ffi_profile="$2"
 
     /usr/bin/git -C "$repo_root" status --porcelain=v1 --untracked-files=all -- \
         VERSION \
@@ -607,26 +610,27 @@ build_provenance_runtime_input_status() {
         scripts/lib/build-keychain.sh \
         scripts/lib/build-provenance.sh \
         scripts/lib/landing-page.sh \
-        scripts/lib/rpath-hygiene.sh \
         Pensieve/Package.swift \
         Pensieve/Package.resolved \
+        Pensieve/MLXService/Package.swift \
+        Pensieve/MLXService/Package.resolved \
+        Pensieve/MLXService/Info.plist \
+        Pensieve/MLXService/Sources \
+        scripts/build-mlx-service.sh \
         Pensieve/Sources \
         Pensieve/Resources \
-        Pensieve/scripts \
-        "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" \
-        "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" 2>/dev/null
+        Pensieve/scripts 2>/dev/null
 }
 
 build_provenance_assert_runtime_inputs_clean() {
     local repo_root="$1"
-    local ffi_profile="$2"
     local status ignored_file record state relative invalid_ignored
 
     /usr/bin/git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
         build_provenance_error "release inputs are not inside a Git worktree: $repo_root"
         return 1
     }
-    status="$(build_provenance_runtime_input_status "$repo_root" "$ffi_profile")" || return 1
+    status="$(build_provenance_runtime_input_status "$repo_root")" || return 1
     [[ -z "$status" ]] || {
         build_provenance_error "release runtime inputs differ from HEAD:"
         printf '%s\n' "$status" >&2
@@ -643,14 +647,16 @@ build_provenance_assert_runtime_inputs_clean() {
         scripts/lib/build-keychain.sh \
         scripts/lib/build-provenance.sh \
         scripts/lib/landing-page.sh \
-        scripts/lib/rpath-hygiene.sh \
         Pensieve/Package.swift \
         Pensieve/Package.resolved \
+        Pensieve/MLXService/Package.swift \
+        Pensieve/MLXService/Package.resolved \
+        Pensieve/MLXService/Info.plist \
+        Pensieve/MLXService/Sources \
+        scripts/build-mlx-service.sh \
         Pensieve/Sources \
         Pensieve/Resources \
         Pensieve/scripts \
-        "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" \
-        "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" \
         >"$ignored_file" 2>/dev/null; then
         /bin/rm -f "$ignored_file"
         return 1
@@ -693,29 +699,18 @@ build_provenance_assert_head() {
     }
 }
 
-# build_provenance_runtime_input_digest REPO_ROOT FFI_PROFILE
+# build_provenance_runtime_input_digest REPO_ROOT
 #
 # Hashes the complete runtime-producing source surface plus the narrow release
 # recipe in a deterministic, path-sensitive format. Timestamps, ownership and
-# permissions are excluded; file/symlink identity and bytes are included. The
-# vendored runtime inputs are deliberately the two profile-specific dylibs the
-# product links (qube-ffi + codescribe-ffi), not the whole Vendor tree; smoke
-# harnesses are deliberately not recipe inputs.
+# permissions are excluded; file/symlink identity and bytes are included.
+# Smoke harnesses are outside the release recipe.
 build_provenance_runtime_input_digest() {
     local repo_root="$1"
-    local ffi_profile="$2"
-    local package_root sources_root resources_root package_scripts_root ffi_path codescribe_ffi_path
+    local package_root sources_root resources_root package_scripts_root mlx_root
     local work_dir paths_file records_file path relative digest
     local package_resolved checkouts_root pin_count pin_index pin_identity pin_location pin_revision
     local checkout candidate candidate_revision candidate_origin expected_origin matches checkout_digest
-
-    case "$ffi_profile" in
-        debug|release) ;;
-        *)
-            build_provenance_error "FFI profile must be debug or release, got: $ffi_profile"
-            return 1
-            ;;
-    esac
 
     repo_root="$(cd "$repo_root" 2>/dev/null && pwd -P)" || {
         build_provenance_error "repository root is not readable: $repo_root"
@@ -725,10 +720,7 @@ build_provenance_runtime_input_digest() {
     sources_root="$package_root/Sources"
     resources_root="$package_root/Resources"
     package_scripts_root="$package_root/scripts"
-    ffi_path="$package_root/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib"
-    codescribe_ffi_path="$package_root/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib"
-    package_resolved="$package_root/Package.resolved"
-    checkouts_root="$package_root/.build/checkouts"
+    mlx_root="$package_root/MLXService"
 
     for path in \
         "$repo_root/VERSION" \
@@ -738,10 +730,7 @@ build_provenance_runtime_input_digest() {
         "$repo_root/scripts/lib/bundle-identity.sh" \
         "$repo_root/scripts/lib/build-keychain.sh" \
         "$repo_root/scripts/lib/build-provenance.sh" \
-        "$repo_root/scripts/lib/landing-page.sh" \
-        "$repo_root/scripts/lib/rpath-hygiene.sh" \
-        "$ffi_path" \
-        "$codescribe_ffi_path"
+        "$repo_root/scripts/lib/landing-page.sh"
     do
         [[ -f "$path" ]] || {
             build_provenance_error "required runtime input is missing: $path"
@@ -769,19 +758,21 @@ build_provenance_runtime_input_digest() {
             "$repo_root/scripts/lib/bundle-identity.sh" \
             "$repo_root/scripts/lib/build-keychain.sh" \
             "$repo_root/scripts/lib/build-provenance.sh" \
-            "$repo_root/scripts/lib/landing-page.sh" \
-            "$repo_root/scripts/lib/rpath-hygiene.sh" \
-            "$ffi_path" \
-            "$codescribe_ffi_path"
+            "$repo_root/scripts/lib/landing-page.sh"
         /usr/bin/find "$sources_root" "$resources_root" "$package_scripts_root" \
             ! -name .DS_Store \( -type f -o -type l \) -print0
+        if [[ -d "$mlx_root" ]]; then
+            printf '%s\0' "$repo_root/scripts/build-mlx-service.sh" \
+                "$mlx_root/Package.swift" "$mlx_root/Package.resolved" "$mlx_root/Info.plist"
+            /usr/bin/find "$mlx_root/Sources" ! -name .DS_Store \( -type f -o -type l \) -print0
+        fi
     } | LC_ALL=C /usr/bin/sort -zu >"$paths_file"; then
         /bin/rm -R "$work_dir"
         build_provenance_error "could not enumerate runtime inputs"
         return 1
     fi
 
-    printf 'pensieve-runtime-input-v2\0' >"$records_file"
+    printf 'pensieve-runtime-input-v4\0' >"$records_file"
     while IFS= read -r -d '' path; do
         relative="${path#"$repo_root"/}"
         if ! build_provenance_append_path_record \
@@ -791,85 +782,91 @@ build_provenance_runtime_input_digest() {
         fi
     done <"$paths_file"
 
-    pin_count="$(/usr/bin/plutil -extract pins raw -n "$package_resolved" 2>/dev/null)" || {
-        /bin/rm -R "$work_dir"
-        build_provenance_error "could not read dependency pins from $package_resolved"
-        return 1
-    }
-    [[ "$pin_count" =~ ^[0-9]+$ ]] || {
-        /bin/rm -R "$work_dir"
-        build_provenance_error "Package.resolved has an invalid pins array"
-        return 1
-    }
-    if (( pin_count > 0 )) && [[ ! -d "$checkouts_root" ]]; then
-        /bin/rm -R "$work_dir"
-        build_provenance_error "SwiftPM checkouts are missing; run 'swift package resolve' first"
-        return 1
-    fi
+    for package_resolved in "$package_root/Package.resolved" "$mlx_root/Package.resolved"; do
+        if [[ "$package_resolved" == "$mlx_root/"* && ! -d "$mlx_root" ]]; then
+            continue
+        fi
+        checkouts_root="${package_resolved%/*}/.build/checkouts"
+        pin_count="$(/usr/bin/plutil -extract pins raw -n "$package_resolved" 2>/dev/null)" || {
+            /bin/rm -R "$work_dir"
+            build_provenance_error "could not read dependency pins from $package_resolved"
+            return 1
+        }
+        [[ "$pin_count" =~ ^[0-9]+$ ]] || {
+            /bin/rm -R "$work_dir"
+            build_provenance_error "Package.resolved has an invalid pins array"
+            return 1
+        }
+        if (( pin_count > 0 )) && [[ ! -d "$checkouts_root" ]]; then
+            /bin/rm -R "$work_dir"
+            build_provenance_error "SwiftPM checkouts are missing; run 'swift package resolve' first"
+            return 1
+        fi
 
-    pin_index=0
-    while (( pin_index < pin_count )); do
-        pin_identity="$(/usr/bin/plutil -extract "pins.$pin_index.identity" raw -n \
-            "$package_resolved" 2>/dev/null)" || {
-            /bin/rm -R "$work_dir"
-            build_provenance_error "Package.resolved pin $pin_index has no identity"
-            return 1
-        }
-        pin_location="$(/usr/bin/plutil -extract "pins.$pin_index.location" raw -n \
-            "$package_resolved" 2>/dev/null)" || {
-            /bin/rm -R "$work_dir"
-            build_provenance_error "Package.resolved pin $pin_identity has no location"
-            return 1
-        }
-        pin_revision="$(/usr/bin/plutil -extract "pins.$pin_index.state.revision" raw -n \
-            "$package_resolved" 2>/dev/null)" || {
-            /bin/rm -R "$work_dir"
-            build_provenance_error "Package.resolved pin $pin_identity has no revision"
-            return 1
-        }
-        [[ "$pin_identity" =~ ^[A-Za-z0-9._-]+$ && "$pin_revision" =~ ^[0-9a-f]{40}$ ]] || {
-            /bin/rm -R "$work_dir"
-            build_provenance_error "Package.resolved contains an unsafe pin identity or revision"
-            return 1
-        }
-        expected_origin="$(build_provenance_normalize_repository_location "$pin_location")" || {
-            /bin/rm -R "$work_dir"
-            return 1
-        }
-        matches=0
-        checkout=""
-        for candidate in "$checkouts_root"/*; do
-            [[ -e "$candidate/.git" ]] || continue
-            candidate_revision="$(/usr/bin/git -C "$candidate" rev-parse HEAD 2>/dev/null)" \
-                || continue
-            [[ "$candidate_revision" == "$pin_revision" ]] || continue
-            candidate_origin="$(build_provenance_checkout_origin "$candidate" 2>/dev/null)" \
-                || continue
-            [[ "$candidate_origin" == "$expected_origin" ]] || continue
-            checkout="$candidate"
-            matches=$((matches + 1))
+        pin_index=0
+        while (( pin_index < pin_count )); do
+            pin_identity="$(/usr/bin/plutil -extract "pins.$pin_index.identity" raw -n \
+                "$package_resolved" 2>/dev/null)" || {
+                /bin/rm -R "$work_dir"
+                build_provenance_error "Package.resolved pin $pin_index has no identity"
+                return 1
+            }
+            pin_location="$(/usr/bin/plutil -extract "pins.$pin_index.location" raw -n \
+                "$package_resolved" 2>/dev/null)" || {
+                /bin/rm -R "$work_dir"
+                build_provenance_error "Package.resolved pin $pin_identity has no location"
+                return 1
+            }
+            pin_revision="$(/usr/bin/plutil -extract "pins.$pin_index.state.revision" raw -n \
+                "$package_resolved" 2>/dev/null)" || {
+                /bin/rm -R "$work_dir"
+                build_provenance_error "Package.resolved pin $pin_identity has no revision"
+                return 1
+            }
+            [[ "$pin_identity" =~ ^[A-Za-z0-9._-]+$ && "$pin_revision" =~ ^[0-9a-f]{40}$ ]] || {
+                /bin/rm -R "$work_dir"
+                build_provenance_error "Package.resolved contains an unsafe pin identity or revision"
+                return 1
+            }
+            expected_origin="$(build_provenance_normalize_repository_location "$pin_location")" || {
+                /bin/rm -R "$work_dir"
+                return 1
+            }
+            matches=0
+            checkout=""
+            for candidate in "$checkouts_root"/*; do
+                [[ -e "$candidate/.git" ]] || continue
+                candidate_revision="$(/usr/bin/git -C "$candidate" rev-parse HEAD 2>/dev/null)" \
+                    || continue
+                [[ "$candidate_revision" == "$pin_revision" ]] || continue
+                candidate_origin="$(build_provenance_checkout_origin "$candidate" 2>/dev/null)" \
+                    || continue
+                [[ "$candidate_origin" == "$expected_origin" ]] || continue
+                checkout="$candidate"
+                matches=$((matches + 1))
+            done
+            if (( matches != 1 )); then
+                /bin/rm -R "$work_dir"
+                build_provenance_error \
+                    "Package.resolved pin $pin_identity@$pin_revision matched $matches exact checkouts"
+                return 1
+            fi
+            checkout_digest="$(build_provenance_git_checkout_digest "$checkout")" || {
+                /bin/rm -R "$work_dir"
+                return 1
+            }
+            printf 'package-pin\0%s\0%s\0%s\0' \
+                "$pin_identity" "$expected_origin" "$pin_revision" >>"$records_file" || {
+                /bin/rm -R "$work_dir"
+                return 1
+            }
+            if ! printf 'package-checkout-sha256\0%s\0%s\0' \
+                "$pin_identity" "$checkout_digest" >>"$records_file"; then
+                /bin/rm -R "$work_dir"
+                return 1
+            fi
+            pin_index=$((pin_index + 1))
         done
-        if (( matches != 1 )); then
-            /bin/rm -R "$work_dir"
-            build_provenance_error \
-                "Package.resolved pin $pin_identity@$pin_revision matched $matches exact checkouts"
-            return 1
-        fi
-        checkout_digest="$(build_provenance_git_checkout_digest "$checkout")" || {
-            /bin/rm -R "$work_dir"
-            return 1
-        }
-        printf 'package-pin\0%s\0%s\0%s\0' \
-            "$pin_identity" "$expected_origin" "$pin_revision" >>"$records_file" || {
-            /bin/rm -R "$work_dir"
-            return 1
-        }
-        if ! printf 'package-checkout-sha256\0%s\0%s\0' \
-            "$pin_identity" "$checkout_digest" >>"$records_file"; then
-            /bin/rm -R "$work_dir"
-            return 1
-        fi
-        pin_index=$((pin_index + 1))
     done
 
     digest="$(build_provenance_sha256_file "$records_file")" || {
@@ -880,7 +877,7 @@ build_provenance_runtime_input_digest() {
     printf '%s\n' "$digest"
 }
 
-# build_provenance_commit_runtime_input_digest REPO_ROOT COMMIT FFI_PROFILE
+# build_provenance_commit_runtime_input_digest REPO_ROOT COMMIT
 #   [SWIFT_EXECUTABLE]
 #
 # Materialize runtime-producing bytes from the named Git object, resolve its
@@ -892,8 +889,7 @@ build_provenance_runtime_input_digest() {
 build_provenance_commit_runtime_input_digest() (
     local repo_root="$1"
     local commit="$2"
-    local ffi_profile="$3"
-    local swift_executable="${4:-}"
+    local swift_executable="${3:-}"
     local resolved_commit work_dir snapshot_root snapshot_package resolve_log
     local resolved_before resolved_after digest original_status
 
@@ -911,13 +907,6 @@ build_provenance_commit_runtime_input_digest() (
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
-    case "$ffi_profile" in
-        debug|release) ;;
-        *)
-            build_provenance_error "FFI profile must be debug or release, got: $ffi_profile"
-            return 1
-            ;;
-    esac
     repo_root="$(cd "$repo_root" 2>/dev/null && pwd -P)" || {
         build_provenance_error "repository root is not readable: $repo_root"
         return 1
@@ -949,6 +938,11 @@ build_provenance_commit_runtime_input_digest() (
     snapshot_package="$snapshot_root/Pensieve"
     resolve_log="$work_dir/swift-resolve.log"
     /bin/mkdir -p "$snapshot_root" || return 1
+    # Older commits and hermetic provenance fixtures predate the service.
+    set --
+    if /usr/bin/git -C "$repo_root" cat-file -e "$commit:Pensieve/MLXService/Package.swift" 2>/dev/null; then
+        set -- Pensieve/MLXService scripts/build-mlx-service.sh
+    fi
     if ! /usr/bin/git -C "$repo_root" archive --format=tar "$commit" -- \
         VERSION \
         Pensieve/Package.swift \
@@ -956,14 +950,11 @@ build_provenance_commit_runtime_input_digest() (
         Pensieve/Sources \
         Pensieve/Resources \
         Pensieve/scripts \
-        "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" \
-        "Pensieve/Vendor/codescribe-ffi/$ffi_profile/libcodescribe_ffi.dylib" \
         scripts/build-release.sh \
         scripts/lib/bundle-identity.sh \
         scripts/lib/build-keychain.sh \
         scripts/lib/build-provenance.sh \
-        scripts/lib/landing-page.sh \
-        scripts/lib/rpath-hygiene.sh \
+        scripts/lib/landing-page.sh "$@" \
         | /usr/bin/tar -xf - -C "$snapshot_root"; then
         build_provenance_error \
             "could not materialize runtime inputs from commit $commit"
@@ -971,7 +962,7 @@ build_provenance_commit_runtime_input_digest() (
     fi
     resolved_before="$(build_provenance_sha256_file \
         "$snapshot_package/Package.resolved")" || return 1
-    if ! FFI_PROFILE="$ffi_profile" "$swift_executable" package resolve \
+    if ! "$swift_executable" package resolve \
         --package-path "$snapshot_package" >"$resolve_log" 2>&1; then
         /usr/bin/tail -25 "$resolve_log" >&2 || true
         build_provenance_error \
@@ -985,7 +976,14 @@ build_provenance_commit_runtime_input_digest() (
             "fresh resolution rewrote Package.resolved from commit $commit"
         return 1
     }
-    digest="$(build_provenance_runtime_input_digest "$snapshot_root" "$ffi_profile")" \
+    if [[ -d "$snapshot_package/MLXService" ]]; then
+        "$swift_executable" package --package-path "$snapshot_package/MLXService" \
+            --force-resolved-versions resolve >"$resolve_log" 2>&1 || {
+            /usr/bin/tail -25 "$resolve_log" >&2 || true
+            return 1
+        }
+    fi
+    digest="$(build_provenance_runtime_input_digest "$snapshot_root")" \
         || return 1
     build_provenance_is_sha256 "$digest" || return 1
     printf '%s\n' "$digest"
@@ -1053,11 +1051,11 @@ build_provenance_normalized_macho_digest() {
 # In particular, removing the executable bit from the main binary leaves both
 # its signature and normalized Mach-O digest intact. Verify the filesystem
 # shape separately so a signed but unlaunchable bundle can never satisfy the
-# provenance gate. The FFI is data loaded by dyld, so it must be a real,
-# readable file but does not need an executable permission bit.
-build_provenance_assert_payload_shapes() {
-    local main_macho="$1"
-    local ffi_macho="$2"
+# provenance gate. Check the bundle and the executable's dyld load commands.
+build_provenance_assert_native_payload() {
+    local app_bundle="$1"
+    local main_macho="$2"
+    local embedded_dylib dependencies unexpected
 
     [[ -f "$main_macho" && ! -L "$main_macho" && -r "$main_macho" \
         && -x "$main_macho" ]] || {
@@ -1065,9 +1063,20 @@ build_provenance_assert_payload_shapes() {
             "main executable is not a regular, readable executable file: $main_macho"
         return 1
     }
-    [[ -f "$ffi_macho" && ! -L "$ffi_macho" && -r "$ffi_macho" ]] || {
-        build_provenance_error \
-            "embedded qube-ffi is not a regular, readable dylib: $ffi_macho"
+    embedded_dylib="$(/usr/bin/find "$app_bundle/Contents" -iname '*.dylib' -print -quit)" \
+        || return 1
+    [[ -z "$embedded_dylib" ]] || {
+        build_provenance_error "bundle contains an embedded dylib: $embedded_dylib"
+        return 1
+    }
+    dependencies="$(/usr/bin/otool -L "$main_macho")" || return 1
+    unexpected="$(printf '%s\n' "$dependencies" | /usr/bin/awk '
+        NR == 1 { next }
+        /^[[:space:]]+\/(System\/Library|usr\/lib)\// && !/\/\.\.\// { next }
+        NF { print }
+    ')" || return 1
+    [[ -z "$unexpected" ]] || {
+        build_provenance_error "main executable links non-system libraries: $unexpected"
         return 1
     }
 }
@@ -1338,7 +1347,6 @@ build_provenance_canonical_info_digest() {
 build_provenance_bundle_auxiliary_digest() {
     local app_bundle="$1"
     local main_macho="$2"
-    local ffi_macho="$3"
     local contents info_plist manifest work_dir paths_file records_file path relative digest info_digest
 
     app_bundle="$(cd "$app_bundle" 2>/dev/null && pwd -P)" || {
@@ -1347,20 +1355,15 @@ build_provenance_bundle_auxiliary_digest() {
     }
     # A mounted bundle can be reached through aliases such as `/var` and
     # `/private/var`. `find` below emits physical paths, so canonicalize the
-    # separately hashed Mach-Os as well. Otherwise their alias-spelled paths
-    # miss the exclusions and are counted again as auxiliary resources.
+    # separately hashed executable as well so it is excluded from auxiliary resources.
     main_macho="$(/bin/realpath "$main_macho" 2>/dev/null)" || {
         build_provenance_error "main executable is not readable: $main_macho"
-        return 1
-    }
-    ffi_macho="$(/bin/realpath "$ffi_macho" 2>/dev/null)" || {
-        build_provenance_error "embedded qube-ffi is not readable: $ffi_macho"
         return 1
     }
     contents="$app_bundle/Contents"
     info_plist="$contents/Info.plist"
     manifest="$(build_provenance_bundle_manifest_path "$app_bundle")"
-    [[ -f "$info_plist" && -f "$main_macho" && -f "$ffi_macho" ]] || {
+    [[ -f "$info_plist" && -f "$main_macho" ]] || {
         build_provenance_error "bundle is missing an auxiliary-digest input: $app_bundle"
         return 1
     }
@@ -1382,7 +1385,6 @@ build_provenance_bundle_auxiliary_digest() {
     while IFS= read -r -d '' path; do
         [[ "$path" != "$info_plist" ]] || continue
         [[ "$path" != "$main_macho" ]] || continue
-        [[ "$path" != "$ffi_macho" ]] || continue
         [[ "$path" != "$manifest" ]] || continue
         [[ "$path" != "$contents/CodeResources" ]] || continue
         relative="${path#"$app_bundle"/}"
@@ -1400,33 +1402,30 @@ build_provenance_bundle_auxiliary_digest() {
     printf '%s\n' "$digest"
 }
 
-# build_provenance_write_manifest MANIFEST COMMIT INPUT_SHA FFI_PROFILE
-#   CONFIGURATION ARCH MAIN_PAYLOAD_SHA FFI_PAYLOAD_SHA BUILD_DATE
+# build_provenance_write_manifest MANIFEST COMMIT INPUT_SHA
+#   CONFIGURATION ARCH MAIN_PAYLOAD_SHA BUILD_DATE
 build_provenance_write_manifest() {
     local manifest="$1"
     local commit="$2"
     local input_digest="$3"
-    local ffi_profile="$4"
-    local configuration="$5"
-    local architecture="$6"
-    local main_payload_digest="$7"
-    local ffi_payload_digest="$8"
-    local build_date="$9"
-    local partial digest app_bundle info_plist executable main_macho ffi_macho
-    local auxiliary_digest signing_team main_team ffi_team entitlements_digest
-    local main_hardened_runtime ffi_hardened_runtime
+    local configuration="$4"
+    local architecture="$5"
+    local main_payload_digest="$6"
+    local build_date="$7"
+    local partial digest app_bundle info_plist executable main_macho
+    local auxiliary_digest signing_team entitlements_digest
+    local main_hardened_runtime
 
     [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || {
         build_provenance_error "commit must be a full 40-character Git object ID"
         return 1
     }
-    for digest in "$input_digest" "$main_payload_digest" "$ffi_payload_digest"; do
+    for digest in "$input_digest" "$main_payload_digest"; do
         build_provenance_is_sha256 "$digest" || {
             build_provenance_error "manifest digest is not SHA-256: $digest"
             return 1
         }
     done
-    case "$ffi_profile" in debug|release) ;; *) return 1 ;; esac
     [[ -n "$configuration" && -n "$architecture" && -n "$build_date" ]] || return 1
     [[ -d "$(dirname "$manifest")" ]] || {
         build_provenance_error "manifest parent does not exist: $(dirname "$manifest")"
@@ -1439,23 +1438,13 @@ build_provenance_write_manifest() {
         "$info_plist" 2>/dev/null)" || return 1
     [[ -n "$executable" && "$executable" != */* ]] || return 1
     main_macho="$app_bundle/Contents/MacOS/$executable"
-    ffi_macho="$app_bundle/Contents/Frameworks/libqube_ffi.dylib"
-    build_provenance_assert_payload_shapes "$main_macho" "$ffi_macho" || return 1
+    build_provenance_assert_native_payload "$app_bundle" "$main_macho" || return 1
     auxiliary_digest="$(build_provenance_bundle_auxiliary_digest \
-        "$app_bundle" "$main_macho" "$ffi_macho")" || return 1
-    main_team="$(build_provenance_codesign_team_identifier "$main_macho")" || return 1
-    ffi_team="$(build_provenance_codesign_team_identifier "$ffi_macho")" || return 1
-    [[ "$main_team" == "$ffi_team" ]] || {
-        build_provenance_error \
-            "main executable and FFI carry different TeamIdentifiers: $main_team vs $ffi_team"
-        return 1
-    }
-    signing_team="$main_team"
+        "$app_bundle" "$main_macho")" || return 1
+    signing_team="$(build_provenance_codesign_team_identifier "$main_macho")" || return 1
     entitlements_digest="$(build_provenance_codesign_entitlements_digest "$main_macho")" \
         || return 1
     main_hardened_runtime="$(build_provenance_hardened_runtime_value "$main_macho")" \
-        || return 1
-    ffi_hardened_runtime="$(build_provenance_hardened_runtime_value "$ffi_macho")" \
         || return 1
     for digest in "$auxiliary_digest" "$entitlements_digest"; do
         build_provenance_is_sha256 "$digest" || return 1
@@ -1468,18 +1457,13 @@ build_provenance_write_manifest() {
         || ! /usr/bin/plutil -insert BuildRecipeSchema -string "$PENSIEVE_BUILD_RECIPE_SCHEMA" "$partial" \
         || ! /usr/bin/plutil -insert Commit -string "$commit" "$partial" \
         || ! /usr/bin/plutil -insert RuntimeInputSHA256 -string "$input_digest" "$partial" \
-        || ! /usr/bin/plutil -insert FFIProfile -string "$ffi_profile" "$partial" \
-        || ! /usr/bin/plutil -insert FFILibraryName -string "libqube_ffi.dylib" "$partial" \
-        || ! /usr/bin/plutil -insert FFIInputRelativePath -string "Pensieve/Vendor/qube-ffi/$ffi_profile/libqube_ffi.dylib" "$partial" \
         || ! /usr/bin/plutil -insert BuildConfiguration -string "$configuration" "$partial" \
         || ! /usr/bin/plutil -insert Architecture -string "$architecture" "$partial" \
         || ! /usr/bin/plutil -insert MainExecutableNormalizedSHA256 -string "$main_payload_digest" "$partial" \
-        || ! /usr/bin/plutil -insert FFILibraryNormalizedSHA256 -string "$ffi_payload_digest" "$partial" \
         || ! /usr/bin/plutil -insert BundleAuxiliarySHA256 -string "$auxiliary_digest" "$partial" \
         || ! /usr/bin/plutil -insert SigningTeamIdentifier -string "$signing_team" "$partial" \
         || ! /usr/bin/plutil -insert EntitlementsSHA256 -string "$entitlements_digest" "$partial" \
         || ! /usr/bin/plutil -insert MainHardenedRuntime -bool "$main_hardened_runtime" "$partial" \
-        || ! /usr/bin/plutil -insert FFIHardenedRuntime -bool "$ffi_hardened_runtime" "$partial" \
         || ! /usr/bin/plutil -insert BuildDate -string "$build_date" "$partial" \
         || ! /usr/bin/plutil -lint "$partial" >/dev/null; then
         /bin/rm -f "$partial"
@@ -1520,32 +1504,28 @@ build_provenance_expect_manifest_value() {
 }
 
 # build_provenance_verify_manifest MANIFEST EXPECTED_COMMIT EXPECTED_INPUT_SHA
-#   EXPECTED_FFI_PROFILE EXPECTED_CONFIGURATION EXPECTED_ARCH MAIN_MACHO FFI_MACHO
+#   EXPECTED_CONFIGURATION EXPECTED_ARCH MAIN_MACHO
 #   [TEAM_POLICY]
 #
-# TEAM_POLICY defaults to `strict`: both runtime payloads must retain the
+# TEAM_POLICY defaults to `strict`: the executable must retain the
 # trusted TeamIdentifier sealed into the manifest. The only other policy,
 # `staged`, exists for a copied smoke bundle whose primary executable is
 # necessarily re-signed when its bundle identity changes. That mode accepts the
 # manifest TeamIdentifier or an ad-hoc `not-set` TeamIdentifier for the primary
-# executable, but never relaxes the nested FFI identity and additionally binds
-# the outer bundle to the current primary-executable signature. Payload bytes,
+# executable and binds the outer bundle to that current signature. Payload bytes,
 # entitlements and hardened-runtime flags remain exact in both modes.
 build_provenance_verify_manifest() {
     local manifest="$1"
     local expected_commit="$2"
     local expected_input_digest="$3"
-    local expected_ffi_profile="$4"
-    local expected_configuration="$5"
-    local expected_architecture="$6"
-    local main_macho="$7"
-    local ffi_macho="$8"
-    local team_policy="${9:-strict}"
-    local expected_main_payload expected_ffi_payload actual_main_payload actual_ffi_payload
-    local expected_auxiliary actual_auxiliary expected_team main_team ffi_team outer_team
-    local expected_entitlements actual_main_entitlements actual_ffi_entitlements outer_entitlements
-    local no_entitlements
-    local expected_main_hardened expected_ffi_hardened actual_main_hardened actual_ffi_hardened
+    local expected_configuration="$4"
+    local expected_architecture="$5"
+    local main_macho="$6"
+    local team_policy="${7:-strict}"
+    local expected_main_payload actual_main_payload
+    local expected_auxiliary actual_auxiliary expected_team main_team outer_team
+    local expected_entitlements actual_main_entitlements outer_entitlements
+    local expected_main_hardened actual_main_hardened
     local outer_hardened
     local app_bundle build_date
 
@@ -1568,19 +1548,14 @@ build_provenance_verify_manifest() {
     build_provenance_expect_manifest_value "$manifest" Commit "$expected_commit" || return 1
     build_provenance_expect_manifest_value "$manifest" RuntimeInputSHA256 \
         "$expected_input_digest" || return 1
-    build_provenance_expect_manifest_value "$manifest" FFIProfile "$expected_ffi_profile" || return 1
-    build_provenance_expect_manifest_value "$manifest" FFILibraryName "libqube_ffi.dylib" || return 1
-    build_provenance_expect_manifest_value "$manifest" FFIInputRelativePath \
-        "Pensieve/Vendor/qube-ffi/$expected_ffi_profile/libqube_ffi.dylib" || return 1
     build_provenance_expect_manifest_value "$manifest" BuildConfiguration \
         "$expected_configuration" || return 1
     build_provenance_expect_manifest_value "$manifest" Architecture \
         "$expected_architecture" || return 1
 
-    build_provenance_assert_payload_shapes "$main_macho" "$ffi_macho" || return 1
+    app_bundle="$(cd "$(dirname "$manifest")/../.." 2>/dev/null && pwd -P)" || return 1
+    build_provenance_assert_native_payload "$app_bundle" "$main_macho" || return 1
     build_provenance_assert_macho_architecture "$main_macho" "$expected_architecture" \
-        || return 1
-    build_provenance_assert_macho_architecture "$ffi_macho" "$expected_architecture" \
         || return 1
 
     build_date="$(build_provenance_read_manifest_value "$manifest" BuildDate)" || return 1
@@ -1591,8 +1566,6 @@ build_provenance_verify_manifest() {
 
     expected_main_payload="$(build_provenance_read_manifest_value \
         "$manifest" MainExecutableNormalizedSHA256)" || return 1
-    expected_ffi_payload="$(build_provenance_read_manifest_value \
-        "$manifest" FFILibraryNormalizedSHA256)" || return 1
     expected_auxiliary="$(build_provenance_read_manifest_value \
         "$manifest" BundleAuxiliarySHA256)" || return 1
     expected_team="$(build_provenance_read_manifest_value \
@@ -1601,44 +1574,26 @@ build_provenance_verify_manifest() {
         "$manifest" EntitlementsSHA256)" || return 1
     expected_main_hardened="$(build_provenance_read_manifest_value \
         "$manifest" MainHardenedRuntime)" || return 1
-    expected_ffi_hardened="$(build_provenance_read_manifest_value \
-        "$manifest" FFIHardenedRuntime)" || return 1
     build_provenance_is_sha256 "$expected_main_payload" || return 1
-    build_provenance_is_sha256 "$expected_ffi_payload" || return 1
     build_provenance_is_sha256 "$expected_auxiliary" || return 1
     build_provenance_is_sha256 "$expected_entitlements" || return 1
     [[ -n "$expected_team" ]] || return 1
     [[ "$expected_main_hardened" == "true" || "$expected_main_hardened" == "false" ]] \
         || return 1
-    [[ "$expected_ffi_hardened" == "true" || "$expected_ffi_hardened" == "false" ]] \
-        || return 1
 
     actual_main_payload="$(build_provenance_normalized_macho_digest "$main_macho")" || return 1
-    actual_ffi_payload="$(build_provenance_normalized_macho_digest "$ffi_macho")" || return 1
     [[ "$actual_main_payload" == "$expected_main_payload" ]] || {
         build_provenance_error "main executable payload does not match the manifest"
         return 1
     }
-    [[ "$actual_ffi_payload" == "$expected_ffi_payload" ]] || {
-        build_provenance_error "embedded qube-ffi payload does not match the manifest"
-        return 1
-    }
-
-    app_bundle="$(cd "$(dirname "$manifest")/../.." 2>/dev/null && pwd -P)" || return 1
     actual_auxiliary="$(build_provenance_bundle_auxiliary_digest \
-        "$app_bundle" "$main_macho" "$ffi_macho")" || return 1
+        "$app_bundle" "$main_macho")" || return 1
     [[ "$actual_auxiliary" == "$expected_auxiliary" ]] || {
         build_provenance_error "bundle Info.plist/resources do not match the manifest"
         return 1
     }
 
     main_team="$(build_provenance_codesign_team_identifier "$main_macho")" || return 1
-    ffi_team="$(build_provenance_codesign_team_identifier "$ffi_macho")" || return 1
-    [[ "$ffi_team" == "$expected_team" ]] || {
-        build_provenance_error \
-            "embedded FFI TeamIdentifier mismatch: expected $expected_team, found $ffi_team"
-        return 1
-    }
     case "$team_policy" in
         strict)
             [[ "$main_team" == "$expected_team" ]] || {
@@ -1676,23 +1631,10 @@ build_provenance_verify_manifest() {
             return 1
         }
     fi
-    actual_ffi_entitlements="$(build_provenance_codesign_entitlements_digest "$ffi_macho")" \
-        || return 1
-    no_entitlements="$(build_provenance_no_entitlements_digest)" || return 1
-    [[ "$actual_ffi_entitlements" == "$no_entitlements" ]] || {
-        build_provenance_error "embedded qube-ffi unexpectedly carries entitlements"
-        return 1
-    }
     actual_main_hardened="$(build_provenance_hardened_runtime_value "$main_macho")" \
-        || return 1
-    actual_ffi_hardened="$(build_provenance_hardened_runtime_value "$ffi_macho")" \
         || return 1
     [[ "$actual_main_hardened" == "$expected_main_hardened" ]] || {
         build_provenance_error "main executable hardened-runtime flag does not match the manifest"
-        return 1
-    }
-    [[ "$actual_ffi_hardened" == "$expected_ffi_hardened" ]] || {
-        build_provenance_error "embedded qube-ffi hardened-runtime flag does not match the manifest"
         return 1
     }
     if [[ "$team_policy" == "staged" ]]; then
@@ -1707,15 +1649,15 @@ build_provenance_verify_manifest() {
 }
 
 # build_provenance_verify_staged_manifest MANIFEST EXPECTED_COMMIT
-#   EXPECTED_INPUT_SHA EXPECTED_FFI_PROFILE EXPECTED_CONFIGURATION EXPECTED_ARCH
-#   MAIN_MACHO FFI_MACHO
+#   EXPECTED_INPUT_SHA EXPECTED_CONFIGURATION EXPECTED_ARCH
+#   MAIN_MACHO
 #
 # Explicit security boundary for identity-rewritten smoke copies. Production
 # and release-source verification must continue to use the strict function.
 build_provenance_verify_staged_manifest() {
-    [[ "$#" -eq 8 ]] || {
+    [[ "$#" -eq 6 ]] || {
         build_provenance_error \
-            "staged manifest verification expects exactly 8 arguments, got $#"
+            "staged manifest verification expects exactly 6 arguments, got $#"
         return 1
     }
     build_provenance_verify_manifest "$@" staged
@@ -1726,14 +1668,14 @@ build_provenance_bundle_manifest_path() {
 }
 
 # build_provenance_verify_bundle_against_source APP_BUNDLE REPO_ROOT COMMIT
-#   [EXPECTED_CONFIGURATION] [EXPECTED_ARCH] [EXPECTED_FFI_PROFILE]
+#   [EXPECTED_CONFIGURATION] [EXPECTED_ARCH]
 #   [EXPECTED_TEAM] [EXPECTED_ENTITLEMENTS_SPEC] [EXPECTED_HARDENED_RUNTIME]
 #   [EXPECTED_BUNDLE_ID] [EXPECTED_EXECUTABLE] [EXPECTED_BUNDLE_NAME]
 #   [EXPECTED_SIGNATURE_POLICY] [PRECOMPUTED_INPUT_SHA]
 #
 # Full API for an isolated runtime harness: the bundle must carry a valid
 # manifest, its payloads must match that manifest, and the manifest input
-# digest must match the current source tree for the recorded FFI profile.
+# digest must match the current source tree.
 # EXPECTED_ENTITLEMENTS_SPEC is either a readable plist path (test harnesses)
 # or git:<repo-relative-path> (release lanes; policy is read from COMMIT).
 build_provenance_verify_bundle_against_source() {
@@ -1742,20 +1684,19 @@ build_provenance_verify_bundle_against_source() {
     local expected_commit="$3"
     local expected_configuration="${4:-release}"
     local expected_architecture="${5:-arm64}"
-    local expected_ffi_profile="${6:-}"
-    local expected_team="${7:-}"
-    local expected_entitlements_spec="${8:-}"
-    local expected_hardened_runtime="${9:-}"
-    local expected_bundle_id="${10:-}"
-    local expected_executable="${11:-}"
-    local expected_bundle_name="${12:-}"
-    local expected_signature_policy="${13:-team-only}"
-    local precomputed_input_digest="${14:-}"
+    local expected_team="${6:-}"
+    local expected_entitlements_spec="${7:-}"
+    local expected_hardened_runtime="${8:-}"
+    local expected_bundle_id="${9:-}"
+    local expected_executable="${10:-}"
+    local expected_bundle_name="${11:-}"
+    local expected_signature_policy="${12:-team-only}"
+    local precomputed_input_digest="${13:-}"
     local manifest info_plist executable bundle_identifier bundle_name bundle_display_name
-    local bundle_commit ffi_profile input_digest
+    local bundle_commit input_digest
     local manifest_team outer_team manifest_entitlements outer_entitlements expected_entitlements
-    local manifest_main_hardened manifest_ffi_hardened outer_hardened
-    local repo_version repo_build bundle_version bundle_build main_macho ffi_macho
+    local manifest_main_hardened outer_hardened
+    local repo_version repo_build bundle_version bundle_build main_macho
 
     case "$expected_signature_policy" in
         team-only|developer-id) ;;
@@ -1767,8 +1708,7 @@ build_provenance_verify_bundle_against_source() {
     esac
     if [[ -z "$precomputed_input_digest" ]]; then
         build_provenance_assert_head "$repo_root" "$expected_commit" || return 1
-        build_provenance_assert_runtime_inputs_clean "$repo_root" \
-            "${expected_ffi_profile:-release}" || return 1
+        build_provenance_assert_runtime_inputs_clean "$repo_root" || return 1
     else
         build_provenance_is_sha256 "$precomputed_input_digest" || {
             build_provenance_error "precomputed runtime-input digest is not SHA-256"
@@ -1824,8 +1764,6 @@ build_provenance_verify_bundle_against_source() {
         return 1
     fi
     main_macho="$app_bundle/Contents/MacOS/$executable"
-    ffi_macho="$app_bundle/Contents/Frameworks/libqube_ffi.dylib"
-    build_provenance_assert_payload_shapes "$main_macho" "$ffi_macho" || return 1
     bundle_commit="$(/usr/libexec/PlistBuddy -c 'Print :PensieveBuildCommit' "$info_plist" 2>/dev/null)" || {
         build_provenance_error "bundle has no PensieveBuildCommit: $app_bundle"
         return 1
@@ -1863,40 +1801,32 @@ build_provenance_verify_bundle_against_source() {
         return 1
     }
 
-    ffi_profile="$(build_provenance_read_manifest_value "$manifest" FFIProfile)" || return 1
-    if [[ -n "$expected_ffi_profile" && "$ffi_profile" != "$expected_ffi_profile" ]]; then
-        build_provenance_error \
-            "FFI profile mismatch: expected $expected_ffi_profile, found $ffi_profile"
-        return 1
-    fi
     if [[ -n "$precomputed_input_digest" ]]; then
         input_digest="$precomputed_input_digest"
     else
-        input_digest="$(build_provenance_runtime_input_digest "$repo_root" "$ffi_profile")" \
+        input_digest="$(build_provenance_runtime_input_digest "$repo_root")" \
             || return 1
         # Recheck the ref after the expensive dependency/byte pass. A concurrent
         # commit that changes only docs would leave the runtime digest unchanged,
         # but an artifact labeled as commit A must not be approved while HEAD is B.
         build_provenance_assert_head "$repo_root" "$expected_commit" || return 1
-        build_provenance_assert_runtime_inputs_clean "$repo_root" "$ffi_profile" || return 1
+        build_provenance_assert_runtime_inputs_clean "$repo_root" || return 1
     fi
 
     build_provenance_verify_manifest \
         "$manifest" \
         "$expected_commit" \
         "$input_digest" \
-        "$ffi_profile" \
         "$expected_configuration" \
         "$expected_architecture" \
-        "$main_macho" \
-        "$ffi_macho" || return 1
+        "$main_macho" || return 1
 
     manifest_team="$(build_provenance_read_manifest_value \
         "$manifest" SigningTeamIdentifier)" || return 1
     outer_team="$(build_provenance_codesign_team_identifier "$app_bundle")" || return 1
     [[ "$outer_team" == "$manifest_team" ]] || {
         build_provenance_error \
-            "outer bundle TeamIdentifier $outer_team does not match nested payloads $manifest_team"
+            "outer bundle TeamIdentifier $outer_team does not match the executable $manifest_team"
         return 1
     }
     if [[ -n "$expected_team" && "$outer_team" != "$expected_team" ]]; then
@@ -1914,8 +1844,6 @@ build_provenance_verify_bundle_against_source() {
             "$app_bundle" "$expected_team" || return 1
         build_provenance_assert_developer_id_signature \
             "$main_macho" "$expected_team" || return 1
-        build_provenance_assert_developer_id_signature \
-            "$ffi_macho" "$expected_team" || return 1
     fi
 
     manifest_entitlements="$(build_provenance_read_manifest_value \
@@ -1953,15 +1881,12 @@ build_provenance_verify_bundle_against_source() {
         }
         manifest_main_hardened="$(build_provenance_read_manifest_value \
             "$manifest" MainHardenedRuntime)" || return 1
-        manifest_ffi_hardened="$(build_provenance_read_manifest_value \
-            "$manifest" FFIHardenedRuntime)" || return 1
         outer_hardened="$(build_provenance_hardened_runtime_value "$app_bundle")" \
             || return 1
         [[ "$outer_hardened" == "$expected_hardened_runtime" \
-            && "$manifest_main_hardened" == "$expected_hardened_runtime" \
-            && "$manifest_ffi_hardened" == "$expected_hardened_runtime" ]] || {
+            && "$manifest_main_hardened" == "$expected_hardened_runtime" ]] || {
             build_provenance_error \
-                "hardened-runtime mismatch: expected $expected_hardened_runtime, outer=$outer_hardened, main=$manifest_main_hardened, FFI=$manifest_ffi_hardened"
+                "hardened-runtime mismatch: expected $expected_hardened_runtime, outer=$outer_hardened, main=$manifest_main_hardened"
             return 1
         }
     fi
@@ -1969,7 +1894,7 @@ build_provenance_verify_bundle_against_source() {
 
 # build_provenance_verify_bundle_against_commit_digest APP_BUNDLE REPO_ROOT
 #   COMMIT COMMIT_INPUT_SHA [EXPECTED_CONFIGURATION] [EXPECTED_ARCH]
-#   [EXPECTED_FFI_PROFILE] [EXPECTED_TEAM] [EXPECTED_ENTITLEMENTS_SPEC]
+#   [EXPECTED_TEAM] [EXPECTED_ENTITLEMENTS_SPEC]
 #   [EXPECTED_HARDENED_RUNTIME] [EXPECTED_BUNDLE_ID] [EXPECTED_EXECUTABLE]
 #   [EXPECTED_BUNDLE_NAME] [EXPECTED_SIGNATURE_POLICY]
 #
@@ -1977,9 +1902,9 @@ build_provenance_verify_bundle_against_source() {
 # Unlike the live-source API, this does not inspect or trust the caller's index,
 # status bits, working tree, or existing SwiftPM checkouts.
 build_provenance_verify_bundle_against_commit_digest() {
-    [[ "$#" -ge 4 && "$#" -le 14 ]] || {
+    [[ "$#" -ge 4 && "$#" -le 13 ]] || {
         build_provenance_error \
-            "commit-digest bundle verification expects 4 to 14 arguments, got $#"
+            "commit-digest bundle verification expects 4 to 13 arguments, got $#"
         return 1
     }
     build_provenance_verify_bundle_against_source \
@@ -1994,7 +1919,6 @@ build_provenance_verify_bundle_against_commit_digest() {
         "${10:-}" \
         "${11:-}" \
         "${12:-}" \
-        "${13:-}" \
-        "${14:-team-only}" \
+        "${13:-team-only}" \
         "$4"
 }

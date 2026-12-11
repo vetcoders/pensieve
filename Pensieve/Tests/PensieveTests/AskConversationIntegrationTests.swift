@@ -1,5 +1,4 @@
 import AppKit
-import CodescribeBridge
 import SwiftUI
 import Synchronization
 import XCTest
@@ -29,7 +28,7 @@ final class AskConversationIntegrationTests: XCTestCase {
     _ = hosting.fittingSize
     XCTAssertTrue(seen.withLock { $0.contains("|") })
     thread.draft = "question"
-    thread.appendDictation("reply")
+    thread.restore(turns: [AskTurn(role: .dictation, text: "reply")], draft: thread.draft)
     for _ in 0..<20 {
       await Task.yield()
       _ = hosting.fittingSize
@@ -40,13 +39,13 @@ final class AskConversationIntegrationTests: XCTestCase {
       "thread changes must reach the mounted slot without hiding or resizing Ask")
   }
 
-  override func setUp() {
+  override func setUp() async throws {
     scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
       "ask-conversation-integration-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
   }
 
-  override func tearDown() {
+  override func tearDown() async throws {
     try? FileManager.default.removeItem(at: scratch)
     scratch = nil
   }
@@ -60,7 +59,7 @@ final class AskConversationIntegrationTests: XCTestCase {
     WorkspaceToolHost(
       search: { _, _ in #"{"matches":[]}"# },
       containsPath: { _ in false },
-      readFile: { _ in throw CsError.Agent(msg: "no files in this fixture") })
+      readFile: { _ in throw AskAgentError.failure(msg: "no files in this fixture") })
   }
 
   private func drain(_ model: AskConversationModel) async {
@@ -634,7 +633,7 @@ final class AskConversationIntegrationTests: XCTestCase {
     let agent = IntegrationAttachmentAgent()
     let thread = AskThread(makeAgent: { agent }, attachmentStore: makeStore())
     thread.draft = "Hello, local model."
-    let configuration = CsDocumentProvider(
+    let configuration = AskProviderConfiguration(
       wire: "openai-responses",
       endpoint: "http://127.0.0.1:8000/v1/responses",
       model: "buddy",
@@ -665,7 +664,7 @@ final class AskConversationIntegrationTests: XCTestCase {
     let refused = AskThread(
       context: AskContext(roots: [scratch]),
       makeAgent: { IntegrationAttachmentAgent() }, attachmentStore: makeStore())
-    let remote = CsDocumentProvider(
+    let remote = AskProviderConfiguration(
       wire: "openai-responses", endpoint: "https://api.openai.com/v1/responses", model: "gpt",
       apiKey: "")
     let refusedSend = await refused.prepareAndSend(
@@ -680,7 +679,7 @@ final class AskConversationIntegrationTests: XCTestCase {
     let thread = AskThread(
       context: AskContext(roots: [scratch]),
       makeAgent: { agent }, attachmentStore: makeStore())
-    let local = CsDocumentProvider(
+    let local = AskProviderConfiguration(
       wire: "openai-responses", endpoint: "http://localhost:8000/v1/responses", model: "buddy",
       apiKey: "")
     XCTAssertTrue(
@@ -732,17 +731,17 @@ private final class IntegrationAttachmentAgent: AskAgentAttachmentStreaming,
   private struct State: Sendable {
     var texts: [String] = []
     var attachmentPaths: [String] = []
-    var configurations: [CsDocumentProvider] = []
+    var configurations: [AskProviderConfiguration] = []
   }
 
   private let state = Mutex(State())
   var texts: [String] { state.withLock { $0.texts } }
   var attachmentPaths: [String] { state.withLock { $0.attachmentPaths } }
-  var configurations: [CsDocumentProvider] { state.withLock { $0.configurations } }
+  var configurations: [AskProviderConfiguration] { state.withLock { $0.configurations } }
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     state.withLock {
       $0.texts.append(text)
@@ -754,8 +753,8 @@ private final class IntegrationAttachmentAgent: AskAgentAttachmentStreaming,
   }
 
   func streamWorkspaceWithAttachments(
-    text: String, threadId: String, attachments: [CsAttachment], workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, attachments: [AskImageAttachment], workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
     state.withLock {
       $0.texts.append(text)
