@@ -11,13 +11,13 @@ import XCTest
 final class AskAttachmentInputTests: XCTestCase {
   private var scratch: URL!
 
-  override func setUp() {
+  override func setUp() async throws {
     scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
       "ask-attachment-input-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
   }
 
-  override func tearDown() {
+  override func tearDown() async throws {
     try? FileManager.default.removeItem(at: scratch)
     scratch = nil
   }

@@ -623,13 +623,21 @@ final class PreviewWebView: NSView {
       })();
       """
     inPlaceUpdateObserver?(script)
+    // The recovery tests store this closure and invoke it on the main actor.
+    // WebKit's completion is a different type (`@MainActor @Sendable`); passing
+    // the plain closure there warned about a data race. Keep the two handlers
+    // separate so the seam stays synchronously callable.
     let completion: (Any?, Error?) -> Void = { [weak self, document] result, error in
       self?.handleUpdateScriptResult(result, error: error, for: document, generation: generation)
     }
     if let updateScriptEvaluator {
       updateScriptEvaluator(script, completion)
     } else {
-      webView?.evaluateJavaScript(script, completionHandler: completion)
+      let webKitCompletion: @MainActor @Sendable (Any?, (any Error)?) -> Void = {
+        [weak self, document] result, error in
+        self?.handleUpdateScriptResult(result, error: error, for: document, generation: generation)
+      }
+      webView?.evaluateJavaScript(script, completionHandler: webKitCompletion)
     }
   }
 
