@@ -164,6 +164,50 @@ ok()   { printf "\033[32m[ ok ]\033[0m %s\n" "$*"; }
 warn() { printf "\033[33m[warn]\033[0m %s\n" "$*" >&2; }
 die()  { printf "\033[31m[fail]\033[0m %s\n" "$*" >&2; exit 1; }
 
+# Check every architecture's build command. A valid signature/provenance does
+# not prevent a SwiftPM linker regression from stamping sdk as minos (15.0).
+verify_macho_sdk_header() {
+    local executable="$1" build_header host_sdk_version host_sdk_major
+    host_sdk_version="$(xcrun --sdk macosx --show-sdk-version)" \
+        || die "Could not resolve the host macOS SDK version for $executable."
+    [[ "$host_sdk_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] \
+        || die "Invalid host macOS SDK version: $host_sdk_version"
+    host_sdk_major="${host_sdk_version%%.*}"
+    build_header="$(xcrun vtool -show-build "$executable")" \
+        || die "Could not read LC_BUILD_VERSION from $executable."
+    if ! printf '%s\n' "$build_header" | /usr/bin/awk -v host_sdk_major="$host_sdk_major" '
+        function valid_header(    linked_sdk) {
+            if (platform_count != 1 || minos_count != 1 || sdk_count != 1) return 0
+            if (platform != "MACOS" && platform != "1") return 0
+            if (minos != "15.0" && minos != "15.0.0") return 0
+            if (sdk !~ /^[0-9]+([.][0-9]+)?([.][0-9]+)?$/) return 0
+            split(sdk, linked_sdk, ".")
+            return linked_sdk[1] > 0 && (host_sdk_major < 26 || linked_sdk[1] >= 26)
+        }
+        $1 == "cmd" {
+            if (in_build && !valid_header()) invalid = 1
+            in_build = ($2 == "LC_BUILD_VERSION")
+            platform = minos = sdk = ""
+            platform_count = minos_count = sdk_count = 0
+            if (in_build) headers++
+            next
+        }
+        in_build && $1 == "platform" { platform = $2; platform_count++ }
+        in_build && $1 == "minos" { minos = $2; minos_count++ }
+        in_build && $1 == "sdk" { sdk = $2; sdk_count++ }
+        END {
+            if (in_build && !valid_header()) invalid = 1
+            exit (headers == 0 || invalid)
+        }
+    '; then
+        die "Invalid LC_BUILD_VERSION in $executable: require macOS minos 15.0 (or 15.0.0),
+       and sdk >= 26 when the host SDK is >= 26 (host: $host_sdk_version).
+       Missing/malformed headers and sdk 15.0 compatibility builds are refused.
+       Rebuild with SDKROOT pointing to the active macOS SDK."
+    fi
+    ok "Mach-O deployment target and linked SDK verified: $executable"
+}
+
 # Fail in preflight if a publishing run targets a commit that has not been
 # pushed to the GitHub remote yet. Otherwise `gh release create --target
 # "$COMMIT_FULL"` dies with `HTTP 422: Release.target_commitish is invalid`
@@ -526,6 +570,12 @@ create_release_snapshot() {
 
 # ─── Pre-flight ───────────────────────────────────────────────────────────
 log "Pre-flight checks"
+if [[ -z "${SDKROOT:-}" ]]; then
+    SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+        || die "Could not resolve the active macOS SDK; set SDKROOT to an installed macOS SDK."
+fi
+[[ -d "$SDKROOT" ]] || die "SDKROOT is not an existing SDK directory: $SDKROOT"
+export SDKROOT
 [[ -d "$PKG_DIR" ]] || die "Pensieve/ not found at $PKG_DIR"
 [[ -f "$PKG_DIR/Package.swift" ]] || die "Package.swift missing"
 [[ -f "$VERSION_FILE" ]] || die "VERSION file missing at $VERSION_FILE"
@@ -684,6 +734,7 @@ if (( DMG_ONLY || PUBLISH_ONLY )); then
     # (re)build/sign/notarize/staple the DMG around it (or publish existing DMG).
     assert_release_head_unchanged "before $REUSE_FLAG source verification"
     [[ -d "$APP_BUNDLE" ]] || die "$REUSE_FLAG: $APP_BUNDLE not found — run 'make release' first."
+    verify_macho_sdk_header "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
     log "Materializing exact commit runtime inputs for $REUSE_FLAG"
     PROVENANCE_VERIFICATION_INPUT_DIGEST="$(
         build_provenance_commit_runtime_input_digest \
@@ -750,6 +801,8 @@ SPM_BUNDLE_DIR="$BUILD_BIN_DIR/${APP_NAME}_${APP_NAME}.bundle"
 [[ -d "$SPM_BUNDLE_DIR" ]] || die "SwiftPM resource bundle not found at $SPM_BUNDLE_DIR"
 ok "SwiftPM resources: $SPM_BUNDLE_DIR"
 # END selected SwiftPM products
+
+verify_macho_sdk_header "$EXECUTABLE"
 
 # Build from the same immutable snapshot and resolved dependency graph.
 XPC_SNAPSHOT="$RELEASE_SNAPSHOT_ROOT/PensieveMLXService.xpc"

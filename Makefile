@@ -16,6 +16,10 @@ SHELL := /usr/bin/env bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
+# SwiftPM must pass the active SDK through to the linker, independently of minos.
+SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path 2>/dev/null)
+export SDKROOT
+
 # ─── Paths ────────────────────────────────────────────────────────────────
 REPO_ROOT  := $(shell pwd)
 PKG_DIR    := $(REPO_ROOT)/Pensieve
