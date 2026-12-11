@@ -120,6 +120,7 @@ test-scripts:  ## Shell-side unit tests (release script guards)
 	@$(SCRIPTS)/test-semgrep-native-window-contract.sh
 	@$(SCRIPTS)/test-ui-smoke-contract.sh
 	@$(SCRIPTS)/test-release-local-notarize.sh
+	@$(SCRIPTS)/test-macho-sdk-header.sh
 
 .PHONY: test-semgrep-contract
 test-semgrep-contract:  ## Verify the Tests-only native-window presentation Semgrep rule

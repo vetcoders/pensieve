@@ -271,10 +271,13 @@ struct SidebarView: View {
       }
       .buttonStyle(.plain)
       .menuStyle(.borderlessButton)
+      .menuIndicator(.hidden)
       .padding(.horizontal, 10)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
       .contentShape(Rectangle())
       .help("Reading theme")
+      .accessibilityLabel("Reading theme")
+      .accessibilityValue("\(themeManager.skin.displayName) / \(themeManager.current.displayName)")
       .accessibilityIdentifier("pensieve.sidebar.themePicker")
     }
     .frame(height: 28)
