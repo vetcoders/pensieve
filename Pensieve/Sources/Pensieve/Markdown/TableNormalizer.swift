@@ -54,8 +54,8 @@ enum TableNormalizer {
   ) -> String {
     var protected = ProtectedTableLines()
     let context = prefix + text + suffix
-    protected.visit(Document(parsing: normalizeNewlines(String(context))))
-    let firstLine = prefix.reduce(1) { $1.isNewline ? $0 + 1 : $0 }
+    protected.visit(Document(parsing: String(context)))
+    let firstLine = prefix.reduce(1) { isMarkdownLineEnding($1) ? $0 + 1 : $0 }
     var output = ""
     var buffer: [(body: String, ending: String)] = []
 
@@ -74,14 +74,15 @@ enum TableNormalizer {
     var remaining = text[...]
     var line = firstLine
     while !remaining.isEmpty {
-      let end = remaining.firstIndex(where: \.isNewline) ?? remaining.endIndex
+      let end = remaining.firstIndex(where: isMarkdownLineEnding) ?? remaining.endIndex
       let body = String(remaining[..<end])
       let ending = end == remaining.endIndex ? "" : String(remaining[end])
       remaining =
         end == remaining.endIndex
         ? remaining[end...] : remaining.suffix(from: remaining.index(after: end))
-      let partialFirstLine = line == firstLine && prefix.last?.isNewline == false
-      let partialLastLine = remaining.isEmpty && ending.isEmpty && suffix.first?.isNewline == false
+      let partialFirstLine = line == firstLine && prefix.last.map(isMarkdownLineEnding) == false
+      let partialLastLine =
+        remaining.isEmpty && ending.isEmpty && suffix.first.map(isMarkdownLineEnding) == false
       if partialFirstLine || partialLastLine {
         flushBuffer()
         output += body + ending
@@ -119,9 +120,7 @@ enum TableNormalizer {
   }
 
   static func containsTableSmell(_ text: String) -> Bool {
-    normalizeNewlines(text)
-      .components(separatedBy: "\n")
-      .contains(where: looksLikeTableRow)
+    text.split(whereSeparator: isMarkdownLineEnding).contains { looksLikeTableRow(String($0)) }
   }
 
   private static func stripANSI(_ string: String) -> String {
@@ -134,12 +133,10 @@ enum TableNormalizer {
     )
   }
 
-  private static func normalizeNewlines(_ text: String) -> String {
-    text
-      .replacingOccurrences(of: "\r\n", with: "\n")
-      .replacingOccurrences(of: "\r", with: "\n")
-      .replacingOccurrences(of: "\u{2028}", with: "\n")
-      .replacingOccurrences(of: "\u{2029}", with: "\n")
+  // cmark source ranges count these three endings. Unicode separators are
+  // ordinary content, including when a fence token immediately follows one.
+  private static func isMarkdownLineEnding(_ character: Character) -> Bool {
+    character == "\n" || character == "\r" || character == "\r\n"
   }
 
   private static func makeASCIISafe(_ text: String) -> String {

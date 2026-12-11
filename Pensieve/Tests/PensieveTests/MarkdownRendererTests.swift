@@ -13,6 +13,14 @@ final class MarkdownRendererTests: XCTestCase {
     XCTAssertTrue(html.contains("<td style=\"text-align:right\">PASS</td>"))
   }
 
+  /// cmark ends a line on a lone CR. An LF inserted after one reads as a single
+  /// CRLF, not as the blank line that ends the table.
+  func testReportParagraphAfterTableIsOutsideGridWithLoneCarriageReturns() {
+    let html = MarkdownRenderer().render("| A | B |\r|---|---|\r| 1 | 2 |\rafter\r").body
+    XCTAssertEqual(html.components(separatedBy: "<tr>").count - 1, 2, html)
+    XCTAssertTrue(html.contains(">after</p>"), html)
+  }
+
   func testUnicodeLineSeparatorBeforeTableDoesNotOffsetParserRanges() {
     let source = "alpha\u{2028}beta\r\n\r\n| A | B |\r\n|---|---|\r\n| 1 | 2 |\r\nafter"
     let html = MarkdownRenderer().render(source).body

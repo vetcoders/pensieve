@@ -210,20 +210,30 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
       do {
         // Screen preview can scroll sideways. A static PDF must show every
         // column at once. Isolate layout changes in this export-only WebView.
-        _ = try await webView.callAsyncJavaScript(
+        let pageWidth = try await webView.callAsyncJavaScript(
           """
           await document.fonts.ready;
-          for (const table of document.querySelectorAll(".markdown-body div[data-vc-block] > table")) {
-            const container = table.parentElement;
-            const width = table.getBoundingClientRect().width;
-            if (width > container.clientWidth && container.clientWidth > 0) {
-              // Keep intrinsic column sizes, then scale this table as a unit.
-              table.style.width = width + "px";
-              table.style.zoom = String(container.clientWidth / width);
-            }
+          const root = document.documentElement;
+          const originalWidth = root.clientWidth;
+          const blocks = document.querySelectorAll(".markdown-body div[data-vc-block]:has(table)");
+          for (const block of blocks) block.style.overflow = "visible";
+          root.style.overflowX = "visible";
+
+          // Keep the text column and the table layout used for measurement.
+          // Widen the PDF canvas only when a table extends beyond that column.
+          const body = document.body;
+          const padding = getComputedStyle(body).paddingRight;
+          body.style.width = originalWidth + "px";
+          body.style.paddingInline = padding;
+          let right = originalWidth;
+          for (const table of document.querySelectorAll(".markdown-body div[data-vc-block] table")) {
+            right = Math.max(right, table.getBoundingClientRect().right + parseFloat(padding));
           }
-          document.documentElement.getBoundingClientRect();
+          return Math.ceil(right);
           """, arguments: [:], in: nil, contentWorld: .defaultClient)
+        if let width = pageWidth as? NSNumber, width.doubleValue > webView.frame.width {
+          webView.setFrameSize(NSSize(width: width.doubleValue, height: webView.frame.height))
+        }
         capturePDF()
       } catch {
         finish(.failure(error))

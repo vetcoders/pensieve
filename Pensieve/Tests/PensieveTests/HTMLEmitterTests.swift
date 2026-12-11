@@ -119,9 +119,32 @@ final class HTMLEmitterTests: XCTestCase {
     let html = render("- [ ] todo\n- [x] done")
     XCTAssertTrue(html.contains("<li class=\"task-list-item\">"), html)
     XCTAssertTrue(
-      html.contains("class=\"task-list-item-checkbox\" data-vc-task=\"0\" />"), html)
+      html.contains(
+        "class=\"task-list-item-checkbox\" aria-label=\"todo\" data-vc-task=\"0\" />"), html)
     XCTAssertTrue(
-      html.contains("class=\"task-list-item-checkbox\" data-vc-task=\"1\" checked />"), html)
+      html.contains(
+        "class=\"task-list-item-checkbox\" aria-label=\"done\" data-vc-task=\"1\" checked />"),
+      html)
+  }
+
+  /// The checkbox is a sibling of its text, not labelled by it, so the name has
+  /// to be on the control. It is the item's own words on one line, as the page
+  /// shows them (cmark's typographic quotes included), escaped and without raw
+  /// HTML tags, and a task with no words of its own still gets a name.
+  func testTaskCheckboxesCarryAnEscapedAccessibleName() {
+    let html = render(
+      "- [ ] ship \"v2\" & <b>tag</b>\n  second *line*\n  - [x] nested\n"
+        + "- [~] wip\n- [ ] ![](a.png)\n- [ ] run `make <all>`\n")
+    XCTAssertTrue(
+      html.contains("aria-label=\"ship “v2” &amp; tag second line\" data-vc-task=\"0\""),
+      html)
+    XCTAssertTrue(html.contains("aria-label=\"nested\" data-vc-task=\"1\" checked"), html)
+    XCTAssertTrue(
+      html.contains("aria-label=\"wip\" data-vc-task=\"2\" data-vc-task-state=\"in-progress\""),
+      html)
+    XCTAssertTrue(html.contains("aria-label=\"Task\" data-vc-task=\"3\""), html)
+    XCTAssertTrue(
+      html.contains("aria-label=\"run make &lt;all&gt;\" data-vc-task=\"4\""), html)
   }
 
   func testInProgressTaskEmitsThirdStateWithoutTheLiteralMarker() {
@@ -129,7 +152,7 @@ final class HTMLEmitterTests: XCTestCase {
     XCTAssertTrue(html.contains("<li class=\"task-list-item\">"), html)
     XCTAssertTrue(
       html.contains(
-        "class=\"task-list-item-checkbox\" data-vc-task=\"0\" data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />"
+        "class=\"task-list-item-checkbox\" aria-label=\"wip\" data-vc-task=\"0\" data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />"
       ), html)
     XCTAssertFalse(html.contains("[~]"), html)
     XCTAssertTrue(html.contains(">wip</p>"), html)
@@ -334,7 +357,7 @@ final class HTMLEmitterTests: XCTestCase {
     let html = render("- [ ] todo\n- [x] done\n- [X] shouted")
     XCTAssertFalse(html.contains("data-vc-task-state"), html)
     XCTAssertFalse(html.contains("aria-checked"), html)
-    let unchecked = "class=\"task-list-item-checkbox\" data-vc-task=\"0\" />"
+    let unchecked = "class=\"task-list-item-checkbox\" aria-label=\"todo\" data-vc-task=\"0\" />"
     XCTAssertEqual(html.components(separatedBy: unchecked).count - 1, 1, html)
     XCTAssertEqual(html.components(separatedBy: "\" checked />").count - 1, 2, html)
     XCTAssertEqual(html.components(separatedBy: "<input ").count - 1, 3, html)

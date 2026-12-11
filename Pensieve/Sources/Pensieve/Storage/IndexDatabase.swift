@@ -1236,6 +1236,21 @@ final class IndexDatabase {
   /// `true`, so a failed delta never advances the persisted cross-launch baseline. Discardable for
   /// non-persisting callers.
   @discardableResult
+  /// Indexes ONE document that was just created, and touches no other row.
+  ///
+  /// Deliberately not `reindexInBackground(documents: [document])`. A reindex REPLACES the
+  /// workspaces its documents belong to: it is handed a workspace's whole document set and
+  /// tombstones every row of that workspace it was not handed. Given a single new file it
+  /// therefore removed every sibling from the index, and search found nothing but the new file
+  /// until the refresh that follows a create re-read the whole workspace from disk and wrote it
+  /// back. A created document is an addition, so it goes through the incremental path.
+  func indexCreatedDocumentInBackground(
+    _ document: DocumentRef, appState: AppState? = nil
+  ) async -> Bool {
+    await updateSearchIndexInBackground(
+      upserting: [document], deletingPaths: [], appState: appState)
+  }
+
   func updateSearchIndexInBackground(
     upserting documents: [DocumentRef],
     deletingPaths: [String],
@@ -1967,7 +1982,10 @@ final class IndexDatabase {
     do {
       try pool.write { db in
         try Self.ensureWorkspaceRow(for: record, in: db)
-        try Self.upsertDocument(record, in: db)
+        // The caller's live text was written at the file's mtime, so that second is the only
+        // sound lower bound on when this body was current (see the stat skip in
+        // `prepareWorkspaceWritePlan`).
+        try Self.upsertDocument(record, indexedAt: record.mtime, in: db)
       }
       refreshSearchResults(in: appState)
     } catch {
@@ -2026,7 +2044,8 @@ final class IndexDatabase {
           try pool.write { db in
             try Self.abandonIfClosedForTermination(latch)
             try Self.ensureWorkspaceRow(for: record, in: db)
-            try Self.upsertDocument(record, in: db)
+            // Same lower bound as the sync `index(document:body:)`: the live text's own mtime.
+            try Self.upsertDocument(record, indexedAt: record.mtime, in: db)
           }
         }.value
         await self.refreshSearchResultsInBackground(in: appState)
@@ -2305,6 +2324,23 @@ final class IndexDatabase {
         return
       }
       try await Task.detached(priority: .utility) {
+        // A mounted root the scan returned NO documents for never enters the plan, so the
+        // per-workspace loop below cannot reach its old rows: a parent root whose every file now
+        // lies under a newly mounted child root (the scanner excludes that subtree from the
+        // parent's walk), or a root whose last document was deleted. This commit is the complete
+        // snapshot of every mounted root (`commitWorkspaceManifest` hands over all of
+        // `appState.documents` together with the full root set), so such a root owns no rows any
+        // more. Keyed exactly as the plan keys document rows (`make(rootURL:)` on the
+        // standardized root). A root that DID contribute candidates stays with the loop.
+        let rootsWithoutDocuments = roots.map {
+          WorkspaceIdentity.make(rootURL: $0.standardizedFileURL, bookmarkData: nil).workspaceID
+        }.filter { !plan.documentWorkspaceIDs.contains($0) }
+        // Bounded below by the plan's read start, so a caller-supplied `lastSeenAt` can never
+        // stamp a row as indexed later than its body was actually read (see the stat skip in
+        // `prepareWorkspaceWritePlan`). In production `lastSeenAt` is taken before the plan, so
+        // this is the identity.
+        let indexedAt = min(
+          lastSeenAt, Date(timeIntervalSince1970: TimeInterval(plan.readLowerBound)))
         try pool.write { db in
           try Self.abandonIfClosedForTermination(latch)
           // The REGISTRY row for the whole N-root workspace (manifest / scan_session /
@@ -2327,7 +2363,7 @@ final class IndexDatabase {
               try Self.upsertDocuments(
                 records: group,
                 workspaceID: workspaceID,
-                indexedAt: lastSeenAt,
+                indexedAt: indexedAt,
                 batchSize: batchSize,
                 didInsertBatch: didInsertBatch,
                 latch: latch,
@@ -2338,6 +2374,9 @@ final class IndexDatabase {
               paths: Array(plan.keptPathsByWorkspace[workspaceID] ?? []),
               workspaceID: workspaceID,
               in: db)
+          }
+          for workspaceID in rootsWithoutDocuments {
+            try Self.tombstoneDocumentsNotIn(paths: [], workspaceID: workspaceID, in: db)
           }
           if plan.canonicalByWorkspace.isEmpty {
             // No documents this commit: preserve the legacy empty-wipe under the
@@ -2453,14 +2492,14 @@ final class IndexDatabase {
         batch.append(resolvedRecord)
         if batch.count == batchSize {
           try abandonIfClosedForTermination(latch)
-          try upsertDocuments(batch, in: db)
+          try upsertDocuments(batch, indexedAt: plan.readLowerBound, in: db)
           didInsertBatch?(batch.count)
           batch.removeAll(keepingCapacity: true)
         }
       }
       if !batch.isEmpty {
         try abandonIfClosedForTermination(latch)
-        try upsertDocuments(batch, in: db)
+        try upsertDocuments(batch, indexedAt: plan.readLowerBound, in: db)
         didInsertBatch?(batch.count)
       }
 
@@ -2499,6 +2538,9 @@ final class IndexDatabase {
   ) throws {
     // Read bodies off the write transaction so a slow/failed disk read can't
     // hold the write lock open. A doc whose body cannot be read is skipped.
+    // `indexed_at` is the second these reads STARTED, not the commit time — see the
+    // stat skip in `prepareWorkspaceWritePlan`.
+    let readLowerBound = Int(Date().timeIntervalSince1970)
     let records = documents.compactMap { documentWriteRecord(from: $0) }
 
     try pool.write { db in
@@ -2526,14 +2568,14 @@ final class IndexDatabase {
         batch.append(record)
         if batch.count == batchSize {
           try abandonIfClosedForTermination(latch)
-          try upsertDocuments(batch, in: db)
+          try upsertDocuments(batch, indexedAt: readLowerBound, in: db)
           didInsertBatch?(batch.count)
           batch.removeAll(keepingCapacity: true)
         }
       }
       if !batch.isEmpty {
         try abandonIfClosedForTermination(latch)
-        try upsertDocuments(batch, in: db)
+        try upsertDocuments(batch, indexedAt: readLowerBound, in: db)
         didInsertBatch?(batch.count)
       }
     }
@@ -2647,6 +2689,12 @@ final class IndexDatabase {
     var records: [DocumentWriteRecord]
     var canonicalByWorkspace: [String: String]
     var keptPathsByWorkspace: [String: Set<String>]
+    /// Every workspace_id at least one input document resolved to (before shadowing or read
+    /// failures), so `upsertWorkspace` can tell a mounted root with no documents at all.
+    var documentWorkspaceIDs: Set<String>
+    /// Whole second taken before any file was statted or read for this plan: the `indexed_at`
+    /// its records are written with.
+    var readLowerBound: Int
   }
 
   /// Builds the candidate `DocumentWriteRecord` set and per-workspace path inventory
@@ -2660,7 +2708,8 @@ final class IndexDatabase {
   ) -> PreparedWorkspaceWritePlan {
     guard !documents.isEmpty else {
       return PreparedWorkspaceWritePlan(
-        records: [], canonicalByWorkspace: [:], keptPathsByWorkspace: [:])
+        records: [], canonicalByWorkspace: [:], keptPathsByWorkspace: [:],
+        documentWorkspaceIDs: [], readLowerBound: Int(Date().timeIntervalSince1970))
     }
 
     struct ResolvedDocMeta {
@@ -2754,22 +2803,23 @@ final class IndexDatabase {
       }
     }
 
-    let existingStats: [String: [String: (mtime: Int, size: Int)]] =
+    let existingStats: [String: [String: (mtime: Int, size: Int, indexedAt: Int)]] =
       (try? pool.read { db in
-        var result: [String: [String: (mtime: Int, size: Int)]] = [:]
+        var result: [String: [String: (mtime: Int, size: Int, indexedAt: Int)]] = [:]
         for wsID in touchedWorkspaceIDs {
           let rows = try Row.fetchAll(
             db,
-            sql: "SELECT path, mtime, size FROM documents WHERE workspace_id = ?",
+            sql: "SELECT path, mtime, size, indexed_at FROM documents WHERE workspace_id = ?",
             arguments: [wsID]
           )
-          var byPath: [String: (mtime: Int, size: Int)] = [:]
+          var byPath: [String: (mtime: Int, size: Int, indexedAt: Int)] = [:]
           byPath.reserveCapacity(rows.count)
           for row in rows {
             let path: String = row["path"]
             let mtime: Int = row["mtime"]
             let size: Int = row["size"]
-            byPath[path] = (mtime, size)
+            let indexedAt: Int = row["indexed_at"]
+            byPath[path] = (mtime, size, indexedAt)
           }
           result[wsID] = byPath
         }
@@ -2777,6 +2827,7 @@ final class IndexDatabase {
       }) ?? [:]
 
     let now = Date().timeIntervalSince1970
+    let readLowerBound = Int(now)
     var records: [DocumentWriteRecord] = []
     var keptPathsByWorkspace: [String: Set<String>] = [:]
     var activeWorkspaces = Set<String>()
@@ -2789,13 +2840,22 @@ final class IndexDatabase {
         let values = try? statURL.resourceValues(forKeys: [
           .contentModificationDateKey, .fileSizeKey, .isReadableKey,
         ])
+        // Skip the read only when the stored (whole-second mtime, size) can still tell an edit
+        // apart. It cannot for a "racily clean" row: one whose body was read in the SAME second
+        // as its mtime, since a later same-size write within that second leaves both unchanged
+        // forever. `indexed_at` is the second the row's read started (every writer stores that
+        // lower bound, never its commit time), so `indexed_at > mtime` proves the read began
+        // after the stored mtime's second ended: any later write would carry a later mtime.
+        // A racy row is re-read and content-compared instead, and keeps its `indexed_at` when
+        // the body still matches (an unchanged row is never rewritten).
         if let modifiedAt = values?.contentModificationDate?.timeIntervalSince1970,
           let fileSize = values?.fileSize,
           values?.isReadable == true,
           now - modifiedAt >= 2.0,
           let existing = existingStats[meta.workspaceID]?[meta.storedPath],
           existing.mtime == Int(modifiedAt),
-          existing.size == fileSize
+          existing.size == fileSize,
+          existing.indexedAt > existing.mtime
         {
           activeWorkspaces.insert(meta.workspaceID)
           if canonicalByWorkspace[meta.workspaceID] == nil {
@@ -2849,7 +2909,9 @@ final class IndexDatabase {
     return PreparedWorkspaceWritePlan(
       records: records,
       canonicalByWorkspace: canonicalByWorkspace,
-      keptPathsByWorkspace: keptPathsByWorkspace
+      keptPathsByWorkspace: keptPathsByWorkspace,
+      documentWorkspaceIDs: touchedWorkspaceIDs,
+      readLowerBound: readLowerBound
     )
   }
 
@@ -2953,20 +3015,24 @@ final class IndexDatabase {
   }
 
   private nonisolated static func upsertDocuments(
-    _ records: [DocumentWriteRecord], in db: Database
+    _ records: [DocumentWriteRecord], indexedAt: Int, in db: Database
   ) throws {
     for record in records {
       try autoreleasepool {
-        try upsertDocument(record, in: db)
+        try upsertDocument(record, indexedAt: indexedAt, in: db)
       }
     }
   }
 
-  private nonisolated static func upsertDocument(_ record: DocumentWriteRecord, in db: Database)
+  /// `indexedAt` must be a LOWER bound on when `record`'s body was current on disk — the second
+  /// its read started, never the commit time — because the stat skip in
+  /// `prepareWorkspaceWritePlan` trusts a row only when `indexed_at > mtime`.
+  private nonisolated static func upsertDocument(
+    _ record: DocumentWriteRecord, indexedAt: Int, in db: Database
+  )
     throws
   {
     guard let body = record.inlineBody ?? record.resolvedBody() else { return }
-    let now = Int(Date().timeIntervalSince1970)
     try db.execute(
       sql: """
         INSERT INTO documents
@@ -2988,7 +3054,7 @@ final class IndexDatabase {
         record.mtime,
         record.size,
         record.isAdHoc ? 1 : 0,
-        now,
+        indexedAt,
       ])
   }
 

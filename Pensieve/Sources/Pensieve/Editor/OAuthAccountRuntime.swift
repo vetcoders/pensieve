@@ -451,6 +451,7 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
   private static let nativeStoreLock = Mutex(())
   private let allowSystemKeychain: Bool
   private let keychainReader: @Sendable (String, String) -> String?
+  private let keychainCreator: @Sendable (String, String, String) -> Void
   private let cacheTTL: TimeInterval
   private nonisolated(unsafe) var settingsObserver: NSObjectProtocol?
 
@@ -459,11 +460,17 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
     cacheTTL: TimeInterval = 5.0,
     keychainReader: @escaping @Sendable (String, String) -> String? = { service, account in
       KeychainOAuthAccountTokenStore.readKeychainItem(service: service, account: account)
+    },
+    keychainCreator: @escaping @Sendable (String, String, String) -> Void = {
+      service, account, value in
+      KeychainOAuthAccountTokenStore.addKeychainItem(
+        service: service, account: account, value: value)
     }
   ) {
     self.allowSystemKeychain = allowSystemKeychain
     self.cacheTTL = cacheTTL
     self.keychainReader = keychainReader
+    self.keychainCreator = keychainCreator
     self.settingsObserver = NotificationCenter.default.addObserver(
       forName: .completionProviderSettingsDidChange,
       object: nil,
@@ -576,6 +583,15 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
         if let prior = keychainReader(keychain.service, keychain.account) {
           guard prior != "signed-out", let data = try? JSONEncoder().encode(tokens) else { return }
           try? keychain.storeAPIKey(String(decoding: data, as: UTF8.self))
+        } else if !Self.environmentSuppliesTokens(for: provider, environment),
+          let data = try? JSONEncoder().encode(tokens)
+        {
+          // An account adopted from Codescribe's keychain has no native item, so
+          // a rotated refresh token would live only in this instance and the next
+          // load would re-adopt the stale one. Create the native item add-only:
+          // an existing item this read could not see, the "signed-out" marker
+          // included, is never overwritten. Codescribe's own item stays read-only.
+          keychainCreator(keychain.service, keychain.account, String(decoding: data, as: UTF8.self))
         }
       }
     }
@@ -627,6 +643,15 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
       try nativeKeychain(provider, environment).storeAPIKey(value)
     }
     invalidateCache()
+  }
+
+  /// Environment-supplied tokens are written back to the environment below; a
+  /// native item created from them would shadow later environment changes.
+  private static func environmentSuppliesTokens(
+    for provider: OAuthAccountProvider, _ environment: any ProviderEnvironmentManaging
+  ) -> Bool {
+    [provider.tokenEnvironmentKey, bundleAccount, "CODESCRIBE_KEYCHAIN_BUNDLE_V1"]
+      .contains { environment.value(forKey: $0) != nil }
   }
 
   private func nativeKeychain(
@@ -692,6 +717,17 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
       return nil
     }
     return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// Add-only: an existing item yields errSecDuplicateItem and is left untouched.
+  nonisolated static func addKeychainItem(service: String, account: String, value: String) {
+    let item: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: account,
+      kSecValueData as String: Data(value.utf8),
+    ]
+    _ = SecItemAdd(item as CFDictionary, nil)
   }
 }
 

@@ -530,6 +530,63 @@ final class AIProviderRuntimeTests: XCTestCase {
     XCTAssertFalse(services.contains(KeychainOAuthAccountTokenStore.codescribeService))
   }
 
+  /// An account adopted from Codescribe has no native item. A refresh that
+  /// rotates its refresh token must survive into the next store instance
+  /// instead of re-adopting the stale Codescribe copy.
+  func testRotatedRefreshOfACodescribeAdoptedAccountReachesTheNextStoreInstance()
+    async throws
+  {
+    let codescribeItem = #"{"access_token":"adopted-access","refresh_token":"adopted-refresh"}"#
+    let keychain = InMemoryOAuthKeychain()
+    keychain.add(
+      KeychainOAuthAccountTokenStore.codescribeService, "LLM_OPENAI_ACCOUNT_TOKENS",
+      codescribeItem)
+    let env = StubProviderEnvironment([:])
+    let first = keychain.store()
+    let adopted = try XCTUnwrap(first.loadTokens(for: .openAIResponses, environment: env))
+    XCTAssertEqual(adopted.refreshToken, "adopted-refresh")
+
+    let sender = SequencedRequestSender(responses: [
+      (200, #"{"access_token":"rotated-access","refresh_token":"rotated-refresh"}"#)
+    ])
+    let rotated = try await OAuthAccountRuntime.refreshTokens(
+      adopted, for: .openAIResponses, environment: env, timeoutInterval: 5,
+      sendRequest: { request in try sender.send(request) })
+    first.saveTokens(rotated, for: .openAIResponses, environment: env)
+
+    let reloaded = try XCTUnwrap(
+      keychain.store().loadTokens(for: .openAIResponses, environment: env))
+    XCTAssertEqual(reloaded.accessToken, "rotated-access")
+    XCTAssertEqual(reloaded.refreshToken, "rotated-refresh")
+    XCTAssertEqual(
+      keychain.read(KeychainOAuthAccountTokenStore.codescribeService, "LLM_OPENAI_ACCOUNT_TOKENS"),
+      codescribeItem, "Codescribe's item is read-only to Pensieve")
+  }
+
+  /// Signing out leaves a "signed-out" native marker. A refresh that completes
+  /// after it must not recreate the account, even though Codescribe still holds it.
+  func testLateRefreshAfterSignOutDoesNotRecreateTheAccount() {
+    let nativeService = KeychainProviderAPIKeyStore.defaultService()
+    let nativeAccount = "pensieve.oauth." + OAuthAccountProvider.openAIResponses.rawValue
+    let keychain = InMemoryOAuthKeychain()
+    keychain.add(
+      KeychainOAuthAccountTokenStore.codescribeService, "LLM_OPENAI_ACCOUNT_TOKENS",
+      #"{"access_token":"adopted-access","refresh_token":"adopted-refresh"}"#)
+    keychain.add(nativeService, nativeAccount, "signed-out")
+    let env = StubProviderEnvironment([:])
+    let store = keychain.store()
+
+    store.saveTokens(
+      OAuthAccountTokens(
+        provider: OAuthAccountProvider.openAIResponses.rawValue,
+        accessToken: "late-access", refreshToken: "late-refresh"),
+      for: .openAIResponses, environment: env)
+
+    XCTAssertEqual(keychain.read(nativeService, nativeAccount), "signed-out")
+    XCTAssertNil(store.loadTokens(for: .openAIResponses, environment: env))
+    XCTAssertNil(keychain.store().loadTokens(for: .openAIResponses, environment: env))
+  }
+
   func testThreeTierChainFailsOverFromOAuthToLibraxisLocalToLibraxisCloudToOpenRouter()
     async throws
   {
@@ -630,6 +687,30 @@ private final class ConsultedKeychainServices: Sendable {
 
   func insert(_ service: String) { services.withLock { _ = $0.insert(service) } }
   var all: Set<String> { services.withLock { $0 } }
+}
+
+/// Stands in for the keychain behind `KeychainOAuthAccountTokenStore`'s read
+/// and add-only create seams; `add` keeps an existing item, as SecItemAdd does.
+private final class InMemoryOAuthKeychain: Sendable {
+  private let items = Mutex<[String: String]>([:])
+
+  func read(_ service: String, _ account: String) -> String? {
+    items.withLock { $0[service + "\u{0}" + account] }
+  }
+
+  func add(_ service: String, _ account: String, _ value: String) {
+    items.withLock { items in
+      let key = service + "\u{0}" + account
+      if items[key] == nil { items[key] = value }
+    }
+  }
+
+  func store() -> KeychainOAuthAccountTokenStore {
+    KeychainOAuthAccountTokenStore(
+      allowSystemKeychain: true,
+      keychainReader: { service, account in self.read(service, account) },
+      keychainCreator: { service, account, value in self.add(service, account, value) })
+  }
 }
 
 private struct StubProviderEnvironment: ProviderEnvironmentManaging {

@@ -27,6 +27,12 @@ struct PreviewRenderRequest: Equatable, Sendable {
   var skin: PensieveTheme = .default
   let documentURL: URL?
   var refreshToken: Int = 0
+  /// The buffer this text belongs to (`DocumentSession.askThreadID`), when the
+  /// request comes from an open document. `documentURL` cannot stand in for
+  /// it: every untitled document has a nil URL, so two of them are the same
+  /// request apart from their text. Defaulted for export and tests, which
+  /// render text that belongs to no live buffer.
+  var documentID: UUID? = nil
 
   var renderMode: PreviewRenderMode {
     if Self.hasShebang(markdown) {
@@ -76,6 +82,10 @@ struct PreviewDocument: Equatable, Sendable {
   /// (`PreviewWebView`) reads it to pin the WebView appearance and titlebar
   /// backing colour to the theme mode.
   var skin: PensieveTheme = .default
+  /// The buffer this page was rendered from; see `PreviewRenderRequest`. The
+  /// page carries it as `data-vc-document` on its root element, so an edit
+  /// requested from the page can be refused once another buffer is open.
+  var documentID: UUID? = nil
 }
 
 extension PreviewDocument {
@@ -94,7 +104,8 @@ extension PreviewDocument {
     katexJavaScript: String? = nil,
     katexCSS: String? = nil,
     sourceURL: URL? = nil,
-    refreshToken: Int = 0
+    refreshToken: Int = 0,
+    documentID: UUID? = nil
   ) -> PreviewDocument {
     let safeCSS = sanitizedForInlineEmbedding(css)
     let styleHTML = """
@@ -136,9 +147,11 @@ extension PreviewDocument {
         "<base href=\"\(HTMLEmitter.escapeAttribute(url.absoluteString))\">"
       } ?? ""
     let containsMath = body.contains("data-vc-math=")
+    let documentAttribute =
+      documentID.map { " \(PreviewWebView.documentAttributeName)=\"\($0.uuidString)\"" } ?? ""
     let html = """
       <!DOCTYPE html>
-      <html><head><meta charset="utf-8">
+      <html\(documentAttribute)><head><meta charset="utf-8">
       \(baseElement)
       <style id="vc-preview-style">
       \(styleHTML)
@@ -162,7 +175,8 @@ extension PreviewDocument {
       containsMath: containsMath,
       sourceURL: sourceURL,
       refreshToken: refreshToken,
-      skin: skin)
+      skin: skin,
+      documentID: documentID)
   }
 
   /// Neutralizes element-closing sequences inside inline <script>/<style>
@@ -332,12 +346,15 @@ final class PreviewPipeline {
       css: css,
       fontSize: request.fontSize,
       skin: request.skin,
-      baseURL: standaloneHTML ? nil : PreviewRepresentable.resolveBaseURL(for: request.documentURL),
+      baseURL: standaloneHTML
+        ? renderer.exportLinks?.baseURL
+        : PreviewRepresentable.resolveBaseURL(for: request.documentURL),
       mermaidJavaScript: mermaidJavaScript,
       katexJavaScript: katexJavaScript,
       katexCSS: katexCSS,
       sourceURL: request.documentURL,
-      refreshToken: request.refreshToken
+      refreshToken: request.refreshToken,
+      documentID: standaloneHTML ? nil : request.documentID
     )
   }
 

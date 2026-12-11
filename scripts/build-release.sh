@@ -330,13 +330,17 @@ assert_release_head_unchanged() {
         || die "Repository HEAD changed $phase; refusing to relabel a commit-$COMMIT_FULL artifact."
 }
 
+# verify_release_bundle_provenance PHASE [APP_BUNDLE_PATH]
+# The optional path verifies a bundle other than dist/ — the app inside a
+# reused DMG — against the same commit, payload and signing identity.
 verify_release_bundle_provenance() {
     local phase="$1"
+    local app_bundle="${2:-$APP_BUNDLE}"
 
     assert_release_head_unchanged "before $phase"
     if [[ -n "$PROVENANCE_VERIFICATION_INPUT_DIGEST" ]]; then
         build_provenance_verify_bundle_against_commit_digest \
-            "$APP_BUNDLE" \
+            "$app_bundle" \
             "$REPO_ROOT" \
             "$COMMIT_FULL" \
             "$PROVENANCE_VERIFICATION_INPUT_DIGEST" \
@@ -354,7 +358,7 @@ verify_release_bundle_provenance() {
         build_provenance_assert_runtime_inputs_clean "$REPO_ROOT" \
             || die "Release runtime inputs are dirty before $phase."
         build_provenance_verify_bundle_against_source \
-            "$APP_BUNDLE" \
+            "$app_bundle" \
             "$REPO_ROOT" \
             "$COMMIT_FULL" \
             "$BUILD_CONFIGURATION" \
@@ -370,6 +374,64 @@ verify_release_bundle_provenance() {
     fi
     assert_release_head_unchanged "after $phase"
 }
+
+# BEGIN reused DMG content verification
+# verify_reused_dmg_contents DMG PHASE
+# A reused DMG (--publish-only, or --publish selecting reuse on its own) is
+# otherwise proven only by its own signature and staple, while every provenance
+# check validates dist/Pensieve.app — not the app this image actually ships. A
+# notarized DMG from another build, copied or renamed to the versioned path,
+# would pass and be stamped and uploaded as this release. Mount it read-only
+# and run the same provenance verifier against the app inside it.
+# Runs in a subshell so its EXIT trap detaches on every path (die included);
+# the mount point being removable afterwards is the proof nothing stays mounted.
+verify_reused_dmg_contents() (
+    local dmg="$1" phase="$2" mount_root="" attach_attempted=0 encrypted
+    # Invoked indirectly by the EXIT trap below.
+    # shellcheck disable=SC2329
+    cleanup_reused_dmg_mount() {
+        local original_status="$?"
+        trap - EXIT INT TERM
+        if (( attach_attempted )); then
+            hdiutil detach "$mount_root" -quiet >/dev/null 2>&1 \
+                || hdiutil detach "$mount_root" -force -quiet >/dev/null 2>&1 \
+                || true
+        fi
+        if [[ -n "$mount_root" && -e "$mount_root" ]] \
+            && ! /bin/rmdir "$mount_root" 2>/dev/null; then
+            warn "Could not detach the reused DMG mounted at $mount_root — detach it by hand."
+            (( original_status != 0 )) || original_status=1
+        fi
+        exit "$original_status"
+    }
+    trap cleanup_reused_dmg_mount EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    # An encrypted image would make attach ask for a passphrase; refuse it
+    # instead. A release DMG is never encrypted.
+    encrypted="$(hdiutil isencrypted -plist "$dmg" 2>/dev/null \
+        | /usr/bin/plutil -extract encrypted raw -o - - 2>/dev/null)" || encrypted=""
+    [[ "$encrypted" == "false" ]] || {
+        warn "$dmg is encrypted or unreadable as a disk image."
+        exit 1
+    }
+    mount_root="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/pensieve-reused-dmg.XXXXXX")" \
+        || exit 1
+    attach_attempted=1
+    hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount_root" \
+        "$dmg" </dev/null >/dev/null || {
+        warn "Could not attach $dmg read-only."
+        exit 1
+    }
+    # A symlink would resolve outside the image (e.g. to dist/) and prove nothing.
+    [[ -d "$mount_root/$APP_NAME.app" && ! -L "$mount_root/$APP_NAME.app" ]] || {
+        warn "$dmg does not contain $APP_NAME.app as a real bundle."
+        exit 1
+    }
+    verify_release_bundle_provenance "$phase" "$mount_root/$APP_NAME.app" || exit 1
+)
+# END reused DMG content verification
 
 create_release_snapshot() {
     local source_digest_before source_digest_after snapshot_digest resolve_log
@@ -908,7 +970,11 @@ if (( PUBLISH_ONLY )); then
         || die "--publish-only: $DMG_PATH signature is invalid — run 'make release' first."
     xcrun stapler validate "$DMG_PATH" >/dev/null 2>&1 \
         || die "--publish-only: $DMG_PATH has no valid stapled notarization ticket — run 'make release' first."
-    ok "Publish-only: reusing existing signed, notarized + stapled DMG at $DMG_PATH"
+    verify_reused_dmg_contents "$DMG_PATH" "--publish-only DMG content verification" \
+        || die "--publish-only: the app inside $DMG_PATH is not this commit's verified build.
+       Publishing it would ship another artifact under the label $BUILD_LABEL.
+       Rebuild it from the verified app with make notarize (or make release-clean), then publish again."
+    ok "Publish-only: reusing existing signed, notarized + stapled DMG at $DMG_PATH (contents verified)"
 else
 verify_release_bundle_provenance "DMG creation" \
     || die "Source or signed app drifted before DMG creation."

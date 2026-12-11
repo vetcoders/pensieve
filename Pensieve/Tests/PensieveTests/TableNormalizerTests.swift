@@ -136,6 +136,22 @@ final class TableNormalizerTests: XCTestCase {
     XCTAssertEqual(TableNormalizer.normalize(source), source)
   }
 
+  func testUnicodeSeparatorsCannotCloseCodeFenceOrShiftSelectionLines() {
+    let rows = "│ A │ B │\r\n│ 1 │ 2 │"
+    for separator in ["\u{2028}", "\u{2029}"] {
+      let prefix = "```text\rcode" + separator + "```\r\n"
+      let suffix = "\n```"
+      let source = prefix + rows + suffix
+      XCTAssertEqual(TableNormalizer.normalize(source), source)
+      XCTAssertEqual(
+        TableNormalizer.normalize(rows, source: .paste, prefix: prefix[...], suffix: suffix[...]),
+        rows)
+      XCTAssertEqual(
+        TableNormalizer.normalize(rows, source: .paste, prefix: ("partial" + separator)[...]),
+        rows)
+    }
+  }
+
   func testAutomaticPastePreservesNegativeMarkdownFixtures() {
     for input in [
       "| A | B |\n| xxx | yyy |\n| 1 | 2 |",

@@ -27,15 +27,46 @@ struct HTMLEmitter: MarkupVisitor {
 
   private let exportLinks: HTMLExportLinks?
 
-  /// Where each emitted task checkbox's list item starts in `source` (cmark
-  /// 1-based line and UTF-8 column), in emission order. The checkbox carries
-  /// its position in this array as `data-vc-task`, so a click in the preview
-  /// names one item of the source without the page knowing any markdown.
-  private(set) var taskMarkers: [SourceLocation?] = []
+  /// One emitted task checkbox.
+  struct TaskMarker {
+    /// Where the list item starts in `source` (cmark 1-based line and UTF-8
+    /// column).
+    let start: SourceLocation?
+    /// The checkbox's accessible name: the item's own text. The page sends it
+    /// back with a click, so a page rendered from older text cannot name a
+    /// different task by its number alone.
+    let label: String
+  }
 
-  private mutating func nextTaskAttr(_ listItem: ListItem) -> String {
-    taskMarkers.append(listItem.range?.lowerBound)
-    return " data-vc-task=\"\(taskMarkers.count - 1)\""
+  /// Every emitted task checkbox, in emission order. The checkbox carries its
+  /// position in this array as `data-vc-task`, so a click in the preview names
+  /// one item of the source without the page knowing any markdown.
+  private(set) var taskMarkers: [TaskMarker] = []
+
+  /// The name a task with no text of its own is announced by.
+  static let unnamedTaskLabel = "Task"
+
+  /// `text` is the paragraph the item opens with, already free of its marker.
+  /// The checkbox is a sibling of that paragraph, not its label, so without a
+  /// name of its own a screen reader announces only "checkbox".
+  private mutating func nextTaskAttr(_ listItem: ListItem, text: Paragraph?) -> String {
+    let words = (text.map(Self.spokenText) ?? "").split(whereSeparator: \.isWhitespace)
+    let label = words.isEmpty ? Self.unnamedTaskLabel : words.joined(separator: " ")
+    taskMarkers.append(TaskMarker(start: listItem.range?.lowerBound, label: label))
+    let name = Self.escapeAttribute(label)
+    return " aria-label=\"\(name)\" data-vc-task=\"\(taskMarkers.count - 1)\""
+  }
+
+  /// The words of an inline run as they would be read out: text, code and image
+  /// descriptions, without the tags of any raw HTML written between them.
+  private static func spokenText(_ markup: any Markup) -> String {
+    switch markup {
+    case let text as Text: return text.string
+    case let code as InlineCode: return code.code
+    case is InlineHTML: return ""
+    case is SoftBreak, is LineBreak: return " "
+    default: return markup.children.map(spokenText).joined()
+    }
   }
 
   init(source: String, exportLinks: HTMLExportLinks? = nil) {
@@ -114,14 +145,14 @@ struct HTMLEmitter: MarkupVisitor {
     if let checkbox = listItem.checkbox {
       // Numbered BEFORE the children are visited: a nested task must get a
       // higher number than its parent, matching document order in the page.
-      let task = nextTaskAttr(listItem)
+      let task = nextTaskAttr(listItem, text: listItem.child(at: 0) as? Paragraph)
       let inner = listItem.children.map { visit($0) }.joined()
       let checked = checkbox == .checked ? " checked" : ""
       return
         "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\"\(task)\(checked) />\(inner)</li>"
     }
     if let children = strippingInProgressMarker(listItem) {
-      let task = nextTaskAttr(listItem)
+      let task = nextTaskAttr(listItem, text: children.first as? Paragraph)
       let inner = children.map { visit($0) }.joined()
       return
         "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\"\(task) data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />\(inner)</li>"
@@ -209,7 +240,7 @@ struct HTMLEmitter: MarkupVisitor {
 
   mutating func visitImage(_ image: Image) -> String {
     let alt = image.plainText
-    let src = image.source.map { Self.escapeAttribute(exportLinks?.reference($0) ?? $0) } ?? ""
+    let src = image.source.map(Self.escapeAttribute) ?? ""
     let title = image.title.map { " title=\"\(Self.escapeAttribute($0))\"" } ?? ""
     return "<img src=\"\(src)\" alt=\"\(Self.escapeAttribute(alt))\"\(title) />"
   }
@@ -296,7 +327,10 @@ struct HTMLEmitter: MarkupVisitor {
   /// `SourceLocation` (1-based line, 1-based column) resolves to a byte in O(1).
   /// Built at most once per emitted document, and only when a candidate marker
   /// actually asks — a document with no `[~]` never pays for it.
-  private struct SourceIndex {
+  ///
+  /// `TaskListToggle` resolves a clicked task through the same index, so the
+  /// edit and the render agree on where a line starts.
+  struct SourceIndex {
     private let bytes: [UInt8]
     private let lineStarts: [Int]
 
@@ -327,13 +361,17 @@ struct HTMLEmitter: MarkupVisitor {
       self.lineStarts = lineStarts
     }
 
+    /// The byte offset of `location`, or nil when it names no line of the source.
+    func offset(of location: SourceLocation) -> Int? {
+      guard location.line >= 1, location.line <= lineStarts.count, location.column >= 1
+      else { return nil }
+      return lineStarts[location.line - 1] + location.column - 1
+    }
+
     /// The `count` source bytes starting at `location`, or nil when the location
     /// does not resolve or the source ends before that many bytes are available.
     func bytes(at location: SourceLocation, count: Int) -> ArraySlice<UInt8>? {
-      guard location.line >= 1, location.line <= lineStarts.count, location.column >= 1
-      else { return nil }
-      let offset = lineStarts[location.line - 1] + location.column - 1
-      guard offset + count <= bytes.count else { return nil }
+      guard let offset = offset(of: location), offset + count <= bytes.count else { return nil }
       return bytes[offset..<(offset + count)]
     }
   }

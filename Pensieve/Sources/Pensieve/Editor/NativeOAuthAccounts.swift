@@ -171,7 +171,8 @@ extension OAuthAccountRuntime {
       var delay = interval
       while ContinuousClock.now < deadline {
         try await Task.sleep(
-          until: min(deadline, .now.advanced(by: .seconds(delay))), clock: .continuous)
+          until: min(deadline, ContinuousClock.now.advanced(by: .seconds(delay))),
+          clock: .continuous)
         guard active() else { throw CancellationError() }
         guard ContinuousClock.now < deadline else { break }
         let (reply, status) = try await Self.request(
