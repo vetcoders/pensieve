@@ -39,13 +39,13 @@ final class AskConversationIntegrationTests: XCTestCase {
       "thread changes must reach the mounted slot without hiding or resizing Ask")
   }
 
-  override func setUp() {
+  override func setUp() async throws {
     scratch = FileManager.default.temporaryDirectory.appendingPathComponent(
       "ask-conversation-integration-\(UUID().uuidString)", isDirectory: true)
     try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
   }
 
-  override func tearDown() {
+  override func tearDown() async throws {
     try? FileManager.default.removeItem(at: scratch)
     scratch = nil
   }

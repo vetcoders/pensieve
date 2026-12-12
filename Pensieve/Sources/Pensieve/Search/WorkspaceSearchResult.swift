@@ -13,6 +13,7 @@ struct WorkspaceSearchResult: Identifiable, Hashable {
   var matchKind: MatchKind
   var score: Int
   var updatedAt: Date
+  var semanticSnippet: String? = nil
 
   var id: URL { document.id }
   var title: String { document.title }

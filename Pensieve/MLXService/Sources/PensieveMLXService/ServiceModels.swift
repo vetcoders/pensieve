@@ -52,7 +52,7 @@ actor ServiceModels {
       try Task.checkCancellation()
       emit(
         .transcription(
-          text: result.text, language: language,
+          text: result.text, language: language.tag(detected: result.detectedLanguage),
           words: result.segments.flatMap { segment in
             (segment.words ?? []).map { MLXWord(text: $0.word, start: $0.start, end: $0.end) }
           }))

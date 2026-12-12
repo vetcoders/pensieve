@@ -624,6 +624,10 @@ if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
             || die "Could not retire the previous release output safely."
         build_provenance_cleanup_swiftpm_build_cache "$PKG_DIR/.build" \
             || die "Could not retire the previous SwiftPM build cache safely."
+        if [[ -d "$PKG_DIR/MLXService" ]]; then
+            build_provenance_cleanup_swiftpm_build_cache "$PKG_DIR/MLXService/.build" \
+                || die "Could not retire the previous MLXService SwiftPM build cache safely."
+        fi
     fi
     /bin/mkdir -p "$DIST_DIR"
 
@@ -642,6 +646,14 @@ if (( ! DMG_ONLY && ! PUBLISH_ONLY )); then
         || die "Could not create the source SwiftPM build root: $PKG_DIR/.build"
     exec 8>>"$PKG_DIR/.build/.vc-build-lease" \
         || die "Could not hold the source SwiftPM build cache for this release."
+    if [[ -d "$PKG_DIR/MLXService" ]]; then
+        [[ ! -L "$PKG_DIR/MLXService/.build" ]] \
+            || die "Refusing a symlinked SwiftPM build root: $PKG_DIR/MLXService/.build"
+        /bin/mkdir -p "$PKG_DIR/MLXService/.build" \
+            || die "Could not create the source MLXService SwiftPM build root: $PKG_DIR/MLXService/.build"
+        exec 9>>"$PKG_DIR/MLXService/.build/.vc-build-lease" \
+            || die "Could not hold the source MLXService SwiftPM build cache for this release."
+    fi
     # END source build lease
 
     log "Resolving the source Package.resolved graph"
@@ -1084,7 +1096,11 @@ fi
 # shelf. A root that exists but cannot be written (the volume is there, the
 # mkdir is refused) must not abort the GitHub publish that already happened
 # above.
-INTERNAL_RELEASES_ROOT="${PENSIEVE_INTERNAL_RELEASES:-/Volumes/vc-workspace/_RELEASES}"
+DEFAULT_INTERNAL_RELEASES_ROOT="/Volumes/vc-workspace/_RELEASES"
+if [[ -f "$DEFAULT_INTERNAL_RELEASES_ROOT/POINTER.txt" && -d "$HOME/Library/Mobile Documents/com~apple~CloudDocs/_RELEASES" ]]; then
+    DEFAULT_INTERNAL_RELEASES_ROOT="$HOME/Library/Mobile Documents/com~apple~CloudDocs/_RELEASES"
+fi
+INTERNAL_RELEASES_ROOT="${PENSIEVE_INTERNAL_RELEASES:-$DEFAULT_INTERNAL_RELEASES_ROOT}"
 if (( PUBLISHES_DMG )); then
     if [[ -d "$INTERNAL_RELEASES_ROOT" ]]; then
         INTERNAL_DIR="$INTERNAL_RELEASES_ROOT/$APP_NAME/$APP_VERSION"

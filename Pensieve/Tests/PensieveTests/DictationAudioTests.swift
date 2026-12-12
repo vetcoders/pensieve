@@ -39,9 +39,10 @@ final class DictationAudioTests: XCTestCase {
   }
 
   func testLanguageUsesExplicitLocalesOnTheWireAndWhisperCodesAtTheEngine() throws {
-    for (language, locale, code) in [
-      (MLXTranscriptionLanguage.polish, "pl-PL", "pl"), (.english, "en-US", "en"),
-    ] {
+    let cases: [(MLXTranscriptionLanguage, String, String?)] = [
+      (.polish, "pl-PL", "pl"), (.english, "en-US", "en"), (.auto, "auto", nil),
+    ]
+    for (language, locale, code) in cases {
       let request = MLXRequest(
         operation: .transcribe(pcm16kMono: [0.1], language: language, hotwords: ["Pensieve"]),
         model: "test/model")
@@ -52,8 +53,14 @@ final class DictationAudioTests: XCTestCase {
       }
       XCTAssertEqual(tag.rawValue, locale)
       XCTAssertEqual(tag.whisperCode, code)
+      XCTAssertEqual(tag.tag(detected: code), language == .auto ? .auto : language)
       XCTAssertEqual(terms, ["Pensieve"])
     }
+    XCTAssertEqual(MLXTranscriptionLanguage.auto.tag(detected: "pl"), .polish)
+    XCTAssertEqual(MLXTranscriptionLanguage.auto.tag(detected: "Polish"), .polish)
+    XCTAssertEqual(MLXTranscriptionLanguage.auto.tag(detected: "en"), .english)
+    XCTAssertEqual(MLXTranscriptionLanguage.auto.tag(detected: "de"), .auto)
+    XCTAssertEqual(MLXTranscriptionLanguage.polish.tag(detected: "en"), .polish)
     XCTAssertThrowsError(
       try JSONDecoder().decode(
         MLXOperation.self, from: Data(#"{"transcribe":{"pcm16kMono":[0],"hotwords":[]}}"#.utf8)))
@@ -82,6 +89,131 @@ final class DictationAudioTests: XCTestCase {
     XCTAssertEqual(updates, ["partial: próba", "committed: próba", "committed: próba"])
     XCTAssertEqual(result.text, "próba próba")
     XCTAssertEqual(result.words.map(\.start), [0.125, 24.125])
+  }
+
+  func testAutoAcceptsDetectedPolishEnglishAndUnresolvedTags() async throws {
+    for tag in [MLXTranscriptionLanguage.auto, .polish, .english] {
+      let session = GateSession(ranges: .success([]), tag: tag)
+      let frames = AsyncStream<[Float]> { stream in
+        stream.yield(Array(repeating: 0.2, count: 4_000))
+        stream.finish()
+      }
+      let result = try await DictationPipeline(
+        client: session, language: .auto, hotwords: [], vadModel: nil
+      ).transcribe(frames) { _ in }
+      XCTAssertEqual(result.text, "próba")
+    }
+  }
+
+  func testExplicitLanguageRejectsADifferentTag() async {
+    let session = GateSession(ranges: .success([]), tag: .english)
+    let frames = AsyncStream<[Float]> { stream in
+      stream.yield(Array(repeating: 0.2, count: 4_000))
+      stream.finish()
+    }
+    do {
+      _ = try await DictationPipeline(
+        client: session, language: .polish, hotwords: ["Pensieve"]
+      ).transcribe(frames) { _ in }
+      XCTFail("Expected a language mismatch to fail")
+    } catch MLXServiceError.invalidRequest {
+    } catch {
+      XCTFail("Unexpected error \(error)")
+    }
+  }
+
+  func testVADSkipsWhisperWhenTheWindowIsSilent() async throws {
+    let session = GateSession(ranges: .success([]), tag: .polish)
+    let frames = AsyncStream<[Float]> { stream in
+      stream.yield(Array(repeating: 0.2, count: 8_000))
+      stream.finish()
+    }
+    let result = try await DictationPipeline(
+      client: session, language: .polish, hotwords: [], vadModel: "test/silero"
+    ).transcribe(frames) { _ in }
+    XCTAssertEqual(result.text, "")
+    XCTAssertEqual(session.snapshot(), [.detect(8_000)])
+  }
+
+  func testVADFallsOpenWhenTheModelIsUnavailable() async throws {
+    let session = GateSession(ranges: .failure(.modelUnavailable), tag: .polish)
+    let frames = AsyncStream<[Float]> { stream in
+      stream.yield(Array(repeating: 0.2, count: 8_000))
+      stream.finish()
+    }
+    let result = try await DictationPipeline(
+      client: session, language: .polish, hotwords: [], vadModel: "test/silero"
+    ).transcribe(frames) { _ in }
+    XCTAssertEqual(result.text, "próba")
+    XCTAssertEqual(session.snapshot(), [.detect(8_000), .transcribe(8_000, .polish)])
+  }
+
+  func testVADConcatenatesPaddedSpeechBeforeWhisper() async throws {
+    let session = GateSession(ranges: .success([0.50..<0.60]), tag: .polish)
+    let frames = AsyncStream<[Float]> { stream in
+      stream.yield(Array(repeating: 0.2, count: 16_000))
+      stream.finish()
+    }
+    let result = try await DictationPipeline(
+      client: session, language: .polish, hotwords: [], vadModel: "test/silero"
+    ).transcribe(frames) { _ in }
+    XCTAssertEqual(result.text, "próba")
+    XCTAssertEqual(session.snapshot(), [.detect(16_000), .transcribe(6_400, .polish)])
+  }
+}
+
+private final class GateSession: OnDeviceMLXSessionProtocol, @unchecked Sendable {
+  enum Step: Equatable {
+    case detect(Int)
+    case transcribe(Int, MLXTranscriptionLanguage)
+  }
+
+  private let lock = NSLock()
+  private var steps: [Step] = []
+  private let ranges: Result<[Range<Double>], MLXServiceError>
+  private let tag: MLXTranscriptionLanguage
+
+  init(ranges: Result<[Range<Double>], MLXServiceError>, tag: MLXTranscriptionLanguage) {
+    self.ranges = ranges
+    self.tag = tag
+  }
+
+  func snapshot() -> [Step] {
+    lock.lock()
+    defer { lock.unlock() }
+    return steps
+  }
+
+  func events(for request: MLXRequest) -> AsyncThrowingStream<MLXEvent, any Error> {
+    let operation = request.operation
+    return AsyncThrowingStream { stream in
+      switch operation {
+      case .detectSpeech(let pcm):
+        self.record(.detect(pcm.count))
+        switch self.ranges {
+        case .success(let ranges):
+          stream.yield(.speechRanges(ranges))
+          stream.finish()
+        case .failure(let error):
+          stream.finish(throwing: error)
+        }
+      case .transcribe(let pcm, let language, _):
+        self.record(.transcribe(pcm.count, language))
+        stream.yield(
+          .transcription(
+            text: " próba ", language: self.tag,
+            words: [MLXWord(text: "próba", start: 0.1, end: 0.2)]))
+        stream.finish()
+      default:
+        stream.finish(throwing: MLXServiceError.invalidRequest)
+      }
+    }
+  }
+
+  private func record(_ step: Step) {
+    lock.lock()
+    steps.append(step)
+    lock.unlock()
   }
 }
 

@@ -112,7 +112,7 @@ final class AskSurfaceLayoutTests: XCTestCase {
   }
 
   func testWindowShrinkClampsWithoutForgettingTheDock() {
-    var state = AskPresentationState.expandedDefault
+    let state = AskPresentationState.expandedDefault
     let before = AskSurfaceLayout.allocate(content: reference, presentation: state)
     XCTAssertGreaterThanOrEqual(before.transcript.height, 240)
     let remembered = state.preferredDockHeight
