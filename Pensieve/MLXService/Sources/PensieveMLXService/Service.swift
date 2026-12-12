@@ -1,5 +1,5 @@
 import Foundation
-import MLX
+import MLXServiceRuntime
 import PensieveMLXContract
 import Synchronization
 import os
@@ -7,7 +7,7 @@ import os
 actor ServiceScheduler {
   struct Job: Sendable {
     let peer: ServicePeer
-    let request: MLXRequest
+    let request: PensieveMLXContract.MLXRequest
   }
 
   struct Running {
@@ -15,11 +15,15 @@ actor ServiceScheduler {
     let task: Task<Void, Never>
   }
 
-  private let models = ServiceModels()
+  private let runtime: MLXServiceRuntime
   private var pending: [Job] = []
   private var running: Running?
   private var idle: Task<Void, Never>?
   private var reapWhenIdle = false
+
+  init(runtime: MLXServiceRuntime) {
+    self.runtime = runtime
+  }
 
   func submit(_ job: Job) {
     guard !job.peer.isClosed else { return }
@@ -49,8 +53,10 @@ actor ServiceScheduler {
   }
 
   func pressure(critical: Bool) {
-    Memory.clearCache()
-    guard critical else { return }
+    guard critical else {
+      Task { await runtime.clearCache() }
+      return
+    }
     // Never terminate the process with active or queued audio. Stop the
     // generation first and exit after the final audio job has drained.
     reapWhenIdle = true
@@ -61,6 +67,7 @@ actor ServiceScheduler {
     let rejected = pending.filter { $0.request.operation.priority == .text }
     pending.removeAll { $0.request.operation.priority == .text }
     for job in rejected { job.peer.finish(.memoryPressure) }
+    Task { await runtime.evict() }
     if running == nil { startNext() }
   }
 
@@ -79,22 +86,103 @@ actor ServiceScheduler {
       return
     }
     let job = pending.removeFirst()
+    let runtimeRequest = Self.bridgeRequest(job.request)
     let task = Task {
       job.peer.send(.pid(ProcessInfo.processInfo.processIdentifier))
       do {
-        try await models.run(job.request, emit: job.peer.send)
+        try await runtime.run(runtimeRequest) { event in
+          if let bridged = Self.bridgeEvent(event) {
+            job.peer.send(bridged)
+          }
+        }
         job.peer.finish()
       } catch is CancellationError {
         job.peer.finish(.interrupted)
+      } catch let error as RuntimeMLXServiceError {
+        job.peer.finish(Self.bridgeError(error))
       } catch {
         Logger(subsystem: "io.vetcoders.pensieve.mlx", category: "inference")
           .error("Model operation failed: \(String(reflecting: type(of: error)), privacy: .public)")
-        job.peer.finish(error as? MLXServiceError ?? .inferenceFailed)
+        job.peer.finish(.inferenceFailed)
       }
       running = nil
       startNext()
     }
     running = Running(job: job, task: task)
+  }
+
+  private static func bridgeRequest(_ request: PensieveMLXContract.MLXRequest)
+    -> RuntimeMLXRequest
+  {
+    let residency: RuntimeMLXResidency =
+      switch request.residencyHint {
+      case .keepWarm: .keepWarm
+      case .evictAfter: .evictAfter
+      }
+    let operation: RuntimeMLXOperation =
+      switch request.operation {
+      case .transcribe(let pcm, let language, let hotwords):
+        .transcribe(
+          pcm16kMono: pcm,
+          language: RuntimeMLXLanguage(rawValue: language.rawValue),
+          hotwords: hotwords)
+      case .generate(let prompt, let images, let maxTokens, let jsonSchema):
+        .generate(prompt: prompt, images: images, maxTokens: maxTokens, jsonSchema: jsonSchema)
+      case .embed(let text):
+        .embed(text: text)
+      case .detectSpeech(let pcm):
+        .detectSpeech(audio: .pcm16kMono(pcm))
+      case .synthesize(let text, let voice, let language):
+        .synthesize(text: text, voice: voice, language: language)
+      case .ping:
+        .ping
+      }
+    return RuntimeMLXRequest(
+      operation: operation, model: request.model, residencyHint: residency)
+  }
+
+  private static func bridgeEvent(_ event: RuntimeMLXEvent)
+    -> PensieveMLXContract.MLXEvent?
+  {
+    switch event {
+    case .pid(let pid):
+      return .pid(pid)
+    case .text(let chunk):
+      return .text(chunk)
+    case .transcription(let text, let language, let words, _):
+      let mappedLanguage =
+        PensieveMLXContract.MLXTranscriptionLanguage(rawValue: language.rawValue) ?? .auto
+      return .transcription(
+        text: text,
+        language: mappedLanguage,
+        words: words.map { PensieveMLXContract.MLXWord(text: $0.text, start: $0.start, end: $0.end) }
+      )
+    case .embedding(let vector):
+      return .embedding(vector)
+    case .speechRanges(let ranges):
+      return .speechRanges(ranges)
+    case .pcm(let samples, let sampleRate):
+      return .pcm(samples: samples, sampleRate: sampleRate)
+    case .speakerTurns, .capabilities:
+      return nil
+    case .finished:
+      return .finished
+    case .failed(let error):
+      return .failed(bridgeError(error))
+    }
+  }
+
+  private static func bridgeError(_ error: RuntimeMLXServiceError)
+    -> PensieveMLXContract.MLXServiceError
+  {
+    switch error {
+    case .invalidRequest, .unsupportedContract: .invalidRequest
+    case .interrupted: .interrupted
+    case .modelUnavailable: .modelUnavailable
+    case .inferenceFailed: .inferenceFailed
+    case .preempted: .preempted
+    case .memoryPressure: .memoryPressure
+    }
   }
 }
 
@@ -123,7 +211,8 @@ final class ServicePeer: NSObject, PensieveMLXServiceProtocol, @unchecked Sendab
     }
     guard accepted else { return }
     guard payload.count <= 64 * 1024 * 1024,
-      let request = try? PropertyListDecoder().decode(MLXRequest.self, from: payload)
+      let request = try? PropertyListDecoder().decode(
+        PensieveMLXContract.MLXRequest.self, from: payload)
     else {
       finish(.invalidRequest)
       return
@@ -136,22 +225,22 @@ final class ServicePeer: NSObject, PensieveMLXServiceProtocol, @unchecked Sendab
     Task { await scheduler.cancel(self) }
   }
 
-  func send(_ event: MLXEvent) {
+  func send(_ event: PensieveMLXContract.MLXEvent) {
     state.withLock {
       guard $0 == .submitted else { return }
       deliver(event)
     }
   }
 
-  func finish(_ error: MLXServiceError? = nil) {
+  func finish(_ error: PensieveMLXContract.MLXServiceError? = nil) {
     state.withLock {
       guard $0 == .submitted else { return }
       $0 = .closed
-      deliver(error.map(MLXEvent.failed) ?? .finished)
+      deliver(error.map(PensieveMLXContract.MLXEvent.failed) ?? .finished)
     }
   }
 
-  private func deliver(_ event: MLXEvent) {
+  private func deliver(_ event: PensieveMLXContract.MLXEvent) {
     guard let payload = try? PropertyListEncoder().encode(event),
       let receiver = connection?.remoteObjectProxy as? PensieveMLXEventsProtocol
     else { return }
@@ -160,7 +249,11 @@ final class ServicePeer: NSObject, PensieveMLXServiceProtocol, @unchecked Sendab
 }
 
 final class ServiceListener: NSObject, NSXPCListenerDelegate {
-  private let scheduler = ServiceScheduler()
+  private let scheduler: ServiceScheduler
+
+  init(runtime: MLXServiceRuntime) {
+    self.scheduler = ServiceScheduler(runtime: runtime)
+  }
 
   func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection)
     -> Bool
@@ -195,11 +288,14 @@ enum PensieveMLXService {
         .error("Missing default.metallib in the service bundle")
       exit(1)
     }
-    GPU.metallib = library
-    Memory.cacheLimit =
+    let cacheLimit =
       ProcessInfo.processInfo.physicalMemory <= 24 * 1024 * 1024 * 1024
       ? 64 * 1024 * 1024 : 256 * 1024 * 1024
-    let delegate = ServiceListener()
+    let runtime = MLXServiceRuntime(
+      configuration: MLXServiceRuntimeConfiguration(
+        cacheLimitBytes: cacheLimit,
+        metalLibrary: library))
+    let delegate = ServiceListener(runtime: runtime)
     let pressure = delegate.watchMemory()
     let listener = NSXPCListener.service()
     listener.delegate = delegate
