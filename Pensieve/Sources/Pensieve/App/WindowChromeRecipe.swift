@@ -589,6 +589,14 @@ enum WindowChromeRecipe {
       corrected = true
     }
 
+    // Ensure scene-owned launcher windows match factory windows: unified
+    // toolbar, no hard full-width titlebar separator line cutting across the
+    // sidebar, and full-height edge-to-edge sidebar layout behind the traffic
+    // lights.
+    if assertFullHeightSidebarChrome(on: window) {
+      corrected = true
+    }
+
     // The toolbar's on-state chips are chrome too, and they are lost to the same
     // external resets this method exists to heal (a toolbar re-bridge hands the
     // segmented control back its default accent fill).
@@ -766,6 +774,50 @@ enum WindowChromeRecipe {
     return true
   }
 
+  /// Keeps scene-owned launcher windows (`WindowGroup` `AppKitWindow`) aligned
+  /// with factory-built `DocumentWindow`s: full-size content mask, unified
+  /// toolbar, no full-width separator cutting across the sidebar top edge,
+  /// flat sidebar toggle button matching the toolbelt, and
+  /// `allowsFullHeightLayout` on the sidebar split item so the sidebar runs
+  /// edge-to-edge top to bottom.
+  @discardableResult
+  static func assertFullHeightSidebarChrome(on window: NSWindow) -> Bool {
+    var corrected = false
+    if !window.styleMask.contains(.fullSizeContentView) {
+      window.styleMask.insert(.fullSizeContentView)
+      corrected = true
+    }
+    if window.toolbarStyle != toolbarStyle {
+      window.toolbarStyle = toolbarStyle
+      corrected = true
+    }
+    if window.titlebarSeparatorStyle != .none {
+      window.titlebarSeparatorStyle = .none
+      corrected = true
+    }
+    if let rootVC = window.contentViewController {
+      var stack: [NSViewController] = [rootVC]
+      while let vc = stack.popLast() {
+        if let splitVC = vc as? NSSplitViewController,
+          let sidebarItem = splitVC.splitViewItems.first,
+          !sidebarItem.allowsFullHeightLayout
+        {
+          sidebarItem.allowsFullHeightLayout = true
+          corrected = true
+        }
+        stack.append(contentsOf: vc.children)
+      }
+    }
+    for item in window.toolbar?.items ?? []
+    where item.itemIdentifier.rawValue == "com.apple.SwiftUI.navigationSplitView.toggleSidebar" {
+      if item.isBordered {
+        item.isBordered = false
+        corrected = true
+      }
+    }
+    return corrected
+  }
+
   /// sRGB component comparison. `NSColor ==` is unreliable across colour spaces
   /// and for the catalog/dynamic colours the adaptive skins use, so a plain
   /// equality check would report a permanent mismatch and re-set the backing on
@@ -936,6 +988,7 @@ private struct SkinAppearanceModifier: ViewModifier {
       content
       .preferredColorScheme(chrome.window)
       .toolbarColorScheme(chrome.toolbar, for: .windowToolbar)
+      .toolbarBackground(.hidden, for: .windowToolbar)
       // The AppKit half of the same contract. Declared here rather than left to
       // the editor because the editor is not a thing every window has — see
       // `WindowChromeSink`.

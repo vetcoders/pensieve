@@ -64,6 +64,20 @@ import SwiftUI
 /// `ContentView` still does — it holds the manager as an `EnvironmentObject` —
 /// so a skin switch keeps re-evaluating this declaration through its owner,
 /// which is what the chip-tint and overflow re-derive pins describe.
+extension ToolbarContent {
+  /// Opt out of macOS 26/27 automatic glass capsule platters on toolbar item
+  /// groups so Pensieve keeps its flat, compact titlebar button look and stays
+  /// within the 1300 pt width budget without collapsing trailing controls.
+  @ToolbarContentBuilder
+  fileprivate func pensieveFlatToolbarChrome() -> some ToolbarContent {
+    if #available(macOS 26.0, *) {
+      self.sharedBackgroundVisibility(.hidden)
+    } else {
+      self
+    }
+  }
+}
+
 struct EditorToolbelt: ToolbarContent {
   // AppState is @Observable: a plain `var` is observed when its properties are
   // read in this toolbar body. controller stays ObservableObject.
@@ -130,6 +144,7 @@ struct EditorToolbelt: ToolbarContent {
     } label: {
       Label("Document and Dispatch", systemImage: "doc")
     }
+    .pensieveFlatToolbarChrome()
 
     if showsEditToolbelt {
       ToolbarItemGroup {
@@ -138,6 +153,7 @@ struct EditorToolbelt: ToolbarContent {
       } label: {
         Label("History", systemImage: "arrow.uturn.backward")
       }
+      .pensieveFlatToolbarChrome()
 
       ToolbarItemGroup {
         ControlGroup {
@@ -151,6 +167,7 @@ struct EditorToolbelt: ToolbarContent {
       } label: {
         Label("Editing", systemImage: "textformat")
       }
+      .pensieveFlatToolbarChrome()
     }
 
     ToolbarItemGroup {
@@ -159,6 +176,7 @@ struct EditorToolbelt: ToolbarContent {
     } label: {
       Label("View", systemImage: "rectangle.split.2x1")
     }
+    .pensieveFlatToolbarChrome()
 
     ToolbarItemGroup {
       reloadButton
@@ -171,6 +189,7 @@ struct EditorToolbelt: ToolbarContent {
     } label: {
       Label("Preview Runtime", systemImage: "arrow.clockwise")
     }
+    .pensieveFlatToolbarChrome()
 
     ToolbarItemGroup {
       autocompleteToggle
@@ -180,6 +199,7 @@ struct EditorToolbelt: ToolbarContent {
     } label: {
       Label("Assistants", systemImage: "sparkles")
     }
+    .pensieveFlatToolbarChrome()
   }
 
   static func showsEditToolbelt(for mode: EditorMode, hasEditableBuffer: Bool) -> Bool {

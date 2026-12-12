@@ -205,11 +205,11 @@ struct SidebarView: View {
       }
     }
     .padding(4)
-    // 5.1: no outline — just the panel fill. The active tab carries a full
-    // accent wash (from `selectionBackground`), not merely a heavier font.
+    // 5.1: no outline — just a subtle theme-derived panel wash so light skins
+    // like Parchment never paint a stark #FFFFFF control box on cream chrome.
     .background(
       RoundedRectangle(cornerRadius: 7, style: .continuous)
-        .fill(Color(NSColor.controlBackgroundColor))
+        .fill(themeText.opacity(0.06))
     )
     .padding(.horizontal, 10)
     .padding(.vertical, 6)

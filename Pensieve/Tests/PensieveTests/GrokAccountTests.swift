@@ -371,8 +371,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testSignedInAccountOnTheAPIKeyLaneAdoptsGrokUntilPinned() async {
-    let defaults = UserDefaults(suiteName: "pensieve.tests.grok-ask-lane")!
-    defaults.removePersistentDomain(forName: "pensieve.tests.grok-ask-lane")
+    let defaults = makeEphemeralDefaults(prefix: "pensieve.tests.grok-ask-lane")
     let bridge = FakeGrokAccountBridge(signedIn: true, laneProviderID: "openai-responses")
     let account = GrokAccount(bridge: bridge, signInAllowed: true, laneChoiceDefaults: defaults)
     await account.refresh()
@@ -435,9 +434,7 @@ final class GrokAccountTests: XCTestCase {
   }
 
   func testRefusedSwitchDoesNotPersistANewPreference() async {
-    let suite = "pensieve.tests.failed-ask-switch.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suite)!
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = makeEphemeralDefaults(prefix: "pensieve.tests.failed-ask-switch")
     GrokAccount.pinAccount(CodexAccount.providerID, defaults: defaults)
     let bridge = FakeGrokAccountBridge(
       signedIn: true, laneError: AskAgentError.failure(msg: "write refused"))
