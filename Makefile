@@ -17,8 +17,12 @@ SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 
 # SwiftPM must pass the active SDK through to the linker, independently of minos.
+# Swift 6.4's swiftbuild daemon strips SDKROOT from clang's environment (#1887),
+# so pass -platform_version explicitly to stamp minos 15.0 + active SDK in Mach-O.
 SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path 2>/dev/null)
 export SDKROOT
+MACOS_SDK_VERSION ?= $(shell xcrun --sdk macosx --show-sdk-version 2>/dev/null)
+SWIFT_PLATFORM_FLAGS := $(if $(MACOS_SDK_VERSION),-Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker $(MACOS_SDK_VERSION),)
 
 # ─── Paths ────────────────────────────────────────────────────────────────
 REPO_ROOT  := $(shell pwd)
@@ -42,16 +46,16 @@ C_RESET  := \033[0m
 
 .PHONY: build
 build:  ## Debug build (SwiftPM)
-	@cd $(PKG_DIR) && swift build
+	@cd $(PKG_DIR) && swift build $(SWIFT_PLATFORM_FLAGS)
 
 .PHONY: build-release
 build-release:  ## Release-mode SwiftPM build only (not a fresh-profile smoke)
-	@cd $(PKG_DIR) && swift build -c release --arch arm64
+	@cd $(PKG_DIR) && swift build -c release --arch arm64 $(SWIFT_PLATFORM_FLAGS)
 
 .PHONY: run
 run: build  ## Build + launch app (debug, no .app bundle)
 	@printf "$(C_YELLOW)[profile]$(C_RESET) swift run uses non-isolated Pensieve support/keychain fallbacks; use make manual-smoke for a clean profile\n"
-	@cd $(PKG_DIR) && swift run Pensieve
+	@cd $(PKG_DIR) && swift run $(SWIFT_PLATFORM_FLAGS) Pensieve
 
 .PHONY: run-release
 run-release: release-local  ## Launch signed .app with the production Pensieve profile

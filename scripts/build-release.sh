@@ -576,6 +576,16 @@ if [[ -z "${SDKROOT:-}" ]]; then
 fi
 [[ -d "$SDKROOT" ]] || die "SDKROOT is not an existing SDK directory: $SDKROOT"
 export SDKROOT
+HOST_MACOS_SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)" \
+    || die "Could not resolve the host macOS SDK version."
+[[ "$HOST_MACOS_SDK_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] \
+    || die "Invalid host macOS SDK version: $HOST_MACOS_SDK_VERSION"
+SWIFT_PLATFORM_LINKER_FLAGS=(
+    -Xlinker -platform_version
+    -Xlinker macos
+    -Xlinker 15.0
+    -Xlinker "$HOST_MACOS_SDK_VERSION"
+)
 [[ -d "$PKG_DIR" ]] || die "Pensieve/ not found at $PKG_DIR"
 [[ -f "$PKG_DIR/Package.swift" ]] || die "Package.swift missing"
 [[ -f "$VERSION_FILE" ]] || die "VERSION file missing at $VERSION_FILE"
@@ -779,7 +789,7 @@ cd "$BUILD_PKG_DIR"
 # parallel build routinely shows 8 progress lines from OTHER modules while the
 # actual `error:` lines scrolled away — the release/MAS lane died with no names.
 BUILD_LOG="$DIST_DIR/swift-build.log"
-if ! swift build -c release --arch arm64 >"$BUILD_LOG" 2>&1; then
+if ! swift build -c release --arch arm64 "${SWIFT_PLATFORM_LINKER_FLAGS[@]}" >"$BUILD_LOG" 2>&1; then
     grep -E "error:" "$BUILD_LOG" | head -40 || tail -25 "$BUILD_LOG"
     die "swift build failed — full log: $BUILD_LOG"
 fi

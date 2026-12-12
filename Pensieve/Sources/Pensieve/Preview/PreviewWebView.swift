@@ -139,10 +139,6 @@ final class PreviewWebView: NSView {
       webView.setAccessibilityIdentifier("pensieve.preview")
       webView.translatesAutoresizingMaskIntoConstraints = false
       webView.navigationDelegate = self
-      // The top inset under the titlebar glass is window chrome, written by the
-      // recipe on its chrome triggers — never from here. See the note above
-      // `load(document:)`.
-      WindowChromeRecipe.ownPreviewTopInset(of: webView)
     }
 
     let message = NSTextField(
@@ -206,25 +202,17 @@ final class PreviewWebView: NSView {
   }
 
   // The chrome offset and the scrolled dissolve have ONE owner on macOS 26:
-  // WebKit's `obscuredContentInsets` pocket, the WebKit face of the mechanism
-  // that insets the editor's scroll view (`automaticallyAdjustsContentInsets`).
-  // The pocket parks the page start at the glass line and renders the native
-  // scroll-edge ghosts through the band (measured on the polarize L3 rig, with
-  // the pocket WebKit adopted by itself: band p95 2–12/255 vs editor 3–11/255;
-  // zeroing the insets instead painted scrolled text CRISP through the title at
-  // 192/255).
-  //
-  // Its top edge is WRITTEN, by `WindowChromeRecipe.assertPreviewTopInset`
-  // alone: the document titlebar is transparent so the sidebar glass can reach
-  // the window top, and WebKit does not adopt the pocket by itself under a
-  // transparent titlebar. This view only hands its web view to the recipe and
-  // reaches it through `assertWindowChrome` below. Nothing in this file writes
-  // the insets, and nothing may imitate them: a page-side offset or veil on top
-  // of the pocket is the CSS offset + masked-veil imitation (cuts 7-10 →
-  // 7-12b) that never reached pixel parity, and a second offset owner is the
-  // double page start polarize L2 measured. Before macOS 26 there is no pocket
-  // API; `PreviewTitlebarGlassController` plumbs the measured glass height as
-  // the CSS fallback offset instead.
+  // WebKit's auto-adopted `obscuredContentInsets` pocket — the WebKit face of
+  // the same OS mechanism that insets the editor's scroll view
+  // (`automaticallyAdjustsContentInsets`). The pocket parks the page start at
+  // the glass line AND renders the native scroll-edge ghosts through the band
+  // (measured on the polarize L3 rig: pocket band p95 2–12/255 vs editor
+  // 3–11/255; zeroing the insets instead painted scrolled text CRISP through
+  // the title at 192/255). Never zero or re-assert these insets: fighting the
+  // adoption is what forced the CSS offset + masked-veil imitation (cuts
+  // 7-10 → 7-12b) that could not reach pixel parity. Before macOS 26 there is
+  // no pocket API; `PreviewTitlebarGlassController` plumbs the measured glass
+  // height as the CSS fallback offset instead.
 
   // MARK: - Public
 
@@ -818,10 +806,9 @@ final class PreviewWebView: NSView {
       }
 
       /* No page-side chrome band here — deliberately. The dissolve under the
-         titlebar glass belongs to WebKit's obscuredContentInsets pocket on
-         macOS 26, whose top WindowChromeRecipe writes (the pocket WebKit
-         adopted by itself rendered the same scroll-edge ghosts as the editor
-         pane; measured, polarize L3). Two imitations died against
+         titlebar glass is owned by the OS on macOS 26 (WebKit's auto-adopted
+         obscuredContentInsets pocket renders the same scroll-edge ghosts as the
+         editor pane; measured, polarize L3). Two imitations died against
          measured platform walls and must not come back: (1) backdrop-filter is
          dead in exactly this strip — Core Animation refuses nested backdrop
          capture under the native titlebar glass (cut 7-12; the same rule blurs
@@ -1722,10 +1709,9 @@ final class PreviewWebView: NSView {
 /// Pre-macOS-26 fallback ONLY: plumbs the measured titlebar height into the
 /// CSS offset variable so the page start clears the chrome on systems without
 /// the `obscuredContentInsets` pocket. On macOS 26+ the controller stays
-/// silent — the pocket owns both the offset and the scrolled dissolve, its top
-/// written by `WindowChromeRecipe.assertPreviewTopInset`, and the CSS variable
-/// keeps its 0px default (polarize L3). One offset owner per OS generation,
-/// boundary explicit here.
+/// silent — the OS pocket owns both the offset and the scrolled dissolve, and
+/// the CSS variable keeps its 0px default (polarize L3). One offset owner per
+/// OS generation, boundary explicit here.
 @MainActor
 final class PreviewTitlebarGlassController: NSObject {
   static let titlebarGlassHeightCSSVariable = "--vc-preview-titlebar-glass-height"

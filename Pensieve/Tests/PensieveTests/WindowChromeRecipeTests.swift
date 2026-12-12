@@ -300,68 +300,14 @@ final class WindowChromeRecipeTests: XCTestCase {
     }
   }
 
-  // MARK: - One window shape (C1)
-
-  /// Both window paths end in the same chrome: full-size content, a unified
-  /// toolbar and a TRANSPARENT titlebar — the shape that lets the split view's
-  /// sidebar glass run from the window top with the traffic lights on it. An
-  /// opaque titlebar makes AppKit paint a full-width titlebar background across
-  /// the sidebar column (the band that clipped the sidebar header), so no
-  /// chrome pass may write it back, whichever path built the window and
-  /// whichever side the skin is on.
+  /// The pocket IS the chrome truth on macOS 26 (polarize L3): WebKit's
+  /// auto-adopted obscured insets park the page start at the glass line and
+  /// render the editor's scroll-edge ghosts through the band. Nothing in the
+  /// preview stack may fight the adoption — zeroing it painted scrolled text
+  /// crisp through the window title (measured: 192/255 in-band vs the
+  /// pocket's native 2–12/255 dissolve).
   @MainActor
-  func testBothWindowPathsEndInOneTransparentTitlebarShape() {
-    let factory = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
-      styleMask: WindowChromeRecipe.documentStyleMask,
-      backing: .buffered,
-      defer: true)
-    WindowChromeRecipe.apply(to: factory, title: "Factory Shape Probe")
-
-    // SwiftUI's scene window arrives already transparent and never passes
-    // through `apply`; model only what it brings.
-    let scene = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
-      styleMask: WindowChromeRecipe.documentStyleMask,
-      backing: .buffered,
-      defer: true)
-    scene.isReleasedWhenClosed = false
-    scene.titlebarAppearsTransparent = true
-    scene.toolbarStyle = WindowChromeRecipe.toolbarStyle
-    defer {
-      factory.close()
-      scene.close()
-    }
-
-    XCTAssertTrue(
-      factory.titlebarAppearsTransparent,
-      "the factory path must declare the transparent titlebar the scene window arrives with")
-
-    for window in [factory, scene] {
-      for theme in [PensieveTheme.ink, .parchment] {
-        WindowChromeRecipe.assertWindowChrome(on: window, for: theme)
-        XCTAssertTrue(
-          window.styleMask.contains(.fullSizeContentView), "\(window.title) \(theme)")
-        XCTAssertEqual(window.toolbarStyle, WindowChromeRecipe.toolbarStyle)
-        XCTAssertTrue(
-          window.titlebarAppearsTransparent,
-          "the chrome pass wrote an opaque titlebar back (\(theme)) — the band over the sidebar")
-      }
-    }
-  }
-
-  // MARK: - The preview's top inset (C2, macOS 26+)
-
-  /// End to end through the pass every window already runs: a preview hosted
-  /// in a document window ends with exactly the titlebar glass band as its top
-  /// inset and zero on the other three edges, whatever it started from — an old
-  /// adoption, a previous tab-bar height, a sideways inset.
-  ///
-  /// WebKit adopts the pocket on its own only under an OPAQUE titlebar
-  /// (measured: factory window 0 → 88 pt, scene window 0 pt forever). With the
-  /// transparent titlebar both paths now declare, the recipe is the writer.
-  @MainActor
-  func testThePreviewTopInsetConvergesToTheTitlebarGlassBand() throws {
+  func testPreviewWebViewLetsWebKitKeepTheAdoptedChromePocket() throws {
     guard #available(macOS 26.0, *) else {
       throw XCTSkip("obscured content insets exist from macOS 26")
     }
@@ -369,115 +315,151 @@ final class WindowChromeRecipeTests: XCTestCase {
       contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
       styleMask: WindowChromeRecipe.documentStyleMask,
       backing: .buffered,
-      defer: true)
-    defer {
-      window.contentView = nil
-      window.close()
-    }
-    WindowChromeRecipe.apply(to: window, title: "Preview Inset Probe")
+      defer: true
+    )
+    defer { window.close() }
+    WindowChromeRecipe.apply(to: window, title: "Pocket Adoption Probe")
 
     let view = PreviewWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
     window.contentView = view
     view.layoutSubtreeIfNeeded()
+
     let webView = try XCTUnwrap(view.subviews.compactMap { $0 as? WKWebView }.first)
+    // Simulate WebKit's adoption after attach; a headless test window never
+    // triggers the real one deterministically, so plant the adopted value.
+    webView.obscuredContentInsets = NSEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
 
-    let band = WindowChromeRecipe.titlebarGlassInset(for: webView, in: window)
-    XCTAssertGreaterThan(
-      band, 0, "premise: a full-size-content window has a titlebar band over a full-bleed preview")
-    XCTAssertEqual(
-      band, WindowChromeRecipe.titlebarGlassHeight(for: window), accuracy: 0.5,
-      "a full-bleed preview's band is the window's titlebar glass height")
+    // Chrome geometry events (the L2 enforcement channel) and layout passes
+    // (the 7-10 channel) must both leave the adopted pocket alone now.
+    NotificationCenter.default.post(name: NSWindow.didResizeNotification, object: window)
+    view.needsLayout = true
+    view.layoutSubtreeIfNeeded()
+    let deadline = Date().addingTimeInterval(0.3)
+    while Date() < deadline {
+      RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+    }
+    XCTAssertEqual(webView.obscuredContentInsets.top, 52)
+  }
 
-    webView.obscuredContentInsets = NSEdgeInsets(top: band + 40, left: 7, bottom: 3, right: 0)
+  // MARK: - The pocket's precondition (scene launcher vs AppKit factory)
+
+  /// The measured discriminator: a full-size-content window with a TRANSPARENT
+  /// titlebar is the shape WebKit refuses to adopt the pocket for. That is the
+  /// scene-owned launcher's shape, and only its preview column was affected —
+  /// AppKit's editor scroll view insets itself either way.
+  func testATransparentTitlebarIsWhatSuppressesTheWebContentPocket() {
+    XCTAssertTrue(
+      WindowChromeRecipe.suppressesAutomaticWebContentInsets(
+        styleMask: WindowChromeRecipe.documentStyleMask,
+        titlebarAppearsTransparent: true),
+      "the scene launcher's shape must be recognised as pocket-suppressing")
+    XCTAssertFalse(
+      WindowChromeRecipe.suppressesAutomaticWebContentInsets(
+        styleMask: WindowChromeRecipe.documentStyleMask,
+        titlebarAppearsTransparent: false),
+      "the AppKit factory's shape adopts the pocket and must not be touched")
+    // Without full-size content there is no band under the chrome to inset in
+    // the first place, so transparency alone is not the defect.
+    XCTAssertFalse(
+      WindowChromeRecipe.suppressesAutomaticWebContentInsets(
+        styleMask: [.titled, .closable, .resizable],
+        titlebarAppearsTransparent: true))
+  }
+
+  /// The correction itself: scene-shaped window gets corrected exactly once,
+  /// factory-shaped window is left ALONE (a window that already adopts the
+  /// pocket must receive zero compensation), and a clobber back to the
+  /// suppressing shape heals — which is what a tab-bar reshuffle or a toolbar
+  /// re-bridge can do.
+  @MainActor
+  func testOnlyThePocketSuppressingWindowIsCorrectedAndItConverges() {
+    func makeWindow() -> NSWindow {
+      let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+        styleMask: WindowChromeRecipe.documentStyleMask,
+        backing: .buffered,
+        defer: true)
+      WindowChromeRecipe.apply(to: window, title: "Pocket Precondition Probe")
+      return window
+    }
+
+    let scene = makeWindow()
+    let factory = makeWindow()
+    defer {
+      scene.close()
+      factory.close()
+    }
+    // SwiftUI's scene window arrives like this; the AppKit factory keeps
+    // NSWindow's default opaque titlebar.
+    scene.titlebarAppearsTransparent = true
+
+    XCTAssertTrue(
+      WindowChromeRecipe.assertOpaqueTitlebarForWebContentInsets(
+        on: scene, osOwnsWebContentInsets: true),
+      "the scene-shaped window was left in the shape WebKit zeroes the pocket for")
+    XCTAssertFalse(scene.titlebarAppearsTransparent)
+    XCTAssertFalse(
+      WindowChromeRecipe.assertOpaqueTitlebarForWebContentInsets(
+        on: scene, osOwnsWebContentInsets: true),
+      "an already-correct window was rewritten — on a per-update trigger that is the loop")
+
+    XCTAssertFalse(
+      WindowChromeRecipe.assertOpaqueTitlebarForWebContentInsets(
+        on: factory, osOwnsWebContentInsets: true),
+      "a healthy factory window must receive NO correction")
+    XCTAssertFalse(factory.titlebarAppearsTransparent)
+
+    // Level-triggered: an external reset back to the suppressing shape is
+    // corrected again, so the launcher heals instead of staying broken for the
+    // rest of the session.
+    scene.titlebarAppearsTransparent = true
+    XCTAssertTrue(
+      WindowChromeRecipe.assertOpaqueTitlebarForWebContentInsets(
+        on: scene, osOwnsWebContentInsets: true))
+    XCTAssertFalse(scene.titlebarAppearsTransparent)
+  }
+
+  /// Before macOS 26 there is no pocket at all — the CSS fallback owns the
+  /// offset there — so the correction must not touch a window on that path.
+  @MainActor
+  func testThePreMacOS26FallbackPathIsLeftAlone() {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: WindowChromeRecipe.documentStyleMask,
+      backing: .buffered,
+      defer: true)
+    WindowChromeRecipe.apply(to: window, title: "Pre-26 Fallback Probe")
+    defer { window.close() }
+    window.titlebarAppearsTransparent = true
+
+    XCTAssertFalse(
+      WindowChromeRecipe.assertOpaqueTitlebarForWebContentInsets(
+        on: window, osOwnsWebContentInsets: false))
+    XCTAssertTrue(window.titlebarAppearsTransparent)
+  }
+
+  /// End to end through the shipping invariant pass, on the OS where the pocket
+  /// exists: the launcher's window shape is repaired by the same call every
+  /// window already makes, so nothing new has to be wired into the scene.
+  @MainActor
+  func testTheSceneLauncherShapeIsRepairedThroughAssertWindowChrome() throws {
+    guard #available(macOS 26.0, *) else {
+      throw XCTSkip("the obscured-content-insets pocket exists from macOS 26")
+    }
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: WindowChromeRecipe.documentStyleMask,
+      backing: .buffered,
+      defer: true)
+    defer { window.close() }
+    WindowChromeRecipe.apply(to: window, title: "Launcher Shape Probe")
+    window.titlebarAppearsTransparent = true
+
     WindowChromeRecipe.assertWindowChrome(on: window, for: .ink)
 
-    let insets = webView.obscuredContentInsets
-    XCTAssertEqual(insets.top, band, accuracy: 0.5)
-    XCTAssertEqual(insets.left, 0)
-    XCTAssertEqual(insets.bottom, 0)
-    XCTAssertEqual(insets.right, 0)
     XCTAssertFalse(
-      WindowChromeRecipe.assertPreviewTopInsets(in: window),
-      "a converged preview was written again — on the didUpdate trigger that is the loop")
-  }
-
-  /// The writer's own contract: one write to reach the band, none once there,
-  /// none for sub-half-point drift, and a sideways inset is wrong even when the
-  /// top is right. The window-wide pass reaches only web views a preview handed
-  /// over (`ownPreviewTopInset`), never a web view it merely finds.
-  @MainActor
-  func testThePreviewTopInsetWriterIsLevelTriggeredAndOwnsOnlyPreviews() throws {
-    guard #available(macOS 26.0, *) else {
-      throw XCTSkip("obscured content insets exist from macOS 26")
-    }
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
-      styleMask: WindowChromeRecipe.documentStyleMask,
-      backing: .buffered,
-      defer: true)
-    defer {
-      window.contentView = nil
-      window.close()
-    }
-    WindowChromeRecipe.apply(to: window, title: "Inset Writer Probe")
-    let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
-    window.contentView = webView
-
-    let band = WindowChromeRecipe.titlebarGlassInset(for: webView, in: window)
-    XCTAssertGreaterThan(band, 0, "premise: the probe web view is full-bleed under the chrome")
-
-    let foreign = NSEdgeInsets(top: 13, left: 0, bottom: 0, right: 0)
-    webView.obscuredContentInsets = foreign
-    XCTAssertFalse(
-      WindowChromeRecipe.assertPreviewTopInsets(in: window),
-      "the window pass wrote a web view no preview handed over")
-    XCTAssertEqual(webView.obscuredContentInsets.top, foreign.top)
-
-    XCTAssertTrue(WindowChromeRecipe.assertPreviewTopInset(on: webView, in: window))
-    XCTAssertEqual(webView.obscuredContentInsets.top, band, accuracy: 0.5)
-    XCTAssertFalse(
-      WindowChromeRecipe.assertPreviewTopInset(on: webView, in: window),
-      "a converged inset was rewritten")
-
-    webView.obscuredContentInsets = NSEdgeInsets(top: band + 0.25, left: 0, bottom: 0, right: 0)
-    XCTAssertFalse(
-      WindowChromeRecipe.assertPreviewTopInset(on: webView, in: window),
-      "sub-half-point drift must not be chased")
-
-    webView.obscuredContentInsets = NSEdgeInsets(top: band, left: 2, bottom: 0, right: 0)
-    XCTAssertTrue(WindowChromeRecipe.assertPreviewTopInset(on: webView, in: window))
-    XCTAssertEqual(webView.obscuredContentInsets.left, 0)
-  }
-
-  /// When something sits above the preview inside the detail column (the
-  /// recovered-file banner), the web view starts below the chrome and its
-  /// honest band is zero — the window-wide height would leave a blank strip at
-  /// the top of the page.
-  @MainActor
-  func testAPreviewBelowTheChromeGetsNoTopInset() {
-    let window = NSWindow(
-      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
-      styleMask: WindowChromeRecipe.documentStyleMask,
-      backing: .buffered,
-      defer: true)
-    defer {
-      window.contentView = nil
-      window.close()
-    }
-    WindowChromeRecipe.apply(to: window, title: "Banner Probe")
-    let container = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
-    window.contentView = container
-    let glass = WindowChromeRecipe.titlebarGlassHeight(for: window)
-    XCTAssertGreaterThan(glass, 0, "premise: the document window has a titlebar band")
-
-    let full = NSView(frame: container.bounds)
-    let below = NSView(
-      frame: NSRect(x: 0, y: 0, width: 900, height: container.bounds.height - glass - 24))
-    container.addSubview(full)
-    container.addSubview(below)
-
-    XCTAssertEqual(WindowChromeRecipe.titlebarGlassInset(for: full, in: window), glass)
-    XCTAssertEqual(WindowChromeRecipe.titlebarGlassInset(for: below, in: window), 0)
+      window.titlebarAppearsTransparent,
+      "the chrome pass left the launcher in the shape that zeroes the preview's top inset")
   }
 
   /// On macOS 26 the glass controller must stay silent: the CSS offset
@@ -727,6 +709,37 @@ final class WindowChromeRecipeTests: XCTestCase {
       "a converged identity-targeted tooltip repair must stay silent")
   }
 
+  /// Sidebar geometry belongs only to managed root surfaces. A panel can carry
+  /// titlebar accessories too, but must never feed its height into a document
+  /// sidebar through a transient SwiftUI attachment.
+  @MainActor
+  func testSidebarChromeInsetSinkIgnoresTransientPanels() {
+    func accessory(height: CGFloat) -> NSTitlebarAccessoryViewController {
+      let controller = NSTitlebarAccessoryViewController()
+      controller.layoutAttribute = .bottom
+      controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: height))
+      return controller
+    }
+
+    let panel = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 500, height: 300),
+      styleMask: [.titled, .closable],
+      backing: .buffered,
+      defer: true)
+    panel.addTitlebarAccessoryViewController(accessory(height: 37))
+    defer {
+      panel.contentView = nil
+      panel.close()
+    }
+
+    var reported: [CGFloat] = []
+    let coordinator = SidebarChromeInsetSink.Coordinator()
+    coordinator.onChange = { reported.append($0) }
+    coordinator.observe(panel)
+
+    XCTAssertEqual(reported, [0], "a transient panel must publish no document-sidebar inset")
+  }
+
   // MARK: - Native tab bar
 
   /// `VibrantDark` and `DarkAqua` are the same SIDE. Comparing raw names would
@@ -917,6 +930,96 @@ final class WindowChromeRecipeTests: XCTestCase {
     XCTAssertFalse(
       WindowChromeRecipe.assertBetweenPassChrome(on: window, for: .ink, tabBarViews: found),
       "an already-correct window was rewritten by the didUpdate chrome gate")
+  }
+
+  // MARK: - Sidebar chrome inset
+
+  @MainActor
+  func testBelowToolbarChromeHeightIsZeroWithoutABottomAccessory() {
+    let window = NSWindow(
+      contentRect: WindowChromeRecipe.defaultContentRect,
+      styleMask: WindowChromeRecipe.documentStyleMask,
+      backing: .buffered,
+      defer: true)
+    defer { window.close() }
+    WindowChromeRecipe.apply(to: window, title: "Chrome Probe")
+
+    XCTAssertEqual(WindowChromeRecipe.belowToolbarChromeHeight(in: window), 0)
+    XCTAssertEqual(WindowChromeRecipe.belowToolbarChromeHeight(in: nil), 0)
+  }
+
+  /// `titlebarAccessoryViewControllers` raises on an untitled helper window,
+  /// so the style-mask guard is part of the production safety contract.
+  @MainActor
+  func testBelowToolbarChromeHeightSurvivesAWindowThatCannotHaveAccessories() {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 500, height: 500),
+      styleMask: [.borderless],
+      backing: .buffered,
+      defer: true)
+    window.isReleasedWhenClosed = false
+    defer { window.close() }
+
+    XCTAssertFalse(window.styleMask.contains(.titled), "premise: no titlebar to carry accessories")
+    XCTAssertEqual(WindowChromeRecipe.belowToolbarChromeHeight(in: window), 0)
+  }
+
+  @MainActor
+  func testBelowToolbarChromeHeightCountsOnlyTheBottomAccessories() {
+    let window = NSWindow(
+      contentRect: WindowChromeRecipe.defaultContentRect,
+      styleMask: WindowChromeRecipe.documentStyleMask,
+      backing: .buffered,
+      defer: true)
+    defer { window.close() }
+    WindowChromeRecipe.apply(to: window, title: "Chrome Probe")
+
+    func accessory(_ attribute: NSLayoutConstraint.Attribute, height: CGFloat)
+      -> NSTitlebarAccessoryViewController
+    {
+      let controller = NSTitlebarAccessoryViewController()
+      controller.layoutAttribute = attribute
+      controller.view = NSView(frame: NSRect(x: 0, y: 0, width: 1300, height: height))
+      return controller
+    }
+
+    window.addTitlebarAccessoryViewController(accessory(.right, height: 28))
+    XCTAssertEqual(
+      WindowChromeRecipe.belowToolbarChromeHeight(in: window), 0,
+      "a toolbar-band accessory was billed to the sidebar")
+
+    window.addTitlebarAccessoryViewController(accessory(.bottom, height: 36))
+    XCTAssertEqual(
+      WindowChromeRecipe.belowToolbarChromeHeight(in: window), 36,
+      "the strip below the toolbar is the height the sidebar has to skip")
+  }
+
+  /// The tab bar is a public bottom titlebar accessory. Pin its contribution
+  /// geometrically without asking AppKit to create/order a real native tab
+  /// group inside the unit-test process.
+  @MainActor
+  func testBottomTabAccessoryContributesExactlyTheSidebarChromeInset() {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: WindowChromeRecipe.documentStyleMask,
+      backing: .buffered,
+      defer: true)
+    defer { window.close() }
+    WindowChromeRecipe.apply(to: window, title: "Sidebar Chrome")
+
+    XCTAssertEqual(
+      WindowChromeRecipe.belowToolbarChromeHeight(in: window), 0,
+      "premise: a lone window has nothing below its toolbar")
+
+    let accessory = NSTitlebarAccessoryViewController()
+    accessory.layoutAttribute = .bottom
+    accessory.view = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 28))
+    window.addTitlebarAccessoryViewController(accessory)
+
+    let inset = WindowChromeRecipe.belowToolbarChromeHeight(in: window)
+    XCTAssertGreaterThan(
+      inset, 0, "the visible tab bar is not being counted as chrome below the toolbar")
+    XCTAssertEqual(inset, accessory.view.frame.height, accuracy: 1)
   }
 }
 
