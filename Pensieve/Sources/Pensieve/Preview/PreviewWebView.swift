@@ -193,6 +193,28 @@ final class PreviewWebView: NSView {
     }
   }
 
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    guard !isInvalidated, let assertedSkin else { return }
+    syncUnderPageBackgroundColor(for: assertedSkin)
+  }
+
+  private func syncUnderPageBackgroundColor(for skin: PensieveTheme) {
+    guard let webView else { return }
+    let rawBacking = WindowChromeRecipe.titlebarGlassBackingColor(for: skin)
+    var resolved = rawBacking
+    let targetAppearance =
+      webView.appearance ?? self.appearance ?? window?.effectiveAppearance ?? effectiveAppearance
+    targetAppearance.performAsCurrentDrawingAppearance {
+      if let srgb = rawBacking.usingColorSpace(.sRGB) {
+        resolved = srgb
+      }
+    }
+    if !WindowChromeRecipe.colorsMatch(webView.underPageBackgroundColor, resolved) {
+      webView.underPageBackgroundColor = resolved
+    }
+  }
+
   override func layout() {
     super.layout()
     guard !isInvalidated else { return }
@@ -277,10 +299,7 @@ final class PreviewWebView: NSView {
     if let webView, webView.appearance?.name != appearance?.name {
       webView.appearance = appearance
     }
-    let backing = WindowChromeRecipe.titlebarGlassBackingColor(for: skin)
-    if let webView, !WindowChromeRecipe.colorsMatch(webView.underPageBackgroundColor, backing) {
-      webView.underPageBackgroundColor = backing
-    }
+    syncUnderPageBackgroundColor(for: skin)
 
     // Preview-only mode mounts NO source editor, so `MarkdownEditorSurface`
     // never runs and nobody else asserts the HOST WINDOW's chrome — pinning

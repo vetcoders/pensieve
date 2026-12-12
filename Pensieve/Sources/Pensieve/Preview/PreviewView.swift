@@ -44,14 +44,10 @@ struct PreviewView: View {
       }
     )
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    // Backdrop behind the transparent WebView. Tied to the theme surface so a
-    // dark skin never flashes a light strip before the page paints, matching
-    // the titlebar backing colour the recipe feeds the chrome.
-    .background(
-      Color(WindowChromeRecipe.titlebarGlassBackingColor(for: themeManager.skin))
-        .ignoresSafeArea(.container, edges: .top)
-    )
-    .ignoresSafeArea(.container, edges: .top)
+    // Backdrop behind the transparent WebView, bounded below the unified
+    // titlebar safe area so the split divider never crosses the toolbar and
+    // WKWebView never paints an asymmetric right-half titlebar band.
+    .background(Color(WindowChromeRecipe.titlebarGlassBackingColor(for: themeManager.skin)))
   }
 }
 

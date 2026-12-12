@@ -76,6 +76,11 @@ struct ContentView: View {
                 saveAs: { saveRecoveredFileAs() }
               )
             }
+            if appState.documentHasEditableBuffer {
+              Rectangle()
+                .fill(Color(themeManager.skin.tokens.border.nsColor).opacity(0.45))
+                .frame(height: 1)
+            }
             EditorPreviewSplit()
             // Deliberately OUTSIDE the buffer gate below: the errors that most need
             // saying (a workspace that will not open, a file that has moved, a
@@ -139,6 +144,14 @@ struct ContentView: View {
           }
         }
       }
+      // Single unified titlebar backing across the entire detail column so
+      // Editor | Preview split panes start cleanly below the toolbar with no
+      // vertical divider slicing through toolbar icons and no left/right
+      // colour or blur split.
+      .background(
+        Color(WindowChromeRecipe.titlebarGlassBackingColor(for: themeManager.skin))
+          .ignoresSafeArea(.container, edges: .top)
+      )
     }
     .onDisappear { dictation.cancel() }
     .task(id: ownsAsk && askPanelController.isVisible) {
