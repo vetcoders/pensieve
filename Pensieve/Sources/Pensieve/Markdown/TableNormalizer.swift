@@ -1,4 +1,5 @@
 import Foundation
+import Markdown
 
 enum TableNormalizer {
   private static let ansiPattern = "\u{001B}\\[[0-?]*[ -/]*[@-~]"
@@ -40,40 +41,86 @@ enum TableNormalizer {
     ("\u{2019}", "'"),
   ]
 
-  static func normalize(_ text: String, asciiSafe: Bool = false) -> String {
-    let text = normalizeNewlines(text)
-    let lines = text.components(separatedBy: "\n")
-    var output: [String] = []
-    var buffer: [String] = []
+  enum Source {
+    case command
+    case paste
+  }
+
+  /// Parse the surrounding document as well: a selected or pasted fragment
+  /// does not include the fences or the header that may protect that fragment.
+  static func normalize(
+    _ text: String, asciiSafe: Bool = false, source: Source = .command,
+    prefix: Substring = "", suffix: Substring = ""
+  ) -> String {
+    var protected = ProtectedTableLines()
+    let context = prefix + text + suffix
+    protected.visit(Document(parsing: String(context)))
+    let firstLine = prefix.reduce(1) { isMarkdownLineEnding($1) ? $0 + 1 : $0 }
+    var output = ""
+    var buffer: [(body: String, ending: String)] = []
 
     func flushBuffer() {
-      guard !buffer.isEmpty else { return }
-      if let markdown = tableToMarkdown(buffer) {
-        output.append(markdown)
+      guard let last = buffer.last else { return }
+      if let markdown = tableToMarkdown(buffer.map(\.body), source: source) {
+        let ending = buffer.first?.ending ?? "\n"
+        let converted = asciiSafe ? makeASCIISafe(markdown) : markdown
+        output += converted.replacingOccurrences(of: "\n", with: ending) + last.ending
       } else {
-        output.append(contentsOf: buffer)
+        for line in buffer { output += line.body + line.ending }
       }
-      buffer.removeAll()
+      buffer.removeAll(keepingCapacity: true)
     }
 
-    for line in lines {
-      if looksLikeTableRow(line) {
-        buffer.append(line)
+    var remaining = text[...]
+    var line = firstLine
+    while !remaining.isEmpty {
+      let end = remaining.firstIndex(where: isMarkdownLineEnding) ?? remaining.endIndex
+      let body = String(remaining[..<end])
+      let ending = end == remaining.endIndex ? "" : String(remaining[end])
+      remaining =
+        end == remaining.endIndex
+        ? remaining[end...] : remaining.suffix(from: remaining.index(after: end))
+      let partialFirstLine = line == firstLine && prefix.last.map(isMarkdownLineEnding) == false
+      let partialLastLine =
+        remaining.isEmpty && ending.isEmpty && suffix.first.map(isMarkdownLineEnding) == false
+      if partialFirstLine || partialLastLine {
+        flushBuffer()
+        output += body + ending
+      } else if protected.code.contains(line) || protected.tables.contains(line) {
+        flushBuffer()
+        let convert = asciiSafe && protected.tables.contains(line) && looksLikeTableRow(body)
+        output += (convert ? makeASCIISafe(body) : body) + ending
+      } else if looksLikeTableRow(body) {
+        buffer.append((body, ending))
       } else {
         flushBuffer()
-        output.append(line)
+        output += body + ending
       }
+      line += 1
     }
     flushBuffer()
+    return output
+  }
 
-    let normalized = output.joined(separator: "\n")
-    return asciiSafe ? makeASCIISafe(normalized) : normalized
+  private struct ProtectedTableLines: MarkupWalker {
+    var tables = IndexSet()
+    var code = IndexSet()
+
+    mutating func visitTable(_ table: Table) {
+      if let range = table.range {
+        tables.insert(integersIn: range.lowerBound.line...range.upperBound.line)
+      }
+    }
+
+    mutating func visitCodeBlock(_ block: CodeBlock) {
+      if let range = block.range {
+        code.insert(integersIn: range.lowerBound.line...range.upperBound.line)
+      }
+    }
   }
 
   static func containsTableSmell(_ text: String) -> Bool {
-    normalizeNewlines(text)
-      .components(separatedBy: "\n")
-      .contains(where: looksLikeTableRow)
+    text.split(whereSeparator: isMarkdownLineEnding).contains { looksLikeTableRow(String($0)) }
   }
 
   private static func stripANSI(_ string: String) -> String {
@@ -86,12 +133,10 @@ enum TableNormalizer {
     )
   }
 
-  private static func normalizeNewlines(_ text: String) -> String {
-    text
-      .replacingOccurrences(of: "\r\n", with: "\n")
-      .replacingOccurrences(of: "\r", with: "\n")
-      .replacingOccurrences(of: "\u{2028}", with: "\n")
-      .replacingOccurrences(of: "\u{2029}", with: "\n")
+  // cmark source ranges count these three endings. Unicode separators are
+  // ordinary content, including when a fence token immediately follows one.
+  private static func isMarkdownLineEnding(_ character: Character) -> Bool {
+    character == "\n" || character == "\r" || character == "\r\n"
   }
 
   private static func makeASCIISafe(_ text: String) -> String {
@@ -170,93 +215,47 @@ enum TableNormalizer {
     return cells.isEmpty ? nil : cells
   }
 
-  private static func isContinuationLine(_ cells: [String]) -> Bool {
-    guard cells.first?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true else {
-      return false
-    }
-    return cells.dropFirst().contains {
-      !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-  }
-
-  private static func mergeCells(_ base: [String], _ continuation: [String]) -> [String] {
-    var merged = base
-    for (index, content) in continuation.enumerated() where index < merged.count && !content.isEmpty
+  private static func tableToMarkdown(_ tableLines: [String], source: Source) -> String? {
+    // A clipboard fragment with bare pipe rows can be a Markdown syntax
+    // example, including a deliberately invalid table. Require a terminal
+    // frame for automatic conversion. The explicit command can infer one.
+    if source == .paste
+      && !tableLines.contains(where: { line in
+        let trimmed = stripANSI(line).trimmingCharacters(in: .whitespaces)
+        return isASCIIBorder(trimmed)
+          || trimmed.unicodeScalars.first.map { boxScalarValues.contains($0.value) } == true
+      })
     {
-      merged[index] = merged[index].isEmpty ? content : "\(merged[index]) \(content)"
-    }
-    return merged
-  }
-
-  private static func tableToMarkdown(_ tableLines: [String]) -> String? {
-    var data: [[String]] = []
-    for line in tableLines {
-      if looksLikeBorderLine(line) {
-        continue
-      }
-      if let cells = parseRowCells(line) {
-        data.append(cells)
-      }
-    }
-
-    guard !data.isEmpty else { return nil }
-
-    var rows: [[String]] = []
-    var current: [String]?
-    for cells in data {
-      if isContinuationLine(cells), let existing = current {
-        current = mergeCells(existing, cells)
-      } else {
-        if let existing = current {
-          rows.append(existing)
-        }
-        current = cells
-      }
-    }
-    if let current {
-      rows.append(current)
-    }
-
-    guard rows.count >= 2 else { return nil }
-
-    let widths = rows.map(\.count)
-    let commonWidth = mostCommonWidth(in: widths)
-    let matchingRows = widths.filter { $0 == commonWidth }.count
-    guard matchingRows >= max(2, Int(0.7 * Double(rows.count))) else {
       return nil
     }
-
-    let normalizedRows = rows.map { row in
-      let padded =
-        Array(row.prefix(commonWidth))
-        + Array(repeating: "", count: max(0, commonWidth - row.count))
-      return padded.map(collapseWhitespace)
+    var data: [[String]] = []
+    for line in tableLines {
+      let stripped = stripANSI(line).trimmingCharacters(in: .whitespaces)
+      if isASCIIBorder(stripped)
+        || (looksLikeBorderLine(line) && !normalizePipes(stripped).contains("|"))
+      {
+        continue
+      }
+      // A literal pipe in a box-drawn cell is content. Replacing the frame
+      // with Markdown pipes would also turn that content into a new column.
+      if stripped.contains("|") && stripped != normalizePipes(stripped) { return nil }
+      guard !stripped.contains("\\|"), let cells = parseRowCells(line) else { return nil }
+      data.append(cells)
     }
 
+    guard let commonWidth = data.first?.count, data.count >= 2,
+      data.allSatisfy({ $0.count == commonWidth })
+    else { return nil }
+
     var markdown: [String] = []
-    markdown.append("| " + normalizedRows[0].joined(separator: " | ") + " |")
+    markdown.append("| " + data[0].joined(separator: " | ") + " |")
     markdown.append("|" + Array(repeating: "---", count: commonWidth).joined(separator: "|") + "|")
     markdown.append(
-      contentsOf: normalizedRows.dropFirst().map { row in
+      contentsOf: data.dropFirst().map { row in
         "| " + row.joined(separator: " | ") + " |"
       }
     )
     return markdown.joined(separator: "\n")
   }
 
-  private static func mostCommonWidth(in widths: [Int]) -> Int {
-    var counts: [Int: Int] = [:]
-    var best = widths[0]
-    for width in widths {
-      counts[width, default: 0] += 1
-      if counts[width, default: 0] > counts[best, default: 0] {
-        best = width
-      }
-    }
-    return best
-  }
-
-  private static func collapseWhitespace(_ text: String) -> String {
-    text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-  }
 }

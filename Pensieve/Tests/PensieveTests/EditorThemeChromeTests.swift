@@ -380,8 +380,8 @@ final class EditorThemeChromeTests: XCTestCase {
   /// `cce1ac7` re-fonted the pane from the theme's family and took the SIZE from
   /// `NSTextView.font`. That getter is a *rendered* attribute: it answers with the
   /// font of the FIRST character, and the highlighter has already grown that one
-  /// to a heading size on any document opening with `#` (h1 is `baseFontSize +
-  /// 12`). So every live switch re-seeded `font`, `typingAttributes` and the
+  /// to a heading size on any document opening with `#` (h1 was then `baseFontSize +
+  /// 12`; headings keep the body size since 2026-11-20). So every live switch re-seeded `font`, `typingAttributes` and the
   /// autocomplete ghost at 26 pt on a 14 pt document — the next character typed
   /// came out heading-sized, and the ghost suggestion with it. The body text
   /// itself hides the bug: the full highlight refresh that follows re-lays the

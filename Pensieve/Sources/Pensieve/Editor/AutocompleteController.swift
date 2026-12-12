@@ -5,21 +5,8 @@ protocol AutocompleteCompleting: Sendable {
   func complete(context: AutocompleteContext, maxTokens: UInt32) async throws -> String
 }
 
-private final class VistaAutocompleteAdapter: AutocompleteCompleting, Sendable {
-  private let engine: VistaEngineProtocol
-
-  init(engine: VistaEngineProtocol) {
-    self.engine = engine
-  }
-
-  func complete(context: AutocompleteContext, maxTokens: UInt32) async throws -> String {
-    try await engine.complete(prefix: context.beforeCursor, maxTokens: maxTokens)
-  }
-}
-
 @MainActor
 final class AutocompleteController: ObservableObject {
-  typealias EngineFactory = @Sendable () -> VistaEngineProtocol
   typealias CompletionFactory = @Sendable () -> any AutocompleteCompleting
 
   static let defaultDebounceNanoseconds: UInt64 = 400_000_000
@@ -36,12 +23,8 @@ final class AutocompleteController: ObservableObject {
   static let completionProviderUnavailableMessage =
     "AI autocomplete needs a completion provider. Configure one in Settings."
 
-  /// vista-kernel flattens every completion failure into
-  /// `VistaError.ModelError`; the unavailable class (LLM endpoint/model env
-  /// not configured) is the only permanent one and is identified by this
-  /// stable message prefix (vista-kernel llm/ai_formatting.rs). Transient
-  /// classes (request/parse) must not latch, or one network blip would kill
-  /// autocomplete until the next deliberate cancel.
+  /// An unconfigured provider latches until settings change or the user retries.
+  /// Transient request and parsing failures leave autocomplete available.
   static let typedUnavailablePrefix = "completion LLM unavailable"
 
   @Published private(set) var suggestion: String?
@@ -70,35 +53,13 @@ final class AutocompleteController: ObservableObject {
   private var engineUnavailableDetail: String?
 
   init(
-    engine: VistaEngineProtocol? = nil,
-    engineFactory: EngineFactory? = nil,
+    engine: (any AutocompleteCompleting)? = nil,
+    completionFactory: CompletionFactory? = nil,
     debounceNanoseconds: UInt64 = AutocompleteController.defaultDebounceNanoseconds,
     maxTokens: UInt32 = 32,
     sessionStore: DocumentAISessionStore = .shared
   ) {
-    if let engine {
-      self.completionBackend = VistaAutocompleteAdapter(engine: engine)
-    } else {
-      self.completionBackend = nil
-    }
-    if let engineFactory {
-      self.completionFactory = { VistaAutocompleteAdapter(engine: engineFactory()) }
-    } else {
-      self.completionFactory = nil
-    }
-    self.debounceNanoseconds = debounceNanoseconds
-    self.maxTokens = maxTokens
-    self.sessionStore = sessionStore
-    observeProviderSettings()
-  }
-
-  init(
-    completionFactory: @escaping CompletionFactory,
-    debounceNanoseconds: UInt64 = AutocompleteController.defaultDebounceNanoseconds,
-    maxTokens: UInt32 = 32,
-    sessionStore: DocumentAISessionStore = .shared
-  ) {
-    self.completionBackend = nil
+    self.completionBackend = engine
     self.completionFactory = completionFactory
     self.debounceNanoseconds = debounceNanoseconds
     self.maxTokens = maxTokens
@@ -292,7 +253,7 @@ final class AutocompleteController: ObservableObject {
     rewriteTask = Task(priority: .userInitiated) { [weak self] in
       do {
         guard let backend = self?.resolveCompletionBackend() as? any AIRewriting else {
-          throw VistaError.ModelError(msg: "completion LLM unavailable: rewrite is unsupported")
+          throw AIModelError.modelError(msg: "completion LLM unavailable: rewrite is unsupported")
         }
         let produced = try await backend.rewrite(
           context: context, intent: intent, session: session)
@@ -388,9 +349,7 @@ final class AutocompleteController: ObservableObject {
     }
   }
 
-  /// Resolves and caches the completion backend after the debounce. Production
-  /// uses a small Responses client; the Vista adapter remains for focused tests
-  /// and compatible injected engines without coupling autocomplete to STT.
+  /// Resolves and caches the completion backend after the debounce.
   private func resolveCompletionBackend() -> (any AutocompleteCompleting)? {
     if let completionBackend {
       return completionBackend
@@ -401,11 +360,9 @@ final class AutocompleteController: ObservableObject {
     return created
   }
 
-  /// `VistaError.errorDescription` is `String(reflecting:)` — unfit for the
-  /// status surface. Unwrap the kernel message; fall back to the platform
-  /// description for non-FFI errors (tests, futures).
+  /// Strip transport prefixes before showing a failure in the editor.
   private static func displayMessage(for error: Error) -> String {
-    if case VistaError.ModelError(let msg) = error {
+    if case AIModelError.modelError(let msg) = error {
       if msg.hasPrefix(typedUnavailablePrefix) {
         return completionProviderUnavailableMessage
       }
@@ -427,7 +384,7 @@ final class AutocompleteController: ObservableObject {
   }
 
   private static func isTypedUnavailable(_ error: Error) -> Bool {
-    guard case VistaError.ModelError(let msg) = error else { return false }
+    guard case AIModelError.modelError(let msg) = error else { return false }
     return msg.hasPrefix(typedUnavailablePrefix)
   }
 }

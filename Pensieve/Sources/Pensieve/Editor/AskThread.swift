@@ -1,20 +1,16 @@
-import CodescribeBridge
 import Foundation
 import Observation
-import Synchronization
 
 protocol AskAgentStreaming: AnyObject, Sendable {
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String
   func cancelTurn(threadId: String) -> Bool
   func resolveToolApproval(
     sessionId: String, threadId: String, callId: String, approved: Bool, remember: Bool
   ) -> Bool
 }
-
-extension CodescribeAgent: AskAgentStreaming {}
 
 /// One conversation and one streaming lane, independent of the current document.
 /// Its UUID owns the history; its immutable context owns the capabilities.
@@ -31,6 +27,7 @@ final class AskThread: Identifiable {
   private(set) var lastError: String?
   var draft = "" { didSet { onChange?(self) } }
   private(set) var activity: String?
+  private(set) var pendingApproval: AskToolApprovalRequest?
   @ObservationIgnored var preparationProbe: (@Sendable () async -> Void)?
   @ObservationIgnored var onChange: (@MainActor (AskThread) -> Void)?
 
@@ -51,7 +48,7 @@ final class AskThread: Identifiable {
 
   init(
     id: UUID = UUID(), context: AskContext = .empty,
-    makeAgent: @escaping @Sendable () -> any AskAgentStreaming = { DeferredCodescribeAgent() },
+    makeAgent: @escaping @Sendable () -> any AskAgentStreaming = { AskAgentRuntime() },
     attachmentStore: AskAttachmentStore? = nil
   ) {
     self.id = id
@@ -62,12 +59,6 @@ final class AskThread: Identifiable {
 
   var streamingText: String {
     turns.last(where: { $0.role == .assistant && $0.isStreaming })?.text ?? ""
-  }
-
-  func appendDictation(_ text: String) {
-    let utterance = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !utterance.isEmpty else { return }
-    turns.append(AskTurn(role: .dictation, text: utterance))
   }
 
   func restore(turns: [AskTurn], draft: String) {
@@ -125,11 +116,24 @@ final class AskThread: Identifiable {
       }
       // Explicit selections are capabilities in their own right. They do not
       // grant access to sibling files or their parent directory.
-      var paths: Set<String> = []
       let pinnedFiles = context.files.filter { $0.url.resolvingSymlinksInPath() == $0.url }
-      let scoped = (pinnedFiles + rooted).filter {
-        $0.url.isFileURL && paths.insert($0.url.standardizedFileURL.path).inserted
+      let candidates = (pinnedFiles + rooted).filter(\.url.isFileURL)
+      var orderedPaths: [String] = []
+      var bestRefByPath: [String: DocumentRef] = [:]
+      for ref in candidates {
+        let path = ref.url.standardizedFileURL.path
+        if let existing = bestRefByPath[path] {
+          let existingRootDepth = existing.rootURL?.standardizedFileURL.path.count ?? 0
+          let candidateRootDepth = ref.rootURL?.standardizedFileURL.path.count ?? 0
+          if (!ref.isAdHoc && existing.isAdHoc) || candidateRootDepth > existingRootDepth {
+            bestRefByPath[path] = ref
+          }
+        } else {
+          orderedPaths.append(path)
+          bestRefByPath[path] = ref
+        }
       }
+      let scoped = orderedPaths.compactMap { bestRefByPath[$0] }
       let allowed = Dictionary(
         scoped.map { ref in
           autoreleasepool { (ref.url.standardizedFileURL.path, ref.url.resolvingSymlinksInPath()) }
@@ -148,9 +152,9 @@ final class AskThread: Identifiable {
       if seededDocument == nil { initialDocument?.host.invalidate() }
       return WorkspaceToolHost(
         search: { query, limit in
-          try Self.searchFromCallback(
+          try await WorkspaceSearchTool.workspaceSearchInBackground(
             query: query, limit: limit,
-            documents: scoped.filter { ref in
+            documents: candidates.filter { ref in
               let path = ref.url.standardizedFileURL.path
               return ref.url.resolvingSymlinksInPath() == allowed[path]
             }, database: database)
@@ -163,7 +167,7 @@ final class AskThread: Identifiable {
         readFile: { path in
           guard let target = allowed[path],
             URL(fileURLWithPath: path).resolvingSymlinksInPath() == target
-          else { throw CsError.Agent(msg: "Path is outside this workspace.") }
+          else { throw AskAgentError.failure(msg: "Path is outside this workspace.") }
           return try autoreleasepool { try String(contentsOf: target, encoding: .utf8) }
         },
         initialDocument: seededDocument,
@@ -171,69 +175,18 @@ final class AskThread: Identifiable {
           guard let ref = references[path], let target = allowed[path],
             URL(fileURLWithPath: path).resolvingSymlinksInPath() == target,
             let openDocument
-          else { throw CsError.Agent(msg: "The document cannot be opened from this workspace.") }
-          return try Self.openFromCallback(ref: ref, isActive: isActive, openDocument: openDocument)
+          else {
+            throw AskAgentError.failure(msg: "The document cannot be opened from this workspace.")
+          }
+          return try await openDocument(ref, isActive)
         })
     }.value
-  }
-
-  nonisolated private static func openFromCallback(
-    ref: DocumentRef, isActive: @escaping @Sendable () -> Bool,
-    openDocument:
-      @escaping @MainActor @Sendable (DocumentRef, @escaping @Sendable () -> Bool) async throws ->
-      DocumentToolHost
-  ) throws -> DocumentToolHost {
-    guard !Thread.isMainThread else {
-      throw CsError.Agent(msg: "Document opening must run off the main thread.")
-    }
-    let ready = DispatchSemaphore(value: 0)
-    let result = Mutex<Result<DocumentToolHost, any Error>?>(nil)
-    Task { @MainActor in
-      defer { ready.signal() }
-      do {
-        guard isActive() else { throw CsError.Agent(msg: "The workspace request was stopped.") }
-        let host = try await openDocument(ref, isActive)
-        result.withLock { $0 = .success(host) }
-      } catch { result.withLock { $0 = .failure(error) } }
-    }
-    ready.wait()
-    guard let outcome = result.withLock({ $0 }) else {
-      throw CsError.Agent(msg: "Document opening did not return a result.")
-    }
-    return try outcome.get()
-  }
-
-  /// UniFFI's synchronous callback runs on Rust's spawn_blocking pool. Wait
-  /// only there: GRDB and snippet reads use the existing background search.
-  nonisolated private static func searchFromCallback(
-    query: String, limit: Int, documents: [DocumentRef], database: IndexDatabase
-  ) throws -> String {
-    guard !Thread.isMainThread else {
-      throw CsError.Agent(msg: "Workspace search must run off the main thread.")
-    }
-    let ready = DispatchSemaphore(value: 0)
-    let result = Mutex<Result<String, any Error>?>(nil)
-    Task { @MainActor in
-      defer { ready.signal() }
-      do {
-        let json = try await WorkspaceSearchTool.workspaceSearchInBackground(
-          query: query, limit: limit, documents: documents, database: database)
-        result.withLock { $0 = .success(json) }
-      } catch {
-        result.withLock { $0 = .failure(error) }
-      }
-    }
-    ready.wait()
-    guard let outcome = result.withLock({ $0 }) else {
-      throw CsError.Agent(msg: "Workspace search did not return a result.")
-    }
-    return try outcome.get()
   }
 
   @discardableResult
   func prepareAndSend(
     text: String, documents: [DocumentRef], database: IndexDatabase,
-    provider: AskProvider, configuration: CsDocumentProvider? = nil,
+    provider: AskProvider, configuration: AskProviderConfiguration? = nil,
     initialDocument: (path: String, host: DocumentToolHost)? = nil,
     openDocument: (
       @MainActor @Sendable (DocumentRef, @escaping @Sendable () -> Bool) async throws ->
@@ -286,7 +239,7 @@ final class AskThread: Identifiable {
   @discardableResult
   func send(
     text: String, host: WorkspaceToolHost, provider: AskProvider,
-    configuration: CsDocumentProvider? = nil
+    configuration: AskProviderConfiguration? = nil
   ) -> Bool {
     guard !isBusy else {
       if host !== activeHost { host.invalidate() }
@@ -306,6 +259,16 @@ final class AskThread: Identifiable {
     }
     let agent = self.agent ?? makeAgent()
     self.agent = agent
+    var route =
+      configuration ?? AskProviderConfiguration(wire: "", endpoint: "", model: "", apiKey: "")
+    route.selection = provider
+    route.history = Array(turns.filter { $0.role != .dictation && !$0.text.isEmpty }.suffix(20))
+    let selectedRoute: AskProviderConfiguration?
+    if case .apiKey = provider, configuration == nil {
+      selectedRoute = nil
+    } else {
+      selectedRoute = route
+    }
     let attachments = attachmentStore.attachments
     let token = UUID()
     generation = token
@@ -335,28 +298,27 @@ final class AskThread: Identifiable {
         if attachments.isEmpty {
           final = try await agent.streamWorkspace(
             text: prompt, threadId: threadID, workspace: host,
-            provider: configuration, listener: listener)
+            provider: selectedRoute, listener: listener)
         } else {
-          // Validation runs here, off the UI actor and before anything reaches
-          // the provider; the Rust side re-validates authoritatively.
+          // Revalidate off the UI actor and before the provider starts.
           let validationProbe = attachmentStore.validationProbe
           try await Task.detached(priority: .userInitiated) {
             if let validationProbe { try await validationProbe() }
             try AskAttachmentStore.validateForSend(attachments)
           }.value
           // A Stop landing while validation was detached cancels before the
-          // Rust turn exists; without this re-check the finished validator
+          // provider turn exists. The finished validator otherwise
           // would still start a provider request after Stop.
           try Task.checkCancellation()
           guard let self, self.generation == token else { throw CancellationError() }
           guard let streaming = agent as? any AskAgentAttachmentStreaming else {
-            throw CsError.Agent(
+            throw AskAgentError.failure(
               msg: "This Ask engine cannot send attachments. Remove them or update the app.")
           }
           final = try await streaming.streamWorkspaceWithAttachments(
             text: prompt, threadId: threadID,
-            attachments: attachments.map { CsAttachment(path: $0.url.path) }, workspace: host,
-            provider: configuration, listener: listener)
+            attachments: attachments.map { AskImageAttachment(path: $0.url.path) }, workspace: host,
+            provider: selectedRoute, listener: listener)
         }
         listener.finish()
         await reader.value
@@ -393,10 +355,11 @@ final class AskThread: Identifiable {
     guard isBusy else { return }
     isPreparing = false
     generation = nil
+    pendingApproval = nil
     activeHost?.invalidate()
     activeHost = nil
-    _ = agent?.cancelTurn(threadId: id.uuidString.lowercased())
     inFlightTask?.cancel()
+    _ = agent?.cancelTurn(threadId: id.uuidString.lowercased())
     inFlightTask = nil
     for index in turns.indices { turns[index].isStreaming = false }
     // A stopped turn keeps the user's input unless a newer draft replaced it.
@@ -415,13 +378,26 @@ final class AskThread: Identifiable {
     case .text(let text): if !text.isEmpty { turns[index].text = text }
     case .failure(let message): lastError = message
     case .approval(let request):
-      _ = agent.resolveToolApproval(
-        sessionId: request.sessionId, threadId: request.threadId, callId: request.callId,
-        approved: false, remember: false)
-      lastError =
-        "The agent requested an action outside this conversation’s context. It was refused."
+      guard request.tool == "document_replace",
+        request.threadId == id.uuidString.lowercased()
+      else {
+        _ = agent.resolveToolApproval(
+          sessionId: request.sessionId, threadId: request.threadId, callId: request.callId,
+          approved: false, remember: false)
+        lastError = "The agent requested an action outside this conversation’s context."
+        return
+      }
+      pendingApproval = request
     case .activity(let text): activity = text
     }
+  }
+
+  func resolveApproval(_ request: AskToolApprovalRequest, approved: Bool) {
+    guard pendingApproval == request, isStreaming else { return }
+    pendingApproval = nil
+    _ = agent?.resolveToolApproval(
+      sessionId: request.sessionId, threadId: request.threadId, callId: request.callId,
+      approved: approved, remember: false)
   }
 
   private func complete(assistantID: UUID, text: String, error: String?) {
@@ -430,6 +406,7 @@ final class AskThread: Identifiable {
     turns[index].isStreaming = false
     activeHost?.invalidate()
     activeHost = nil
+    pendingApproval = nil
     generation = nil
     inFlightTask = nil
     lastError = error
@@ -438,72 +415,13 @@ final class AskThread: Identifiable {
   }
 }
 
-/// Constructs the real FFI agent only on first send so XCTest hosts of
-/// `ContentView` never touch a live `CodescribeAgent()` handle.
-final class DeferredCodescribeAgent: AskAgentStreaming, @unchecked Sendable {
-  private let lock = NSLock()
-  private var boxed: (any AskAgentStreaming)?
-  private let factory: @Sendable () -> any AskAgentStreaming
-
-  init(factory: @escaping @Sendable () -> any AskAgentStreaming = { CodescribeAgent() }) {
-    self.factory = factory
-  }
-
-  func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
-  ) async throws -> String {
-    try await resolved().streamWorkspace(
-      text: text, threadId: threadId, workspace: workspace, provider: provider, listener: listener)
-  }
-
-  func streamWorkspaceWithAttachments(
-    text: String, threadId: String, attachments: [CsAttachment], workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
-  ) async throws -> String {
-    guard let streaming = resolved() as? any AskAgentAttachmentStreaming else {
-      throw CsError.Agent(
-        msg: "This Ask engine cannot send attachments. Remove them or update the app.")
-    }
-    return try await streaming.streamWorkspaceWithAttachments(
-      text: text, threadId: threadId, attachments: attachments, workspace: workspace,
-      provider: provider, listener: listener)
-  }
-
-  func cancelTurn(threadId: String) -> Bool {
-    lock.lock()
-    let agent = boxed
-    lock.unlock()
-    return agent?.cancelTurn(threadId: threadId) ?? false
-  }
-
-  func resolveToolApproval(
-    sessionId: String, threadId: String, callId: String, approved: Bool, remember: Bool
-  ) -> Bool {
-    resolved().resolveToolApproval(
-      sessionId: sessionId, threadId: threadId, callId: callId, approved: approved,
-      remember: remember)
-  }
-
-  private func resolved() -> any AskAgentStreaming {
-    lock.lock()
-    defer { lock.unlock() }
-    if let boxed { return boxed }
-    let created = factory()
-    boxed = created
-    return created
-  }
-}
-
-extension DeferredCodescribeAgent: AskAgentAttachmentStreaming {}
-
-final class AskStreamListener: CsAgentListener, Sendable {
+final class AskStreamListener: AskAgentListening, Sendable {
   enum Event: Sendable {
     case delta(String)
     case text(String)
     case activity(String)
     case failure(String)
-    case approval(CsToolApprovalRequest)
+    case approval(AskToolApprovalRequest)
   }
   let events: AsyncStream<Event>
   private let continuation: AsyncStream<Event>.Continuation
@@ -531,7 +449,7 @@ final class AskStreamListener: CsAgentListener, Sendable {
     }
     continuation.yield(.activity(label))
   }
-  func onToolApprovalRequested(request: CsToolApprovalRequest) {
+  func onToolApprovalRequested(request: AskToolApprovalRequest) {
     continuation.yield(.approval(request))
   }
   func onToolResult(name: String, id: String, summary: String, isError: Bool) {

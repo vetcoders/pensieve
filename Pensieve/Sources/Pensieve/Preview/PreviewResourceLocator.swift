@@ -28,24 +28,55 @@ enum PreviewResourceLocator {
   }
 
   static func defaultCandidateDirectories() -> [URL] {
-    var directories: [URL] = [
-      Bundle.main.bundleURL.appendingPathComponent(resourceBundleName)
-    ]
+    candidateDirectories(
+      appBundleURL: Bundle.main.bundleURL,
+      appResourceURL: Bundle.main.resourceURL,
+      includeSourceFallback: true)
+  }
 
-    if let resourceURL = Bundle.main.resourceURL {
+  /// SwiftPM's resource bundle on macOS is a real bundle: its files live in
+  /// `Pensieve_Pensieve.bundle/Contents/Resources`, both in `.build/<config>/`
+  /// and inside the shipped `Pensieve.app/Contents/Resources/`. Probing only the
+  /// bundle root missed every file in a release app; it went unnoticed because the
+  /// source-tree fallback below answered instead — until release builds moved to
+  /// a temporary snapshot (54665ea), whose `#filePath` no longer exists after the
+  /// build. Mermaid, both Flavor stylesheets, KaTeX and the skin fonts all then
+  /// resolved to nothing in the installed app.
+  ///
+  /// The source-tree fallback is a developer convenience only (a bare `swift run`
+  /// executable has no bundle next to it); release builds compile it out, path and all.
+  static func candidateDirectories(
+    appBundleURL: URL,
+    appResourceURL: URL?,
+    includeSourceFallback: Bool
+  ) -> [URL] {
+    var directories = [appBundleURL.appendingPathComponent(resourceBundleName)]
+    if let resourceURL = appResourceURL {
       directories.append(resourceURL.appendingPathComponent(resourceBundleName))
+    }
+    directories = directories.flatMap { bundle in
+      [bundle.appendingPathComponent("Contents/Resources", isDirectory: true), bundle]
+    }
+
+    if let resourceURL = appResourceURL {
       directories.append(resourceURL)
     }
 
-    directories.append(sourceResourcesURL())
+    if includeSourceFallback, let sourceResources = sourceResourcesURL() {
+      directories.append(sourceResources)
+    }
     return uniqueDirectories(directories)
   }
 
-  private static func sourceResourcesURL() -> URL {
-    URL(fileURLWithPath: #filePath)
-      .deletingLastPathComponent()
-      .deletingLastPathComponent()
-      .appendingPathComponent("Resources")
+  private static func sourceResourcesURL() -> URL? {
+    #if DEBUG
+      URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Resources")
+    #else
+      nil
+    #endif
   }
 
   private static func readUTF8File(at url: URL) -> String? {

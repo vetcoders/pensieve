@@ -95,7 +95,7 @@ struct ThemeTokens {
   /// adaptive themes wrap `linkColor` with the GitHub base as CSS fallback.
   let accent: ColorSpec
   /// Prominent-chrome FILL — the toolbar's on-state toggle chips (Rich
-  /// Markdown, auto reload, scroll sync, dictation, autocomplete), which the
+  /// Markdown, auto reload, scroll sync, autocomplete), which the
   /// system otherwise paints in `controlAccentColor` and which read as system
   /// blue against every fixed palette.
   ///

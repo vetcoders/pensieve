@@ -1,6 +1,19 @@
 import AppKit
 import WebKit
 
+/// WKUserContentController retains its handlers; holding the view weakly here
+/// keeps the web view from pinning its own owner.
+private final class PreviewTaskMessageRelay: NSObject, WKScriptMessageHandler {
+  weak var view: PreviewWebView?
+
+  func userContentController(
+    _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
+  ) {
+    guard message.frameInfo.isMainFrame else { return }
+    view?.handleTaskMessage(message.body)
+  }
+}
+
 /// AppKit-side preview sink.
 ///
 /// Owns a WKWebView and the viewport / external-link bridge surface. This is
@@ -35,12 +48,74 @@ final class PreviewWebView: NSView {
   /// Last skin `applyThemeChrome` was asked for, so a re-parent can re-assert the
   /// chrome without waiting for a document the render dedupe may never send.
   private var assertedSkin: PensieveTheme?
+  private weak var observedTabHostWindow: NSWindow?
+  private weak var observedTabGroup: NSWindowTabGroup?
+  private var windowTabGroupObservation: NSKeyValueObservation?
+  private var tabGroupSelectedWindowObservation: NSKeyValueObservation?
+  private var tabGroupWindowsObservation: NSKeyValueObservation?
+  private var webViewConstraints: [NSLayoutConstraint] = []
+  private var hasDeferredLoadWhileUnselected = false
+  private var isWebViewDetachedForBackgroundTab = false
+  /// Test seam: overrides `isUnselectedTabWindow` so unit tests can exercise
+  /// unselected-tab detaching and deferred loading without calling native
+  /// `NSWindow.addTabbedWindow` (which touches WindowServer).
+  var unselectedTabWindowOverride: Bool?
+
+  private static let tabVisibilityNotifications: [Notification.Name] = [
+    NSWindow.didBecomeKeyNotification,
+    NSWindow.didResignKeyNotification,
+    NSWindow.didBecomeMainNotification,
+    NSWindow.didResignMainNotification,
+    NSWindow.didChangeOcclusionStateNotification,
+  ]
 
   // Test seam: observes full-page (re)loads without a live WKWebView process.
   var fullPageLoadObserver: ((PreviewDocument) -> Void)?
   // Test seam: observes the in-place update script without a live WebContent process.
   var inPlaceUpdateObserver: ((String) -> Void)?
   var updateScriptEvaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
+  /// A task checkbox was clicked: its `data-vc-task` number, the state the
+  /// page showed before the click, and the name it was drawn with. The preview
+  /// only reports; the owner of the document buffer decides whether the source
+  /// changes.
+  var onTaskToggle: ((TaskListToggle.Click) -> Void)?
+
+  static let taskMessageName = "vcTask"
+  /// Root-element attribute naming the buffer a page was rendered from.
+  static let documentAttributeName = "data-vc-document"
+  /// Delegated at the document, so it keeps working after an in-place update
+  /// replaces the rendered body. The checkbox flips at once; the source edit
+  /// follows and the next render confirms it.
+  static let taskClickScript = """
+    document.addEventListener('click', function (event) {
+      var box = event.target;
+      if (!box || !box.matches || !box.matches('input.task-list-item-checkbox[data-vc-task]')) return;
+      var inProgress = box.getAttribute('data-vc-task-state') === 'in-progress';
+      var was = inProgress ? 'inProgress' : (box.checked ? 'open' : 'done');
+      if (inProgress) {
+        box.removeAttribute('data-vc-task-state');
+        box.removeAttribute('aria-checked');
+      }
+      window.webkit.messageHandlers.vcTask.postMessage({
+        index: parseInt(box.getAttribute('data-vc-task'), 10), was: was,
+        label: box.getAttribute('aria-label') || '',
+        document: document.documentElement.getAttribute('\(documentAttributeName)') || ''
+      });
+    }, false);
+    """
+
+  /// Decodes a page message. The page is rendered from arbitrary markdown, so
+  /// nothing here is trusted beyond "task N, named L, was shown as S".
+  func handleTaskMessage(_ body: Any) {
+    guard !isInvalidated, let payload = body as? [String: Any],
+      let index = payload["index"] as? Int, index >= 0,
+      let state = (payload["was"] as? String).flatMap(TaskListToggle.State.init(rawValue:)),
+      let label = payload["label"] as? String
+    else { return }
+    let document = (payload["document"] as? String).flatMap(UUID.init(uuidString:))
+    onTaskToggle?(
+      TaskListToggle.Click(index: index, shown: state, label: label, document: document))
+  }
 
   override convenience init(frame frameRect: NSRect) {
     self.init(frame: frameRect, createsWebContent: true)
@@ -48,23 +123,26 @@ final class PreviewWebView: NSView {
 
   /// State-machine tests run without starting a WebKit helper process.
   init(frame frameRect: NSRect, createsWebContent: Bool) {
-    webView =
-      createsWebContent ? WKWebView(frame: .zero, configuration: WKWebViewConfiguration()) : nil
+    let configuration = WKWebViewConfiguration()
+    let taskMessages = PreviewTaskMessageRelay()
+    configuration.userContentController.add(taskMessages, name: Self.taskMessageName)
+    configuration.userContentController.addUserScript(
+      WKUserScript(
+        source: Self.taskClickScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+    webView = createsWebContent ? WKWebView(frame: .zero, configuration: configuration) : nil
     super.init(frame: frameRect)
+    taskMessages.view = self
 
     if let webView {
       webView.setValue(false, forKey: "drawsBackground")
       webView.underPageBackgroundColor = WindowChromeRecipe.titlebarGlassBackingColor(for: .default)
       webView.setAccessibilityIdentifier("pensieve.preview")
-      addSubview(webView)
       webView.translatesAutoresizingMaskIntoConstraints = false
-      NSLayoutConstraint.activate([
-        webView.leadingAnchor.constraint(equalTo: leadingAnchor),
-        webView.trailingAnchor.constraint(equalTo: trailingAnchor),
-        webView.topAnchor.constraint(equalTo: topAnchor),
-        webView.bottomAnchor.constraint(equalTo: bottomAnchor),
-      ])
       webView.navigationDelegate = self
+      // The top inset under the titlebar glass is window chrome, written by the
+      // recipe on its chrome triggers — never from here. See the note above
+      // `load(document:)`.
+      WindowChromeRecipe.ownPreviewTopInset(of: webView)
     }
 
     let message = NSTextField(
@@ -86,11 +164,12 @@ final class PreviewWebView: NSView {
       recoveryNotice.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
       recoveryNotice.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.9),
     ])
+    attachWebViewIfNeeded()
     // The controller's own `scriptEvaluator` is the single injectable seam for
     // glass-script choreography (see PreviewThemeTests); here it always targets
     // the live WKWebView.
     titlebarGlassController.scriptEvaluator = { [weak self] script in
-      guard let self, !isInvalidated, !isRecoveryPaused else { return }
+      guard let self, !isInvalidated, !isRecoveryPaused, !isUnselectedTabWindow else { return }
       webView?.evaluateJavaScript(script, completionHandler: nil)
     }
   }
@@ -100,12 +179,15 @@ final class PreviewWebView: NSView {
   }
 
   isolated deinit {
+    stopObservingTabVisibility()
     titlebarGlassController.invalidate()
   }
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
     guard !isInvalidated else { return }
+    observeTabVisibilityIfNeeded(window)
+    syncWebViewVisibility()
     titlebarGlassController.attach(to: window)
     // A re-parent hands us a window that knows nothing about the skin, and no
     // new document has to follow (the render dedupe may hold everything back
@@ -118,21 +200,31 @@ final class PreviewWebView: NSView {
   override func layout() {
     super.layout()
     guard !isInvalidated else { return }
+    syncWebViewVisibility()
+    guard !isUnselectedTabWindow else { return }
     titlebarGlassController.layoutDidChange()
   }
 
   // The chrome offset and the scrolled dissolve have ONE owner on macOS 26:
-  // WebKit's auto-adopted `obscuredContentInsets` pocket — the WebKit face of
-  // the same OS mechanism that insets the editor's scroll view
-  // (`automaticallyAdjustsContentInsets`). The pocket parks the page start at
-  // the glass line AND renders the native scroll-edge ghosts through the band
-  // (measured on the polarize L3 rig: pocket band p95 2–12/255 vs editor
-  // 3–11/255; zeroing the insets instead painted scrolled text CRISP through
-  // the title at 192/255). Never zero or re-assert these insets: fighting the
-  // adoption is what forced the CSS offset + masked-veil imitation (cuts
-  // 7-10 → 7-12b) that could not reach pixel parity. Before macOS 26 there is
-  // no pocket API; `PreviewTitlebarGlassController` plumbs the measured glass
-  // height as the CSS fallback offset instead.
+  // WebKit's `obscuredContentInsets` pocket, the WebKit face of the mechanism
+  // that insets the editor's scroll view (`automaticallyAdjustsContentInsets`).
+  // The pocket parks the page start at the glass line and renders the native
+  // scroll-edge ghosts through the band (measured on the polarize L3 rig, with
+  // the pocket WebKit adopted by itself: band p95 2–12/255 vs editor 3–11/255;
+  // zeroing the insets instead painted scrolled text CRISP through the title at
+  // 192/255).
+  //
+  // Its top edge is WRITTEN, by `WindowChromeRecipe.assertPreviewTopInset`
+  // alone: the document titlebar is transparent so the sidebar glass can reach
+  // the window top, and WebKit does not adopt the pocket by itself under a
+  // transparent titlebar. This view only hands its web view to the recipe and
+  // reaches it through `assertWindowChrome` below. Nothing in this file writes
+  // the insets, and nothing may imitate them: a page-side offset or veil on top
+  // of the pocket is the CSS offset + masked-veil imitation (cuts 7-10 →
+  // 7-12b) that never reached pixel parity, and a second offset owner is the
+  // double page start polarize L2 measured. Before macOS 26 there is no pocket
+  // API; `PreviewTitlebarGlassController` plumbs the measured glass height as
+  // the CSS fallback offset instead.
 
   // MARK: - Public
 
@@ -145,6 +237,14 @@ final class PreviewWebView: NSView {
     lastDocument = document
     applyThemeChrome(for: document.skin)
     let identity = PreviewLoadIdentity(document: document)
+    if isUnselectedTabWindow {
+      if loadedIdentity != identity {
+        resetRecovery()
+      }
+      hasDeferredLoadWhileUnselected = true
+      return
+    }
+    hasDeferredLoadWhileUnselected = false
     guard loadedIdentity == identity else {
       resetRecovery()
       loadFullPage(document, identity: identity)
@@ -199,9 +299,181 @@ final class PreviewWebView: NSView {
     // this view's appearance alone leaves the titlebar and sidebar on the
     // previous skin. One shared definition of "wanted chrome"; equal values are
     // skipped inside.
-    if let window = self.window {
+    syncWebViewVisibility()
+    if let window = self.window, !isUnselectedTabWindow {
       WindowChromeRecipe.assertWindowChrome(on: window, for: skin)
     }
+  }
+
+  /// True when this preview is attached to a window inside a multi-window
+  /// `NSWindowTabGroup` and that window is NOT the currently selected tab.
+  /// Detaching and hiding the `WKWebView` while unselected tears down WebKit's
+  /// `RemoteLayerTreeDisplayLinkClient`, prevents Auto Layout `setFrame:` from
+  /// sending `DrawingArea_UpdateGeometry` / `unfreezeAllLayerTrees` wakeups on
+  /// background tabs, and allows `WebPage::markLayersVolatile` to succeed
+  /// without contending with `WindowServer` render fences.
+  var isUnselectedTabWindow: Bool {
+    if let unselectedTabWindowOverride { return unselectedTabWindowOverride }
+    return WindowChromeRecipe.isUnselectedTabWindow(window)
+  }
+
+  private func attachWebViewIfNeeded() {
+    guard let webView, webView.superview !== self else { return }
+    if recoveryNotice.superview === self {
+      addSubview(webView, positioned: .below, relativeTo: recoveryNotice)
+    } else {
+      addSubview(webView)
+    }
+    let constraints = [
+      webView.leadingAnchor.constraint(equalTo: leadingAnchor),
+      webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+      webView.topAnchor.constraint(equalTo: topAnchor),
+      webView.bottomAnchor.constraint(equalTo: bottomAnchor),
+    ]
+    NSLayoutConstraint.activate(constraints)
+    webViewConstraints = constraints
+  }
+
+  private func detachWebViewIfNeeded() {
+    if updateInFlight {
+      loadGeneration &+= 1
+      updateInFlight = false
+      hasDeferredLoadWhileUnselected = lastDocument != nil
+    }
+    guard let webView, webView.superview === self else { return }
+    NSLayoutConstraint.deactivate(webViewConstraints)
+    webViewConstraints.removeAll()
+    if activeNavigation != nil {
+      webView.stopLoading()
+      activeNavigation = nil
+      navigationDocument = nil
+      loadedIdentity = nil
+      hasDeferredLoadWhileUnselected = lastDocument != nil
+    }
+    webView.removeFromSuperview()
+  }
+
+  func syncWebViewVisibility() {
+    if isUnselectedTabWindow {
+      isWebViewDetachedForBackgroundTab = true
+      detachWebViewIfNeeded()
+      if let webView, !webView.isHidden {
+        webView.isHidden = true
+      }
+      return
+    }
+    let wasDetachedForBackgroundTab = isWebViewDetachedForBackgroundTab
+    isWebViewDetachedForBackgroundTab = false
+    let wasDetached =
+      wasDetachedForBackgroundTab || (webView.map { $0.superview !== self } ?? false)
+    attachWebViewIfNeeded()
+    let shouldHide = isRecoveryPaused
+    let wasHidden = webView?.isHidden ?? wasDetachedForBackgroundTab
+    if let webView, webView.isHidden != shouldHide {
+      webView.isHidden = shouldHide
+    }
+    if (wasDetached || wasHidden || hasDeferredLoadWhileUnselected) && !shouldHide {
+      if let assertedSkin, let window = self.window {
+        WindowChromeRecipe.assertWindowChrome(on: window, for: assertedSkin)
+      }
+      if hasDeferredLoadWhileUnselected || (wasDetached && loadedIdentity == nil),
+        let document = lastDocument
+      {
+        hasDeferredLoadWhileUnselected = false
+        load(document: document)
+      }
+      titlebarGlassController.layoutDidChange()
+    }
+  }
+
+  private func observeTabVisibilityIfNeeded(_ nextWindow: NSWindow?) {
+    guard observedTabHostWindow !== nextWindow else {
+      observeTabGroupIfNeeded(nextWindow?.tabGroup)
+      return
+    }
+    stopObservingTabVisibility()
+    observedTabHostWindow = nextWindow
+    guard let nextWindow else { return }
+    windowTabGroupObservation = nextWindow.observe(\.tabGroup) { @Sendable [weak self] _, _ in
+      if Thread.isMainThread {
+        MainActor.assumeIsolated { self?.windowTabGroupDidChange() }
+      } else {
+        Task { @MainActor [weak self] in self?.windowTabGroupDidChange() }
+      }
+    }
+    observeTabGroupIfNeeded(nextWindow.tabGroup)
+    for name in Self.tabVisibilityNotifications {
+      NotificationCenter.default.addObserver(
+        self,
+        selector: #selector(windowTabVisibilityDidChange(_:)),
+        name: name,
+        object: nil
+      )
+    }
+  }
+
+  private func observeTabGroupIfNeeded(_ nextTabGroup: NSWindowTabGroup?) {
+    guard observedTabGroup !== nextTabGroup else { return }
+    tabGroupSelectedWindowObservation?.invalidate()
+    tabGroupSelectedWindowObservation = nil
+    tabGroupWindowsObservation?.invalidate()
+    tabGroupWindowsObservation = nil
+    observedTabGroup = nextTabGroup
+    guard let nextTabGroup else { return }
+    tabGroupSelectedWindowObservation = nextTabGroup.observe(\.selectedWindow) {
+      @Sendable [weak self] _, _ in
+      if Thread.isMainThread {
+        MainActor.assumeIsolated { self?.tabGroupSelectionDidChange() }
+      } else {
+        Task { @MainActor [weak self] in self?.tabGroupSelectionDidChange() }
+      }
+    }
+    tabGroupWindowsObservation = nextTabGroup.observe(\.windows) {
+      @Sendable [weak self] _, _ in
+      if Thread.isMainThread {
+        MainActor.assumeIsolated { self?.tabGroupSelectionDidChange() }
+      } else {
+        Task { @MainActor [weak self] in self?.tabGroupSelectionDidChange() }
+      }
+    }
+  }
+
+  private func stopObservingTabVisibility() {
+    windowTabGroupObservation?.invalidate()
+    windowTabGroupObservation = nil
+    tabGroupSelectedWindowObservation?.invalidate()
+    tabGroupSelectedWindowObservation = nil
+    tabGroupWindowsObservation?.invalidate()
+    tabGroupWindowsObservation = nil
+    observedTabGroup = nil
+    guard observedTabHostWindow != nil else { return }
+    for name in Self.tabVisibilityNotifications {
+      NotificationCenter.default.removeObserver(self, name: name, object: nil)
+    }
+    observedTabHostWindow = nil
+  }
+
+  private func windowTabGroupDidChange() {
+    guard !isInvalidated else { return }
+    observeTabGroupIfNeeded(observedTabHostWindow?.tabGroup)
+    tabGroupSelectionDidChange()
+  }
+
+  private func tabGroupSelectionDidChange() {
+    guard !isInvalidated else { return }
+    syncWebViewVisibility()
+  }
+
+  @objc private func windowTabVisibilityDidChange(_ notification: Notification) {
+    guard !isInvalidated, let hostWindow = self.window else { return }
+    if let notifyingWindow = notification.object as? NSWindow,
+      notifyingWindow !== hostWindow,
+      notifyingWindow.tabGroup !== hostWindow.tabGroup
+    {
+      return
+    }
+    observeTabGroupIfNeeded(hostWindow.tabGroup)
+    syncWebViewVisibility()
   }
 
   /// WKWebView leaves a blank page behind when its WebContent process dies
@@ -216,6 +488,11 @@ final class PreviewWebView: NSView {
   /// navigations/typing do not reset it: a toxic page may die just after loading.
   private func recoverPreview() {
     guard !isInvalidated, !isRecoveryPaused, let document = lastDocument else { return }
+    if isUnselectedTabWindow {
+      loadedIdentity = nil
+      hasDeferredLoadWhileUnselected = true
+      return
+    }
     guard automaticRecoveryCount < 2 else {
       DebugTrace.log("preview recovery paused after repeated failures")
       isRecoveryPaused = true
@@ -237,7 +514,7 @@ final class PreviewWebView: NSView {
     automaticRecoveryCount = 0
     isRecoveryPaused = false
     recoveryNotice.isHidden = true
-    webView?.isHidden = false
+    syncWebViewVisibility()
   }
 
   @objc func resumePreview() {
@@ -251,6 +528,7 @@ final class PreviewWebView: NSView {
   func invalidate() {
     guard !isInvalidated else { return }
     isInvalidated = true
+    stopObservingTabVisibility()
     loadGeneration &+= 1
     updateInFlight = false
     activeNavigation = nil
@@ -259,6 +537,9 @@ final class PreviewWebView: NSView {
     loadedIdentity = nil
     appliedStyleHTML = nil
     webView?.navigationDelegate = nil
+    webView?.configuration.userContentController.removeScriptMessageHandler(
+      forName: Self.taskMessageName)
+    onTaskToggle = nil
     webView?.stopLoading()
     titlebarGlassController.invalidate()
   }
@@ -269,7 +550,9 @@ final class PreviewWebView: NSView {
   // contract. Do not add a preview scroll observer without going through the
   // coordinator's latch semantics.
   private func scrollToScrollSyncPosition(_ position: ScrollSyncPosition) {
-    guard !isInvalidated, !isRecoveryPaused, loadedIdentity != nil else { return }
+    guard !isInvalidated, !isRecoveryPaused, !isUnselectedTabWindow, loadedIdentity != nil else {
+      return
+    }
     let progress = position.progress
     let script = """
       (function() {
@@ -403,6 +686,10 @@ final class PreviewWebView: NSView {
     if error != nil || (result as? Bool) != true {
       recoverPreview()
     } else if current != document {
+      if isUnselectedTabWindow {
+        hasDeferredLoadWhileUnselected = true
+        return
+      }
       // While WebKit was busy, load(document:) kept only the newest successor.
       updateLoadedPage(current)
     }
@@ -523,9 +810,10 @@ final class PreviewWebView: NSView {
       }
 
       /* No page-side chrome band here — deliberately. The dissolve under the
-         titlebar glass is owned by the OS on macOS 26 (WebKit's auto-adopted
-         obscuredContentInsets pocket renders the same scroll-edge ghosts as the
-         editor pane; measured, polarize L3). Two imitations died against
+         titlebar glass belongs to WebKit's obscuredContentInsets pocket on
+         macOS 26, whose top WindowChromeRecipe writes (the pocket WebKit
+         adopted by itself rendered the same scroll-edge ghosts as the editor
+         pane; measured, polarize L3). Two imitations died against
          measured platform walls and must not come back: (1) backdrop-filter is
          dead in exactly this strip — Core Animation refuses nested backdrop
          capture under the native titlebar glass (cut 7-12; the same rule blurs
@@ -631,7 +919,7 @@ final class PreviewWebView: NSView {
         color: var(--vc-preview-text) !important;
         border: 0 !important;
         font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Code", monospace;
-        white-space: normal !important;
+        white-space: pre-wrap !important;
         overflow-wrap: anywhere;
         word-break: break-word;
       }
@@ -670,6 +958,7 @@ final class PreviewWebView: NSView {
       .markdown-body .task-list-item-checkbox {
         margin: 0 0.45em 0 -1.35em;
         vertical-align: middle;
+        cursor: pointer;
       }
 
       .markdown-body .task-list-item > p {
@@ -719,11 +1008,16 @@ final class PreviewWebView: NSView {
         height: auto;
       }
 
-      .markdown-body table {
-        display: block;
-        width: 100%;
+      .markdown-body .vc-table-scroll,
+      .markdown-body div[data-vc-block]:has(table) {
         max-width: 100%;
         overflow-x: auto;
+      }
+
+      .markdown-body div[data-vc-block] table {
+        display: table;
+        width: 100%;
+        table-layout: auto;
         border-collapse: collapse;
       }
 
@@ -737,8 +1031,17 @@ final class PreviewWebView: NSView {
 
       .markdown-body table th,
       .markdown-body table td {
+        padding: 0.3em 0.6em;
+        overflow-wrap: normal;
+        word-break: normal;
+      }
+
+      .markdown-body table .vc-long-token {
         overflow-wrap: anywhere;
-        word-break: break-word;
+      }
+
+      .markdown-body table .vc-short-label {
+        white-space: nowrap;
       }
 
       .markdown-body mark {
@@ -1411,9 +1714,10 @@ final class PreviewWebView: NSView {
 /// Pre-macOS-26 fallback ONLY: plumbs the measured titlebar height into the
 /// CSS offset variable so the page start clears the chrome on systems without
 /// the `obscuredContentInsets` pocket. On macOS 26+ the controller stays
-/// silent — the OS pocket owns both the offset and the scrolled dissolve, and
-/// the CSS variable keeps its 0px default (polarize L3). One offset owner per
-/// OS generation, boundary explicit here.
+/// silent — the pocket owns both the offset and the scrolled dissolve, its top
+/// written by `WindowChromeRecipe.assertPreviewTopInset`, and the CSS variable
+/// keeps its 0px default (polarize L3). One offset owner per OS generation,
+/// boundary explicit here.
 @MainActor
 final class PreviewTitlebarGlassController: NSObject {
   static let titlebarGlassHeightCSSVariable = "--vc-preview-titlebar-glass-height"
@@ -1571,11 +1875,16 @@ private struct PreviewLoadIdentity: Equatable {
   let baseURL: URL?
   let sourceURL: URL?
   let refreshToken: Int
+  /// Part of the identity so another buffer always gets a full page load: an
+  /// in-place update swaps the body but leaves the root element, and with it
+  /// the `data-vc-document` the page answers clicks with.
+  let documentID: UUID?
 
   init(document: PreviewDocument) {
     baseURL = document.baseURL
     sourceURL = document.sourceURL
     refreshToken = document.refreshToken
+    documentID = document.documentID
   }
 }
 
@@ -1619,6 +1928,12 @@ extension PreviewWebView: WKNavigationDelegate {
     activeNavigation = nil
     let loadedDocument = navigationDocument
     navigationDocument = nil
+    if isUnselectedTabWindow {
+      if let document = lastDocument, document != loadedDocument {
+        hasDeferredLoadWhileUnselected = true
+      }
+      return
+    }
     titlebarGlassController.navigationDidFinish()
     if let document = lastDocument, document != loadedDocument, !updateInFlight {
       updateLoadedPage(document)

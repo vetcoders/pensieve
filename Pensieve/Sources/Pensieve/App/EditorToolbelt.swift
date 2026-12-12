@@ -82,7 +82,6 @@ struct EditorToolbelt: ToolbarContent {
   static let reloadIdentifier = "pensieve.toolbar.reload"
   static let autoReloadIdentifier = "pensieve.toolbar.autoReload"
   static let scrollSyncIdentifier = "pensieve.toolbar.scrollSync"
-  static let dictationIdentifier = "pensieve.toolbar.dictationToggle"
   static let autocompleteIdentifier = "pensieve.toolbar.autocompleteToggle"
   static let rewriteIdentifier = "pensieve.toolbar.aiRewrite"
   static let undoIdentifier = "pensieve.toolbar.undo"
@@ -174,11 +173,8 @@ struct EditorToolbelt: ToolbarContent {
     }
 
     ToolbarItemGroup {
-      ControlGroup {
-        dictationToggle
-        autocompleteToggle
-      }
-      .controlSize(.regular)
+      autocompleteToggle
+        .controlSize(.regular)
       rewriteMenu
         .controlSize(.regular)
     } label: {
@@ -246,7 +242,6 @@ struct EditorToolbelt: ToolbarContent {
     identifiers.append(reloadIdentifier)
     identifiers.append(autoReloadIdentifier)
     identifiers.append(scrollSyncIdentifier)
-    identifiers.append(dictationIdentifier)
     identifiers.append(autocompleteIdentifier)
     identifiers.append(rewriteIdentifier)
     return identifiers
@@ -275,7 +270,7 @@ struct EditorToolbelt: ToolbarContent {
   /// Only the families whose controls sit in a `ControlGroup` are described
   /// here, and they are described because the bridge gives that group NO menu
   /// form: a clipped toggle family is otherwise unreachable, which is what put
-  /// scroll sync, auto reload, dictation and AI autocomplete out of the
+  /// scroll sync, auto reload and AI autocomplete out of the
   /// operator's reach at 1450pt. The view family is described for a different
   /// reason, spelled out at `case .view` below: its mode picker DOES carry a
   /// menu form, but an icon-segment picker's derived form comes back unnamed.
@@ -394,10 +389,6 @@ struct EditorToolbelt: ToolbarContent {
 
     case .assistants:
       return [
-        ToolbarOverflowCommand(
-          id: Self.dictationIdentifier, title: "Dictation", systemImage: "waveform.circle",
-          isOn: { controller.isTranscriptionTaflaVisible },
-          perform: { controller.toggleTranscriptionTafla() }),
         ToolbarOverflowCommand(
           id: Self.autocompleteIdentifier, title: "AI Autocomplete", systemImage: "sparkles",
           isOn: { appState.aiAutocompleteEnabled },
@@ -518,7 +509,7 @@ struct EditorToolbelt: ToolbarContent {
     ) {
       Label("Rich Markdown", systemImage: "textformat.alt")
     }
-    .help("Rich Markdown (⌘/)")
+    .help("Rich Markdown (⌥⌘/)")
     .accessibilityLabel("Rich Markdown")
     .accessibilityValue(appState.richMarkdownEnabled ? "On" : "Off")
     .accessibilityIdentifier(Self.richMarkdownToggleIdentifier)
@@ -558,19 +549,6 @@ struct EditorToolbelt: ToolbarContent {
     .help("Keep editor and preview positions synchronized")
     .disabled(!hasEditableBuffer)
     .accessibilityIdentifier(Self.scrollSyncIdentifier)
-  }
-
-  private var dictationToggle: some View {
-    Toggle(
-      isOn: Binding(
-        get: { controller.isTranscriptionTaflaVisible },
-        set: { _ in controller.toggleTranscriptionTafla() }
-      )
-    ) {
-      Label("Dictation", systemImage: "waveform.circle")
-    }
-    .help("Open Dictation")
-    .accessibilityIdentifier(Self.dictationIdentifier)
   }
 
   private var autocompleteToggle: some View {

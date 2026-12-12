@@ -244,6 +244,18 @@ done
 rm -rf "$dependency_root/Pensieve/.build"
 rm "$dependency_root/Pensieve/Package.resolved"
 if pensieve_install_prepare_dependencies "$dependency_root"; then exit 1; fi
+# The service has an independent checkout and must recover even when the
+# app's SwiftPM cache already exists.
+resolve_mode=success
+mkdir -p "$dependency_root/Pensieve/.build/checkouts" "$dependency_root/Pensieve/MLXService"
+printf 'pinned graph\n' > "$dependency_root/Pensieve/Package.resolved"
+touch "$dependency_root/Pensieve/MLXService/Package.swift"
+printf 'pinned MLX graph\n' > "$dependency_root/Pensieve/MLXService/Package.resolved"
+: > "$dependency_root/calls"
+pensieve_install_prepare_dependencies "$dependency_root"
+[[ -d "$dependency_root/Pensieve/MLXService/.build/checkouts" ]]
+[[ "$(cat "$dependency_root/Pensieve/MLXService/Package.resolved")" == 'pinned MLX graph' ]]
+[[ "$(wc -l < "$dependency_root/calls" | tr -d ' ')" == 1 ]]
 python3 - "$SCRIPT_DIR/install-built-app.sh" <<'PY'
 from pathlib import Path
 import sys

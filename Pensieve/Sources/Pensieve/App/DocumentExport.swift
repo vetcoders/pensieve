@@ -10,14 +10,7 @@ enum DocumentExport {
     fontSize: CGFloat,
     themeManager: ThemeManager
   ) {
-    guard
-      let document = renderDocument(
-        session: session,
-        theme: theme,
-        fontSize: fontSize,
-        themeManager: themeManager
-      )
-    else { return }
+    guard session.hasEditableBuffer else { return }
 
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.html]
@@ -26,6 +19,12 @@ enum DocumentExport {
     panel.prompt = "Export"
 
     guard panel.runModal() == .OK, let url = panel.url else { return }
+
+    guard
+      let document = renderDocument(
+        session: session, theme: theme, fontSize: fontSize, themeManager: themeManager,
+        htmlDestination: url)
+    else { return }
 
     do {
       try document.html.write(to: url, atomically: true, encoding: .utf8)
@@ -109,7 +108,8 @@ enum DocumentExport {
     session: DocumentSession,
     theme: ThemeManager.Theme,
     fontSize: CGFloat,
-    themeManager: ThemeManager
+    themeManager: ThemeManager,
+    htmlDestination: URL? = nil
   ) -> PreviewDocument? {
     guard session.hasEditableBuffer else { return nil }
 
@@ -128,7 +128,10 @@ enum DocumentExport {
       skin: themeManager.skin,
       documentURL: session.url
     )
-    return PreviewPipeline(themeManager: themeManager).makeDocument(for: request)
+    let renderer = MarkdownRenderer(
+      exportLinks: HTMLExportLinks(source: session.url, destination: htmlDestination))
+    return PreviewPipeline(themeManager: themeManager, renderer: renderer)
+      .makeDocument(for: request, standaloneHTML: htmlDestination != nil)
   }
 
   nonisolated static func defaultExportFileName(
@@ -147,7 +150,7 @@ enum DocumentExport {
     return "\(sanitized).\(fileExtension)"
   }
 
-  private static func writePDF(
+  static func writePDF(
     document: PreviewDocument,
     to outputURL: URL,
     completion: @escaping (Result<Void, Error>) -> Void
@@ -203,6 +206,42 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
     guard !didFinish else { return }
     didFinish = true
 
+    Task { @MainActor in
+      do {
+        // Screen preview can scroll sideways. A static PDF must show every
+        // column at once. Isolate layout changes in this export-only WebView.
+        let pageWidth = try await webView.callAsyncJavaScript(
+          """
+          await document.fonts.ready;
+          const root = document.documentElement;
+          const originalWidth = root.clientWidth;
+          const blocks = document.querySelectorAll(".markdown-body div[data-vc-block]:has(table)");
+          for (const block of blocks) block.style.overflow = "visible";
+          root.style.overflowX = "visible";
+
+          // Keep the text column and the table layout used for measurement.
+          // Widen the PDF canvas only when a table extends beyond that column.
+          const body = document.body;
+          const padding = getComputedStyle(body).paddingRight;
+          body.style.width = originalWidth + "px";
+          body.style.paddingInline = padding;
+          let right = originalWidth;
+          for (const table of document.querySelectorAll(".markdown-body div[data-vc-block] table")) {
+            right = Math.max(right, table.getBoundingClientRect().right + parseFloat(padding));
+          }
+          return Math.ceil(right);
+          """, arguments: [:], in: nil, contentWorld: .defaultClient)
+        if let width = pageWidth as? NSNumber, width.doubleValue > webView.frame.width {
+          webView.setFrameSize(NSSize(width: width.doubleValue, height: webView.frame.height))
+        }
+        capturePDF()
+      } catch {
+        finish(.failure(error))
+      }
+    }
+  }
+
+  private func capturePDF() {
     // Leave WKPDFConfiguration.rect nil so createPDF captures the full
     // content bounds; assigning webView.bounds cropped long documents
     // to the first viewport.
@@ -236,6 +275,12 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
     didFailProvisionalNavigation navigation: WKNavigation!,
     withError error: Error
   ) {
+    finish(.failure(error))
+  }
+
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    let error = NSError(
+      domain: WKError.errorDomain, code: WKError.webContentProcessTerminated.rawValue)
     finish(.failure(error))
   }
 

@@ -37,9 +37,6 @@ bundle) cannot drift apart.
   editor; the user grants folders and documents through `NSOpenPanel`.
 - `com.apple.security.files.bookmarks.app-scope` — that access has to survive
   relaunch, which is what `BookmarkStore` persists.
-- `com.apple.security.device.audio-input` — the transcription surface
-  (`TranscriptionService`). The usage string lives in `Info.plist` under
-  `NSMicrophoneUsageDescription`.
 
 Note for anyone editing that file: XML comments there must not contain double
 hyphens. AMFI rejects the entitlements even when `plutil` lints clean.
@@ -119,25 +116,6 @@ dist/mas/Pensieve.app     sandbox-signed
 dist/mas/Pensieve.pkg     productbuild, signed if the installer identity was set
 ```
 
-### The FFI dylib has to be a release build
-
-The `.pkg` embeds `Pensieve/Vendor/qube-ffi/$FFI_PROFILE/` and
-`Pensieve/Vendor/codescribe-ffi/$FFI_PROFILE/` verbatim. `FFI_PROFILE`
-defaults to `release` in every release lane, but if you override it the build
-warns rather than dies, so dry-runs keep working — read those warnings before
-submitting.
-
-`make ffi-check` compares vendored `libcodescribe_ffi.dylib` against the sibling
-`../codescribe` checkout (`CODESCRIBE_ROOT`). That is the Ask/STT donor. Missing
-`vista-kernel` is silent unless `VISTA_KERNEL_ROOT` is set; qube-ffi is the
-optional leftover bridge. The check is blind to a dirty source tree unless
-`codescribe-describe` / `vista-kernel-describe` ends in `-dirty`. Rebuild from a
-clean codescribe before submitting:
-
-```bash
-FFI_PROFILE=release Pensieve/scripts/build-codescribe-ffi.sh
-```
-
 ---
 
 ## Verify before submitting
@@ -170,8 +148,6 @@ Connect:
 - [ ] Version matches `VERSION` and the build number is higher than any
       previously uploaded build. The build number is `git rev-list --count HEAD`,
       so it only ever grows.
-- [ ] Microphone usage string is present and describes transcription — the
-      sandbox grants `device.audio-input`, so App Review will look for it.
 - [ ] Privacy labels reflect reality: documents stay local; AI completion is
       opt-in and talks to a user-configured endpoint.
 - [ ] Screenshots and description match the shipped build.

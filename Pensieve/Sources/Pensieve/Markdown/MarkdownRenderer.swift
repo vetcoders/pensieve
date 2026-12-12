@@ -17,6 +17,12 @@ final class MarkdownRenderer {
     let length: Int
   }
 
+  let exportLinks: HTMLExportLinks?
+
+  init(exportLinks: HTMLExportLinks? = nil) {
+    self.exportLinks = exportLinks
+  }
+
   private var cacheKey: CacheKey?
   private var cachedOutput: Output?
 
@@ -28,14 +34,67 @@ final class MarkdownRenderer {
     // ONE string feeds both the parser and the emitter: the emitter resolves
     // cmark source locations against it (escaped-marker disambiguation), so a
     // frontmatter-stripped parse must not be paired with the unstripped source.
-    let parsed = Self.strippingLeadingFrontmatter(markdown)
-    let document = Document(parsing: parsed)
-    var emitter = HTMLEmitter(source: parsed)
-    let body = emitter.visit(document)
+    let source = Self.strippingLeadingFrontmatter(markdown)
+    let preview = Self.parseForPreview(source)
+    var emitter = HTMLEmitter(source: preview.source, exportLinks: exportLinks)
+    let body = emitter.visit(preview.document)
     let output = Output(body: body, paragraphCount: emitter.nextBlockIndex)
     cacheKey = key
     cachedOutput = output
     return output
+  }
+
+  /// The text the preview is drawn from, which is not always the text it was
+  /// given. Anything that has to agree with the page about what a line IS (a
+  /// task, a paragraph, a table row) must read this parse, not its own.
+  struct PreviewParse {
+    let source: String
+    let document: Document
+    /// UTF-8 offsets, in `source`, of the line breaks added to the given text.
+    let insertedBreaks: [Int]
+  }
+
+  /// GFM pads an ordinary paragraph immediately following a table into column one.
+  /// For top-level multicolumn tables, unpiped prose starts a new preview block.
+  /// Use parser ranges so fenced examples and nested containers are left alone.
+  static func parseForPreview(_ source: String) -> PreviewParse {
+    let document = Document(parsing: source)
+    let unchanged = PreviewParse(source: source, document: document, insertedBreaks: [])
+    let tables = document.children.compactMap { $0 as? Table }.filter { $0.head.childCount > 1 }
+    guard !tables.isEmpty else { return unchanged }
+    // cmark counts only CR, LF and CRLF as line endings. Keep slices of the
+    // original so an adjustment cannot alter code or other Unicode content.
+    let lines = source.split(omittingEmptySubsequences: false) {
+      $0 == "\n" || $0 == "\r" || $0 == "\r\n"
+    }
+    var breaks: [String.Index] = []
+    for table in tables {
+      for row in table.body.children {
+        guard let line = row.range?.lowerBound.line, lines.indices.contains(line - 1) else {
+          continue
+        }
+        let content = lines[line - 1]
+        if !content.contains("|") {
+          breaks.append(content.startIndex)
+          break
+        }
+      }
+    }
+    guard !breaks.isEmpty else { return unchanged }
+    var separated = ""
+    var inserted: [Int] = []
+    var start = source.startIndex
+    for boundary in breaks {
+      separated += source[start..<boundary]
+      inserted.append(separated.utf8.count)
+      // An LF after a lone CR would only complete one CRLF line ending; the
+      // blank line that ends the table needs a second ending of its own.
+      separated += separated.last == "\r" ? "\r" : "\n"
+      start = boundary
+    }
+    separated += source[start...]
+    return PreviewParse(
+      source: separated, document: Document(parsing: separated), insertedBreaks: inserted)
   }
 
   /// Hides a leading YAML frontmatter block from the rendered preview, matching

@@ -16,22 +16,6 @@ import XCTest
 /// only ever opened because the user pointed at it.
 final class LaunchIntentTests: XCTestCase {
 
-  // MARK: - Policy matrix (pure)
-
-  func testColdLaunchRebuildsTheWorkspace() {
-    XCTAssertTrue(LaunchIntent.coldLaunch.restoresWorkspace)
-  }
-
-  func testMidSessionLaunchersStillRebuildTheWorkspace() {
-    for intent: LaunchIntent in [.dockReopen, .newUntitledTab] {
-      XCTAssertTrue(intent.restoresWorkspace, "\(intent) should still rebuild the sidebar")
-    }
-  }
-
-  func testExplicitDocumentLaunchRestoresNothingAroundItsDocument() {
-    XCTAssertFalse(LaunchIntent.explicitDocument.restoresWorkspace)
-  }
-
   // MARK: - start(intent:) — workspace and selection
 
   /// Cold launch rebuilds the workspace and NOTHING beyond it. The app picking a
@@ -109,16 +93,42 @@ final class LaunchIntentTests: XCTestCase {
       "the startup restore token must still remain single-use")
   }
 
+  /// A process started by opening a file has no launcher: the document window
+  /// is the only window there is. It must still bring the workspace back, or
+  /// the sidebar says "No workspace folder" over an intact index for the whole
+  /// life of the process.
   @MainActor
-  func testExplicitDocumentLaunchDoesNotRestoreTheWorkspaceAtAll() async throws {
+  func testExplicitDocumentLaunchRestoresTheWorkspaceAroundItsDocument() async throws {
     let harness = try makeRestoreHarness(documentNames: ["alpha.md"])
+    let outside = try makeTemporaryFolder("outside").appendingPathComponent("brief.md")
+    try "brief".write(to: outside, atomically: true, encoding: .utf8)
 
+    // The exact order a document window runs: start, then load its document.
     harness.controller.start(intent: .explicitDocument)
+    harness.controller.openFileInCurrentWindow(url: outside)
     await harness.folderManager.waitForPendingWorkspaceBuild()
 
-    XCTAssertTrue(harness.appState.workspaceRoots.isEmpty)
-    XCTAssertTrue(harness.appState.documents.isEmpty)
-    XCTAssertNil(harness.appState.selectedDocumentID)
+    XCTAssertEqual(
+      harness.appState.workspaceRoots.map(\.url), [harness.folder.standardizedFileURL],
+      "a file-launched process must still restore the workspace roots")
+    XCTAssertFalse(
+      harness.appState.documents.isEmpty,
+      "the workspace tree must survive the document opened right after start")
+    XCTAssertEqual(
+      harness.appState.documentSession.url?.standardizedFileURL, outside.standardizedFileURL,
+      "the window still shows the document it was opened for")
+  }
+
+  @MainActor
+  func testExplicitDocumentLaunchDoesNotConsumeTheApplicationStartupRestore() throws {
+    let startupRestore = ApplicationStartupRestore()
+    let harness = try makeRestoreHarness(documentNames: [], startupRestore: startupRestore)
+
+    harness.controller.start(intent: .explicitDocument)
+
+    XCTAssertTrue(
+      startupRestore.claimStartupRestore(),
+      "a document window consumed the one application-level cold-start restore")
   }
 
   // MARK: - start(intent:) — crash-recovery draft
@@ -260,9 +270,9 @@ final class LaunchIntentTests: XCTestCase {
     await harness.folderManager.waitForPendingWorkspaceBuild()
 
     XCTAssertEqual(harness.appState.documentSession.url, launchURL)
-    XCTAssertTrue(
-      harness.appState.workspaceRoots.isEmpty,
-      "a window opened for a launch file must not also restore the last workspace")
+    XCTAssertEqual(
+      harness.appState.workspaceRoots.map(\.url), [harness.folder.standardizedFileURL],
+      "a window opened for a launch file still brings the workspace back around it")
   }
 
   /// The regression the sticky `hasExplicitURLIntent` boolean caused: one
@@ -379,9 +389,9 @@ final class LaunchIntentTests: XCTestCase {
 
     XCTAssertEqual(reopened.appState.documentSession.url, requested)
     XCTAssertEqual(reopened.appState.selectedDocumentID, requested)
-    XCTAssertTrue(
-      reopened.appState.workspaceRoots.isEmpty,
-      "a Finder-open host must keep the explicit-document intent, not restore a workspace around it"
+    XCTAssertEqual(
+      reopened.appState.workspaceRoots.map(\.url), [reopened.folder.standardizedFileURL],
+      "a Finder-open host shows its document AND the workspace: there is no other window to restore it"
     )
   }
 
@@ -1160,9 +1170,9 @@ final class LaunchIntentTests: XCTestCase {
       "and it selects nothing: auto-select is the other half of what the toggle governs")
   }
 
-  /// The toggle governs LAUNCH only — Dock reopen (and, by the same
-  /// `intent.restoresWorkspace` gate, the tab bar's "+") must keep rebuilding
-  /// the workspace they always did, whatever the setting says.
+  /// The toggle governs LAUNCH only — Dock reopen (and, like every other
+  /// intent, the tab bar's "+") must keep rebuilding the workspace they always
+  /// did, whatever the setting says.
   @MainActor
   func testDockReopenIgnoresTheRestoreSessionOnLaunchSetting() async throws {
     let harness = try makeRestoreHarness(

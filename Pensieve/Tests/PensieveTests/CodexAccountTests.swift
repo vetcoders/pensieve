@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Foundation
 import Synchronization
 import XCTest
@@ -18,7 +17,7 @@ final class CodexAccountTests: XCTestCase {
       AskReadiness.codexNotReadyMessage)
 
     let unsignedOnOpenAI = CodexAccountSnapshot(
-      providers: [Self.codexRow(signedIn: false)], assistiveLane: Self.lane("openai-responses"))
+      providers: [Self.codexRow(signedIn: false)], assistiveProviderID: "openai-responses")
     XCTAssertEqual(unsignedOnOpenAI.askProvider(apiKey: ""), .apiKey(""))
     XCTAssertFalse(AskReadiness.isReady(unsignedOnOpenAI.askProvider(apiKey: "")))
     XCTAssertEqual(
@@ -205,50 +204,35 @@ final class CodexAccountTests: XCTestCase {
     return nil
   }
 
-  nonisolated static func codexRow(signedIn: Bool, message: String? = nil) -> CsProviderOption {
+  nonisolated static func codexRow(signedIn: Bool, message: String? = nil) -> OAuthAccountStatus {
     let status = message ?? (signedIn ? "signed in as vet@example.com" : "not signed in")
-    return CsProviderOption(
-      id: "openai-responses", kind: "vendor", displayName: "OpenAI (Responses)",
-      wire: "responses", endpoint: "https://api.openai.com/v1/responses",
-      apiKeyAccount: "LLM_OPENAI_API_KEY", apiKeySet: false, keyRequired: true,
-      accountSignedIn: signedIn, accountLoginEnabled: true, accountStatusMessage: status,
-      accountIdentity: nil,
-      oauthClientId: "shipped-client-id")
+    return OAuthAccountStatus(
+      id: "openai-responses", accountSignedIn: signedIn, accountLoginEnabled: true,
+      accountStatusMessage: status)
   }
 
-  nonisolated static func grokRow(signedIn: Bool) -> CsProviderOption {
-    CsProviderOption(
-      id: "xai-responses", kind: "vendor", displayName: "xAI (Grok)", wire: "responses",
-      endpoint: "https://api.x.ai/v1/responses", apiKeyAccount: "LLM_XAI_API_KEY",
-      apiKeySet: false, keyRequired: true, accountSignedIn: signedIn, accountLoginEnabled: true,
-      accountStatusMessage: signedIn ? "signed in" : "not signed in", accountIdentity: nil,
-      oauthClientId: nil)
-  }
-
-  nonisolated static func lane(_ providerID: String) -> CsRuntimeLlmLane {
-    CsRuntimeLlmLane(
-      lane: .assistive, providerId: providerID, providerDisplayName: providerID, wire: "responses",
-      endpoint: "", model: "", keyAccount: "", keyPresent: false,
-      accountAuth: providerID == "openai-responses", available: true, unavailableReason: nil)
+  nonisolated static func grokRow(signedIn: Bool) -> OAuthAccountStatus {
+    OAuthAccountStatus(
+      id: "xai-responses", accountSignedIn: signedIn, accountLoginEnabled: true,
+      accountStatusMessage: signedIn ? "signed in" : "not signed in")
   }
 
   nonisolated static func started(
     code: String = "CODE-4242", url: String = "https://auth.openai.com/codex/device"
-  ) -> CsAccountLoginResult {
-    CsAccountLoginResult(
-      providerId: "openai-responses", status: "started",
+  ) -> OAuthAccountLoginResult {
+    OAuthAccountLoginResult(
+      status: "started",
       message: "open the browser and approve access (code \(code) if asked)", authUrl: url,
-      signedIn: false, clientIdConfigured: true)
+      clientIdConfigured: true)
   }
 
-  nonisolated static func finished(_ status: String, _ message: String) -> CsAccountLoginResult {
-    CsAccountLoginResult(
-      providerId: "openai-responses", status: status, message: message, authUrl: nil,
-      signedIn: status == "signed_in", clientIdConfigured: true)
+  nonisolated static func finished(_ status: String, _ message: String) -> OAuthAccountLoginResult {
+    OAuthAccountLoginResult(
+      status: status, message: message, authUrl: nil, clientIdConfigured: true)
   }
 }
 
-private final class FakeCodexAccountBridge: CodescribeAccountBridging {
+private final class FakeCodexAccountBridge: OAuthAccountBridging {
   private struct State {
     var signedIn: Bool
     var grokSignedIn: Bool
@@ -283,7 +267,7 @@ private final class FakeCodexAccountBridge: CodescribeAccountBridging {
 
   func releaseAwait() { awaitGate?.signal() }
 
-  func availableProviders() -> [CsProviderOption] {
+  func availableProviders() -> [OAuthAccountStatus] {
     state.withLock { state in
       [
         CodexAccountTests.codexRow(signedIn: state.signedIn),
@@ -292,18 +276,17 @@ private final class FakeCodexAccountBridge: CodescribeAccountBridging {
     }
   }
 
-  func assistiveLane() -> CsRuntimeLlmLane {
-    CodexAccountTests.lane(
-      environment?.value(forKey: "LLM_ASSISTIVE_PROVIDER") ?? state.withLock { $0.laneProviderID })
+  func assistiveProviderID() -> String {
+    environment?.value(forKey: "LLM_ASSISTIVE_PROVIDER") ?? state.withLock { $0.laneProviderID }
   }
 
-  func startAccountLogin(providerId: String) throws -> CsAccountLoginResult {
+  func startAccountLogin(providerId: String) throws -> OAuthAccountLoginResult {
     state.withLock { $0.startProviderIDs.append(providerId) }
     return CodexAccountTests.started()
   }
 
   func awaitAccountLogin(providerId: String, timeoutSeconds: UInt64) throws
-    -> CsAccountLoginResult
+    -> OAuthAccountLoginResult
   {
     state.withLock { $0.awaitTimeouts.append(timeoutSeconds) }
     awaitGate?.wait()
@@ -322,9 +305,8 @@ private final class FakeCodexAccountBridge: CodescribeAccountBridging {
     }
   }
 
-  func setLaneProvider(lane: CsLlmLane, providerId: String) throws {
+  func setAssistiveProviderID(_ providerId: String) throws {
     state.withLock { state in
-      XCTAssertEqual(lane, .assistive)
       state.laneWrites.append(providerId)
       state.laneProviderID = providerId
     }

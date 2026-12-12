@@ -150,6 +150,7 @@ final class DocumentWindowModel {
   var findReplaceQuery: String = ""
   var findFocusToken: Int = 0
   var pendingFindCommand: FindBarCommand?
+  var findStatus: DocumentFindStatus = .ready
   var findMatchCount: Int = 0
   var findActiveMatchIndex: Int?
   /// Caret/selection state surfaced by the editor for the status bar. UTF-16

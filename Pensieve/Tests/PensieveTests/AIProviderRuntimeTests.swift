@@ -45,8 +45,12 @@ final class AIProviderRuntimeTests: XCTestCase {
           .utf8)
       return (data, Self.response(for: request, statusCode: 200))
     }
-    let text = try await runtime.respond(input: "Original document", instructions: "Improve it")
-    XCTAssertEqual(text, "First paragraph. Second paragraph.")
+    let candidate = try await runtime.rewrite(
+      context: RewriteContext(
+        text: "Original document", rangeLocation: 0, rangeLength: 17, documentRevision: 1),
+      intent: .improve,
+      session: DocumentAISession(documentID: "doc"))
+    XCTAssertEqual(candidate.text, "First paragraph. Second paragraph.")
   }
 
   func testKeychainSecretLoadsLazilyOnlyWhenAIRequestStarts() async throws {
@@ -288,7 +292,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       _ = try await backend.complete(
         context: AutocompleteContext(beforeCursor: "prefix", afterCursor: ""), maxTokens: 32)
       XCTFail("expected a typed provider failure")
-    } catch VistaError.ModelError(let message) {
+    } catch AIModelError.modelError(let message) {
       XCTAssertEqual(
         message,
         "completion request failed: HTTP 400: Unsupported parameter: temperature remove it")
@@ -350,31 +354,321 @@ final class AIProviderRuntimeTests: XCTestCase {
     XCTAssertTrue((json["system"] as? String)?.contains("not a chat assistant") == true)
   }
 
-  func testDictationResponseUsesAnthropicMessagesRuntime() async throws {
+  func testCodexOAuthPrimaryTierStreamsAndAggregatesSSEWithoutAPIKey() async throws {
+    let jwtClaims = try JSONSerialization.data(withJSONObject: [
+      "https://api.openai.com/auth": ["chatgpt_account_id": "acct_codex_42"]
+    ])
+    let jwtPayload =
+      jwtClaims.base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+    let fakeJWT = "eyJhbGciOiJub25lIn0.\(jwtPayload).sig"
+    let tokenJSON = """
+      {"provider":"openai-responses","access_token":"codex-oauth-token","id_token":"\(fakeJWT)"}
+      """
     let environment = StubProviderEnvironment([
-      "LLM_ASSISTIVE_PROVIDER": "anthropic-messages",
-      "LLM_ASSISTIVE_ENDPOINT": "https://api.anthropic.com/v1/messages",
-      "LLM_ASSISTIVE_MODEL": "claude-sonnet-4-5",
-      "LLM_ANTHROPIC_API_KEY": "anthropic-key",
+      "LLM_OPENAI_ACCOUNT_TOKENS": tokenJSON
     ])
     let recorder = RequestRecorder()
-    let responseData = Data(
-      #"{"content":[{"type":"text","text":"Poprawiony tekst."}],"stop_reason":"end_turn"}"#.utf8)
-    let runtime = AIProviderRuntime(environment: environment) { request in
+    let sseBody = """
+      event: response.created
+      data: {"type":"response.created","response":{"id":"resp_codex_1"}}
+
+      event: response.output_text.delta
+      data: {"type":"response.output_text.delta","delta":" from"}
+
+      event: response.output_text.delta
+      data: {"type":"response.output_text.delta","delta":" codex"}
+
+      event: response.completed
+      data: {"type":"response.completed","response":{"id":"resp_codex_1","status":"completed"}}
+
+      """
+    let suite = "pensieve.tests.oauth-codex.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let runtime = AIProviderRuntime(
+      environment: environment,
+      laneChoiceSuiteName: suite
+    ) { request in
       recorder.record(request)
-      return (responseData, Self.response(for: request, statusCode: 200))
+      return (Data(sseBody.utf8), Self.response(for: request, statusCode: 200))
     }
 
-    let output = try await runtime.respond(
-      input: "surowa transkrypcja", instructions: "Correct grammar only.")
+    XCTAssertTrue(runtime.isConfigured)
+    let completion = try await runtime.complete(
+      context: AutocompleteContext(beforeCursor: "Hello", afterCursor: ""),
+      maxTokens: 24)
+    XCTAssertEqual(completion, " from codex")
 
-    XCTAssertEqual(output, "Poprawiony tekst.")
-    let body = try XCTUnwrap(recorder.request?.httpBody)
-    let json = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
-    XCTAssertEqual(json["system"] as? String, "Correct grammar only.")
-    let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
-    let content = try XCTUnwrap(messages.first?["content"] as? [[String: Any]])
-    XCTAssertEqual(content.first?["text"] as? String, "surowa transkrypcja")
+    let request = try XCTUnwrap(recorder.request)
+    XCTAssertEqual(
+      request.url?.absoluteString, "https://chatgpt.com/backend-api/codex/responses")
+    XCTAssertEqual(
+      request.value(forHTTPHeaderField: "Authorization"), "Bearer codex-oauth-token")
+    XCTAssertEqual(request.value(forHTTPHeaderField: "ChatGPT-Account-ID"), "acct_codex_42")
+    XCTAssertEqual(request.value(forHTTPHeaderField: "OpenAI-Beta"), "responses=experimental")
+    XCTAssertEqual(request.value(forHTTPHeaderField: "originator"), "pensieve")
+    let body = try requestJSON(request)
+    XCTAssertEqual(body["model"] as? String, "gpt-5.4")
+    XCTAssertEqual(body["stream"] as? Bool, true)
+    XCTAssertEqual(body["store"] as? Bool, false)
+  }
+
+  func testXAIGrokOAuthPrimaryTierCompletesOverResponsesEndpoint() async throws {
+    let tokenJSON = #"{"provider":"xai-responses","access_token":"grok-oauth-token"}"#
+    let environment = StubProviderEnvironment([
+      "LLM_XAI_ACCOUNT_TOKENS": tokenJSON
+    ])
+    let recorder = RequestRecorder()
+    let suite = "pensieve.tests.oauth-grok.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let runtime = AIProviderRuntime(
+      environment: environment,
+      laneChoiceSuiteName: suite
+    ) { request in
+      recorder.record(request)
+      return (
+        Data(#"{"id":"resp_grok","status":"completed","output_text":" from grok"}"#.utf8),
+        Self.response(for: request, statusCode: 200)
+      )
+    }
+
+    let completion = try await runtime.complete(
+      context: AutocompleteContext(beforeCursor: "Hello", afterCursor: ""),
+      maxTokens: 24)
+    XCTAssertEqual(completion, " from grok")
+    let request = try XCTUnwrap(recorder.request)
+    XCTAssertEqual(request.url?.absoluteString, "https://api.x.ai/v1/responses")
+    XCTAssertEqual(
+      request.value(forHTTPHeaderField: "Authorization"), "Bearer grok-oauth-token")
+    let body = try requestJSON(request)
+    XCTAssertEqual(body["model"] as? String, "grok-4.6")
+  }
+
+  func testGoogleGeminiOAuthPrimaryTierUsesCloudCodeAssistEnvelopeAndSkipsThoughtParts()
+    async throws
+  {
+    let tokenJSON = #"{"provider":"google-gemini","access_token":"gemini-oauth-token"}"#
+    let environment = StubProviderEnvironment([
+      "LLM_GOOGLE_ACCOUNT_TOKENS": tokenJSON
+    ])
+    let recorder = RequestRecorder()
+    let ccaResponse = """
+      {"response":{"candidates":[{"index":0,"content":{"parts":[{"text":"internal reasoning","thought":true},{"text":" from gemini"}]}}]}}
+      """
+    let suite = "pensieve.tests.oauth-gemini.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let runtime = AIProviderRuntime(
+      environment: environment,
+      laneChoiceSuiteName: suite
+    ) { request in
+      recorder.record(request)
+      return (Data(ccaResponse.utf8), Self.response(for: request, statusCode: 200))
+    }
+
+    let completion = try await runtime.complete(
+      context: AutocompleteContext(beforeCursor: "Hello", afterCursor: ""),
+      maxTokens: 24)
+    XCTAssertEqual(completion, " from gemini")
+    let request = try XCTUnwrap(recorder.request)
+    XCTAssertEqual(
+      request.url?.absoluteString,
+      "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent")
+    XCTAssertEqual(
+      request.value(forHTTPHeaderField: "Authorization"), "Bearer gemini-oauth-token")
+    let body = try requestJSON(request)
+    XCTAssertEqual(body["project"] as? String, "rising-fact-p41fc")
+    XCTAssertEqual(body["model"] as? String, "gemini-2.5-flash")
+    XCTAssertEqual(body["userAgent"] as? String, "antigravity")
+    XCTAssertEqual(body["requestType"] as? String, "agent")
+  }
+
+  func testCodescribeKeychainBundleV1Base64DecodesAllThreeOAuthProviders() throws {
+    let rawBundle = """
+      {"version":1,"keys":{"LLM_OPENAI_ACCOUNT_TOKENS":"{\\"access_token\\":\\"oa-tok\\"}","LLM_XAI_ACCOUNT_TOKENS":"{\\"access_token\\":\\"xai-tok\\"}","LLM_GOOGLE_ACCOUNT_TOKENS":"{\\"access_token\\":\\"gg-tok\\",\\"project_id\\":\\"proj-9\\"}"}}
+      """
+    let b64Bundle = "b64:\(Data(rawBundle.utf8).base64EncodedString())"
+    let store = KeychainOAuthAccountTokenStore(
+      allowSystemKeychain: true,
+      keychainReader: { service, account in
+        guard service == KeychainOAuthAccountTokenStore.codescribeService,
+          account == KeychainOAuthAccountTokenStore.bundleAccount
+        else { return nil }
+        return b64Bundle
+      })
+    let env = StubProviderEnvironment([:])
+    XCTAssertEqual(
+      store.loadTokens(for: .openAIResponses, environment: env)?.accessToken, "oa-tok")
+    XCTAssertEqual(
+      store.loadTokens(for: .xAIResponses, environment: env)?.accessToken, "xai-tok")
+    let google = try XCTUnwrap(store.loadTokens(for: .googleGemini, environment: env))
+    XCTAssertEqual(google.accessToken, "gg-tok")
+    XCTAssertEqual(google.projectID, "proj-9")
+  }
+
+  /// An isolated identity (`PENSIEVE_KEYCHAIN_SERVICE` set, as every smoke and
+  /// test bundle is staged) reads only its own namespace. Adopting the shared
+  /// Codescribe account from there touched a production credential and raised
+  /// a keychain prompt over the UI smoke (2026-11-20).
+  func testAnIsolatedKeychainNamespaceNeverReadsTheSharedCodescribeAccount() {
+    let isolated = "io.vetcoders.pensieve.smoke.probe.completion-provider"
+    let consulted = ConsultedKeychainServices()
+    let store = KeychainOAuthAccountTokenStore(
+      allowSystemKeychain: true,
+      keychainReader: { service, _ in
+        consulted.insert(service)
+        return nil
+      })
+    let env = StubProviderEnvironment([
+      KeychainProviderAPIKeyStore.serviceEnvironmentKey: isolated
+    ])
+
+    XCTAssertNil(store.loadTokens(for: .openAIResponses, environment: env))
+    let services = consulted.all
+    XCTAssertEqual(services, [isolated])
+    XCTAssertFalse(services.contains(KeychainOAuthAccountTokenStore.codescribeService))
+  }
+
+  /// An account adopted from Codescribe has no native item. A refresh that
+  /// rotates its refresh token must survive into the next store instance
+  /// instead of re-adopting the stale Codescribe copy.
+  func testRotatedRefreshOfACodescribeAdoptedAccountReachesTheNextStoreInstance()
+    async throws
+  {
+    let codescribeItem = #"{"access_token":"adopted-access","refresh_token":"adopted-refresh"}"#
+    let keychain = InMemoryOAuthKeychain()
+    keychain.add(
+      KeychainOAuthAccountTokenStore.codescribeService, "LLM_OPENAI_ACCOUNT_TOKENS",
+      codescribeItem)
+    let env = StubProviderEnvironment([:])
+    let first = keychain.store()
+    let adopted = try XCTUnwrap(first.loadTokens(for: .openAIResponses, environment: env))
+    XCTAssertEqual(adopted.refreshToken, "adopted-refresh")
+
+    let sender = SequencedRequestSender(responses: [
+      (200, #"{"access_token":"rotated-access","refresh_token":"rotated-refresh"}"#)
+    ])
+    let rotated = try await OAuthAccountRuntime.refreshTokens(
+      adopted, for: .openAIResponses, environment: env, timeoutInterval: 5,
+      sendRequest: { request in try sender.send(request) })
+    first.saveTokens(rotated, for: .openAIResponses, environment: env)
+
+    let reloaded = try XCTUnwrap(
+      keychain.store().loadTokens(for: .openAIResponses, environment: env))
+    XCTAssertEqual(reloaded.accessToken, "rotated-access")
+    XCTAssertEqual(reloaded.refreshToken, "rotated-refresh")
+    XCTAssertEqual(
+      keychain.read(KeychainOAuthAccountTokenStore.codescribeService, "LLM_OPENAI_ACCOUNT_TOKENS"),
+      codescribeItem, "Codescribe's item is read-only to Pensieve")
+  }
+
+  /// Signing out leaves a "signed-out" native marker. A refresh that completes
+  /// after it must not recreate the account, even though Codescribe still holds it.
+  func testLateRefreshAfterSignOutDoesNotRecreateTheAccount() {
+    let nativeService = KeychainProviderAPIKeyStore.defaultService()
+    let nativeAccount = "pensieve.oauth." + OAuthAccountProvider.openAIResponses.rawValue
+    let keychain = InMemoryOAuthKeychain()
+    keychain.add(
+      KeychainOAuthAccountTokenStore.codescribeService, "LLM_OPENAI_ACCOUNT_TOKENS",
+      #"{"access_token":"adopted-access","refresh_token":"adopted-refresh"}"#)
+    keychain.add(nativeService, nativeAccount, "signed-out")
+    let env = StubProviderEnvironment([:])
+    let store = keychain.store()
+
+    store.saveTokens(
+      OAuthAccountTokens(
+        provider: OAuthAccountProvider.openAIResponses.rawValue,
+        accessToken: "late-access", refreshToken: "late-refresh"),
+      for: .openAIResponses, environment: env)
+
+    XCTAssertEqual(keychain.read(nativeService, nativeAccount), "signed-out")
+    XCTAssertNil(store.loadTokens(for: .openAIResponses, environment: env))
+    XCTAssertNil(keychain.store().loadTokens(for: .openAIResponses, environment: env))
+  }
+
+  func testThreeTierChainFailsOverFromOAuthToLibraxisLocalToLibraxisCloudToOpenRouter()
+    async throws
+  {
+    let environment = StubProviderEnvironment([
+      "LLM_XAI_ACCOUNT_TOKENS": #"{"provider":"xai-responses","access_token":"grok-tok"}"#,
+      "LIBRAXIS_API_KEY": "lx-key",
+      "OPENROUTER_API_KEY": "or-key",
+    ])
+    let recorder = RequestRecorder()
+    let sender = SequencedRequestSender(responses: [
+      (503, #"{"error":{"message":"xAI unavailable"}}"#),
+      (502, #"{"error":{"message":"dragon tunnel down"}}"#),
+      (502, #"{"error":{"message":"libraxis cloud down"}}"#),
+      (200, #"{"id":"resp_or","status":"completed","output_text":" from openrouter"}"#),
+    ])
+    let suite = "pensieve.tests.three-tier.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let runtime = AIProviderRuntime(
+      environment: environment,
+      includeDefaultFallbackChain: true,
+      laneChoiceSuiteName: suite
+    ) { request in
+      recorder.record(request)
+      return try sender.send(request)
+    }
+
+    let completion = try await runtime.complete(
+      context: AutocompleteContext(beforeCursor: "Hello", afterCursor: ""),
+      maxTokens: 24)
+    XCTAssertEqual(completion, " from openrouter")
+    XCTAssertEqual(recorder.requests.count, 4)
+    XCTAssertEqual(recorder.requests[0].url?.absoluteString, "https://api.x.ai/v1/responses")
+    XCTAssertEqual(
+      recorder.requests[1].url?.absoluteString, "http://127.0.0.1:8100/v1/responses")
+    let localBody = try requestJSON(recorder.requests[1])
+    XCTAssertEqual(
+      localBody["model"] as? String,
+      "PocketAiHub/Qwen3.8-27B-Abliterated-MTPLX-Optimized-Speed")
+    XCTAssertEqual(
+      recorder.requests[2].url?.absoluteString, "https://api.libraxis.cloud/v1/responses")
+    XCTAssertEqual(
+      recorder.requests[3].url?.absoluteString, "https://openrouter.ai/api/v1/responses")
+    XCTAssertEqual(
+      recorder.requests[3].value(forHTTPHeaderField: "Authorization"), "Bearer or-key")
+    let openRouterBody = try requestJSON(recorder.requests[3])
+    XCTAssertEqual(openRouterBody["model"] as? String, "openai/gpt-5.4-mini")
+  }
+
+  func testOAuthRefreshesExpiredAccessTokenBeforeCompletionRequest() async throws {
+    let expiredTokenJSON = """
+      {"provider":"xai-responses","access_token":"expired-tok","refresh_token":"refresh-tok","expires_at_unix":100}
+      """
+    let environment = StubProviderEnvironment([
+      "LLM_XAI_ACCOUNT_TOKENS": expiredTokenJSON
+    ])
+    let recorder = RequestRecorder()
+    let sender = SequencedRequestSender(responses: [
+      (200, #"{"access_token":"refreshed-grok-tok","expires_in":3600}"#),
+      (200, #"{"id":"resp_refreshed","status":"completed","output_text":" refreshed output"}"#),
+    ])
+    let suite = "pensieve.tests.oauth-refresh.\(UUID().uuidString)"
+    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let runtime = AIProviderRuntime(
+      environment: environment,
+      laneChoiceSuiteName: suite
+    ) { request in
+      recorder.record(request)
+      return try sender.send(request)
+    }
+
+    let completion = try await runtime.complete(
+      context: AutocompleteContext(beforeCursor: "Hello", afterCursor: ""),
+      maxTokens: 16)
+    XCTAssertEqual(completion, " refreshed output")
+    XCTAssertEqual(recorder.requests.count, 2)
+    XCTAssertEqual(
+      recorder.requests[0].url?.absoluteString, "https://oes.x.ai/oauth2/token")
+    XCTAssertEqual(
+      recorder.requests[1].url?.absoluteString, "https://api.x.ai/v1/responses")
+    XCTAssertEqual(
+      recorder.requests[1].value(forHTTPHeaderField: "Authorization"),
+      "Bearer refreshed-grok-tok")
   }
 
   private static func response(for request: URLRequest, statusCode: Int) -> HTTPURLResponse {
@@ -385,6 +679,37 @@ final class AIProviderRuntimeTests: XCTestCase {
   private func requestJSON(_ request: URLRequest) throws -> [String: Any] {
     try XCTUnwrap(
       JSONSerialization.jsonObject(with: try XCTUnwrap(request.httpBody)) as? [String: Any])
+  }
+}
+
+private final class ConsultedKeychainServices: Sendable {
+  private let services = Mutex<Set<String>>([])
+
+  func insert(_ service: String) { services.withLock { _ = $0.insert(service) } }
+  var all: Set<String> { services.withLock { $0 } }
+}
+
+/// Stands in for the keychain behind `KeychainOAuthAccountTokenStore`'s read
+/// and add-only create seams; `add` keeps an existing item, as SecItemAdd does.
+private final class InMemoryOAuthKeychain: Sendable {
+  private let items = Mutex<[String: String]>([:])
+
+  func read(_ service: String, _ account: String) -> String? {
+    items.withLock { $0[service + "\u{0}" + account] }
+  }
+
+  func add(_ service: String, _ account: String, _ value: String) {
+    items.withLock { items in
+      let key = service + "\u{0}" + account
+      if items[key] == nil { items[key] = value }
+    }
+  }
+
+  func store() -> KeychainOAuthAccountTokenStore {
+    KeychainOAuthAccountTokenStore(
+      allowSystemKeychain: true,
+      keychainReader: { service, account in self.read(service, account) },
+      keychainCreator: { service, account, value in self.add(service, account, value) })
   }
 }
 

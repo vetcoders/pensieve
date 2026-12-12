@@ -1,12 +1,20 @@
-import CodescribeBridge
 import Foundation
 
 /// Selection is sampled only when a conversation is created, never on submit.
 @MainActor
 enum AskContextSelection {
+  /// Everything this window can see: the mounted workspace, the files open
+  /// beside it, and the buffer on screen (saved or not). There is no
+  /// "workspace thread" versus "document thread" — a question asked over a
+  /// draft used to get a context of that draft alone, so the model truthfully
+  /// answered that the workspace the user had just mounted held nothing.
+  /// The narrower scopes stay available as explicit New thread choices.
   static func current(in appState: AppState) -> AskContext {
-    if appState.documentHasEditableBuffer { return document(in: appState) }
-    return AskContext(roots: Set(appState.workspaceRoots.map(\.url)))
+    let document = document(in: appState)
+    return AskContext(
+      roots: Set(appState.workspaceRoots.map(\.url)),
+      files: document.files + appState.openFiles,
+      draftID: document.draftID)
   }
 
   static func document(in appState: AppState) -> AskContext {
@@ -41,7 +49,7 @@ enum AskContextSelection {
     _ ref: DocumentRef, context: AskContext, controller: AppController,
     registry: DocumentWindowRegistry = .shared, isActive: @escaping @Sendable () -> Bool
   ) async throws -> DocumentToolHost {
-    guard isActive() else { throw CsError.Agent(msg: "The Ask request was stopped.") }
+    guard isActive() else { throw AskAgentError.failure(msg: "The Ask request was stopped.") }
     let path = ref.url.standardizedFileURL.resolvingSymlinksInPath().path
     if context.files.contains(where: { $0.url.path == path }) {
       return try await controller.openAgentDocument(ref, context: context, isActive: isActive)
@@ -51,7 +59,7 @@ enum AskContextSelection {
         && WorkspaceScanner.contains(URL(fileURLWithPath: path), in: root)
     }
     guard !roots.isEmpty else {
-      throw CsError.Agent(msg: "The file is outside this thread's context.")
+      throw AskAgentError.failure(msg: "The file is outside this thread's context.")
     }
     let selectedRoots = Set(roots.map(\.path))
     for owner in [controller] + registry.liveDocumentControllers() {
@@ -63,7 +71,7 @@ enum AskContextSelection {
       else { continue }
       return try await owner.openAgentDocument(mounted, context: context, isActive: isActive)
     }
-    throw CsError.Agent(
+    throw AskAgentError.failure(
       msg: "The workspace for this thread is closed. Open it again or start a new thread.")
   }
 

@@ -394,9 +394,9 @@ final class ProviderSettingsTests: XCTestCase {
 
   func testSavingSettingsClearsTypedUnavailableLatchForNextRequest() async throws {
     let attempts = ProviderAttemptCounter()
-    let engine = MockVistaAutocompleteEngine(completionHandler: { _, _ in
+    let engine = StubAutocompleteBackend(completionHandler: { _, _ in
       if attempts.incrementAndGet() == 1 {
-        throw VistaError.ModelError(msg: "completion LLM unavailable: set LLM_ENDPOINT")
+        throw AIModelError.modelError(msg: "completion LLM unavailable: set LLM_ENDPOINT")
       }
       return " next"
     })
@@ -421,6 +421,24 @@ final class ProviderSettingsTests: XCTestCase {
 
     XCTAssertEqual(attempts.value, 2)
     XCTAssertNil(controller.lastError)
+  }
+
+  func testProviderSettingsIsConfiguredWithOAuthAccountWithoutAPIKeyOrManualEndpoint() {
+    let defaults = makeDefaults()
+    let environment = InMemoryProviderEnvironment(values: [
+      "LLM_OPENAI_ACCOUNT_TOKENS": #"{"provider":"openai-responses","access_token":"codex-tok"}"#
+    ])
+    let settings = ProviderSettings(
+      defaults: defaults,
+      keychain: InMemoryProviderAPIKeyStore(),
+      environment: environment)
+
+    XCTAssertTrue(settings.isOAuthAccountSignedIn)
+    XCTAssertTrue(settings.isConfigured)
+    XCTAssertEqual(settings.activeOAuthProviderDisplayName, "Codex (OpenAI account)")
+    XCTAssertEqual(settings.endpoint, "")
+    XCTAssertEqual(settings.model, "")
+    XCTAssertEqual(settings.apiKey, "")
   }
 
   private func responsesEndpointCases() -> [(input: String, expected: String)] {

@@ -12,6 +12,8 @@ struct EditorStatusBar: View {
   @Environment(AppState.self) private var appState
   @EnvironmentObject private var themeManager: ThemeManager
 
+  var onDictation: (() -> Void)?
+
   /// The chip and its two axes, named once so the AX contract has a single
   /// source. `scripts/ui-smoke.sh` looks the chip up by `appearanceIdentifier`
   /// on the live app and asserts both pickers are in the menu it opens — the
@@ -74,6 +76,16 @@ struct EditorStatusBar: View {
       }
 
       appearanceChip
+
+      if let onDictation {
+        Button(action: onDictation) {
+          Image(systemName: "mic").frame(width: 14)
+        }
+        .buttonStyle(.borderless)
+        .help("Dictation")
+        .accessibilityLabel("Dictation")
+        .accessibilityIdentifier("pensieve.statusbar.dictation")
+      }
 
       askToggleChip
     }

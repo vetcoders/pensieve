@@ -25,7 +25,52 @@ struct HTMLEmitter: MarkupVisitor {
   private let source: String
   private var sourceIndex: SourceIndex?
 
-  init(source: String) {
+  private let exportLinks: HTMLExportLinks?
+
+  /// One emitted task checkbox.
+  struct TaskMarker {
+    /// Where the list item starts in `source` (cmark 1-based line and UTF-8
+    /// column).
+    let start: SourceLocation?
+    /// The checkbox's accessible name: the item's own text. The page sends it
+    /// back with a click, so a page rendered from older text cannot name a
+    /// different task by its number alone.
+    let label: String
+  }
+
+  /// Every emitted task checkbox, in emission order. The checkbox carries its
+  /// position in this array as `data-vc-task`, so a click in the preview names
+  /// one item of the source without the page knowing any markdown.
+  private(set) var taskMarkers: [TaskMarker] = []
+
+  /// The name a task with no text of its own is announced by.
+  static let unnamedTaskLabel = "Task"
+
+  /// `text` is the paragraph the item opens with, already free of its marker.
+  /// The checkbox is a sibling of that paragraph, not its label, so without a
+  /// name of its own a screen reader announces only "checkbox".
+  private mutating func nextTaskAttr(_ listItem: ListItem, text: Paragraph?) -> String {
+    let words = (text.map(Self.spokenText) ?? "").split(whereSeparator: \.isWhitespace)
+    let label = words.isEmpty ? Self.unnamedTaskLabel : words.joined(separator: " ")
+    taskMarkers.append(TaskMarker(start: listItem.range?.lowerBound, label: label))
+    let name = Self.escapeAttribute(label)
+    return " aria-label=\"\(name)\" data-vc-task=\"\(taskMarkers.count - 1)\""
+  }
+
+  /// The words of an inline run as they would be read out: text, code and image
+  /// descriptions, without the tags of any raw HTML written between them.
+  private static func spokenText(_ markup: any Markup) -> String {
+    switch markup {
+    case let text as Text: return text.string
+    case let code as InlineCode: return code.code
+    case is InlineHTML: return ""
+    case is SoftBreak, is LineBreak: return " "
+    default: return markup.children.map(spokenText).joined()
+    }
+  }
+
+  init(source: String, exportLinks: HTMLExportLinks? = nil) {
+    self.exportLinks = exportLinks
     self.source = source
   }
 
@@ -74,7 +119,7 @@ struct HTMLEmitter: MarkupVisitor {
     // Preserve raw HTML; this matches CommonMark spec and how preview was
     // expected to behave for embedded snippets.
     let anchor = nextAnchorAttr()
-    return "<div\(anchor)>\(html.rawHTML)</div>"
+    return "<div\(anchor)>\(exportLinks?.rawHTML(html.rawHTML) ?? html.rawHTML)</div>"
   }
 
   mutating func visitThematicBreak(_ thematicBreak: ThematicBreak) -> String {
@@ -98,51 +143,55 @@ struct HTMLEmitter: MarkupVisitor {
   mutating func visitListItem(_ listItem: ListItem) -> String {
     // List items inherit the parent list's block anchor; do not consume one.
     if let checkbox = listItem.checkbox {
+      // Numbered BEFORE the children are visited: a nested task must get a
+      // higher number than its parent, matching document order in the page.
+      let task = nextTaskAttr(listItem, text: listItem.child(at: 0) as? Paragraph)
       let inner = listItem.children.map { visit($0) }.joined()
       let checked = checkbox == .checked ? " checked" : ""
       return
-        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\" disabled\(checked) />\(inner)</li>"
+        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\"\(task)\(checked) />\(inner)</li>"
     }
     if let children = strippingInProgressMarker(listItem) {
+      let task = nextTaskAttr(listItem, text: children.first as? Paragraph)
       let inner = children.map { visit($0) }.joined()
       return
-        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\" disabled data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />\(inner)</li>"
+        "<li class=\"task-list-item\"><input type=\"checkbox\" class=\"task-list-item-checkbox\"\(task) data-vc-task-state=\"in-progress\" aria-checked=\"mixed\" />\(inner)</li>"
     }
     let inner = listItem.children.map { visit($0) }.joined()
     return "<li>\(inner)</li>"
   }
 
   mutating func visitTable(_ table: Table) -> String {
-    var html = ""
-    html += visit(table.head)
-    html += visit(table.body)
-    return wrappedBlock("table", inner: html)
+    let alignments = table.columnAlignments
+    let head = tableRow(table.head, tag: "th", alignments: alignments)
+    let rows = table.body.children.map { tableRow($0, tag: "td", alignments: alignments) }.joined()
+    let html = "<table><thead>\(head)</thead><tbody>\(rows)</tbody></table>"
+    return "<div class=\"vc-table-scroll\"\(nextAnchorAttr())>\(html)</div>"
   }
 
-  mutating func visitTableHead(_ tableHead: Table.Head) -> String {
-    let cells = tableHead.children.map { child -> String in
-      if let cell = child as? Table.Cell {
-        let inner = cell.children.map { visit($0) }.joined()
-        return "<th>\(inner)</th>"
+  private mutating func tableRow(
+    _ row: any Markup, tag: String, alignments: [Table.ColumnAlignment?]
+  ) -> String {
+    let cells = row.children.enumerated().map { index, cell -> String in
+      let attribute: String
+      switch alignments.indices.contains(index) ? alignments[index] : nil {
+      case .left: attribute = " style=\"text-align:left\""
+      case .center: attribute = " style=\"text-align:center\""
+      case .right: attribute = " style=\"text-align:right\""
+      case nil: attribute = ""
       }
-      return visit(child)
+      let value = (cell as? Table.Cell)?.plainText ?? ""
+      let wrapping: String
+      if value.split(whereSeparator: \.isWhitespace).contains(where: { $0.count > 40 }) {
+        wrapping = " class=\"vc-long-token\""
+      } else if value.count <= 12, value.contains("-"), !value.contains(where: \.isWhitespace) {
+        wrapping = " class=\"vc-short-label\""
+      } else {
+        wrapping = ""
+      }
+      return "<\(tag)\(attribute)\(wrapping)>\(visit(cell))</\(tag)>"
     }.joined()
-    return "<thead><tr>\(cells)</tr></thead>"
-  }
-
-  mutating func visitTableBody(_ tableBody: Table.Body) -> String {
-    let rows = tableBody.children.map { visit($0) }.joined()
-    return "<tbody>\(rows)</tbody>"
-  }
-
-  mutating func visitTableRow(_ tableRow: Table.Row) -> String {
-    let cells = tableRow.children.map { visit($0) }.joined()
     return "<tr>\(cells)</tr>"
-  }
-
-  mutating func visitTableCell(_ tableCell: Table.Cell) -> String {
-    let inner = tableCell.children.map { visit($0) }.joined()
-    return "<td>\(inner)</td>"
   }
 
   // MARK: - Inline
@@ -176,7 +225,7 @@ struct HTMLEmitter: MarkupVisitor {
   }
 
   mutating func visitInlineHTML(_ inlineHTML: InlineHTML) -> String {
-    inlineHTML.rawHTML
+    exportLinks?.rawHTML(inlineHTML.rawHTML) ?? inlineHTML.rawHTML
   }
 
   mutating func visitLink(_ link: Link) -> String {
@@ -184,7 +233,7 @@ struct HTMLEmitter: MarkupVisitor {
     rendersWikilinks = false
     let inner = link.children.map { visit($0) }.joined()
     rendersWikilinks = previousRendersWikilinks
-    let href = link.destination.map(Self.escapeAttribute) ?? ""
+    let href = link.destination.map { Self.escapeAttribute(exportLinks?.reference($0) ?? $0) } ?? ""
     let title = link.title.map { " title=\"\(Self.escapeAttribute($0))\"" } ?? ""
     return "<a href=\"\(href)\"\(title)>\(inner)</a>"
   }
@@ -278,7 +327,10 @@ struct HTMLEmitter: MarkupVisitor {
   /// `SourceLocation` (1-based line, 1-based column) resolves to a byte in O(1).
   /// Built at most once per emitted document, and only when a candidate marker
   /// actually asks — a document with no `[~]` never pays for it.
-  private struct SourceIndex {
+  ///
+  /// `TaskListToggle` resolves a clicked task through the same index, so the
+  /// edit and the render agree on where a line starts.
+  struct SourceIndex {
     private let bytes: [UInt8]
     private let lineStarts: [Int]
 
@@ -309,13 +361,17 @@ struct HTMLEmitter: MarkupVisitor {
       self.lineStarts = lineStarts
     }
 
+    /// The byte offset of `location`, or nil when it names no line of the source.
+    func offset(of location: SourceLocation) -> Int? {
+      guard location.line >= 1, location.line <= lineStarts.count, location.column >= 1
+      else { return nil }
+      return lineStarts[location.line - 1] + location.column - 1
+    }
+
     /// The `count` source bytes starting at `location`, or nil when the location
     /// does not resolve or the source ends before that many bytes are available.
     func bytes(at location: SourceLocation, count: Int) -> ArraySlice<UInt8>? {
-      guard location.line >= 1, location.line <= lineStarts.count, location.column >= 1
-      else { return nil }
-      let offset = lineStarts[location.line - 1] + location.column - 1
-      guard offset + count <= bytes.count else { return nil }
+      guard let offset = offset(of: location), offset + count <= bytes.count else { return nil }
       return bytes[offset..<(offset + count)]
     }
   }

@@ -298,25 +298,22 @@ end exactLauncherCensus
 
 on processForPID(targetPID, expectedBundleID)
   tell application "System Events"
-    repeat with processRef in application processes
-      set observedPID to missing value
-      try
-        set observedPID to unix id of processRef
-      end try
-      if observedPID is targetPID then
-        try
-          set observedBundleID to bundle identifier of processRef
-        on error errorMessage
-          error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
-        end try
-        if observedBundleID is not expectedBundleID then
-          error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
-        end if
-        return processRef
-      end if
-    end repeat
+    -- One filtered query, answered inside System Events. Walking every
+    -- application process cost one Apple Event each (~33 ms): about 9 s per
+    -- call with 279 apps running, which turned bounded AX budgets into timeouts.
+    set matches to (every application process whose unix id is targetPID)
+    if (count of matches) is 0 then return missing value
+    set processRef to item 1 of matches
+    try
+      set observedBundleID to bundle identifier of processRef
+    on error errorMessage
+      error "could not read bundle identifier for pid=" & targetPID & ": " & errorMessage
+    end try
+    if observedBundleID is not expectedBundleID then
+      error "pid=" & targetPID & " belongs to unexpected bundle=" & observedBundleID
+    end if
+    return processRef
   end tell
-  return missing value
 end processForPID
 
 on waitForProcess(targetPID, timeoutSeconds)
@@ -393,22 +390,6 @@ else
 fi
 
 codesign -d --entitlements :- "$APP_PATH" >"$EVIDENCE_DIR/entitlements.plist" 2>/dev/null || true
-# plutil keypaths treat dots as separators, so escape the entitlement key.
-if plutil -extract 'com\.apple\.security\.device\.audio-input' raw \
-  "$EVIDENCE_DIR/entitlements.plist" 2>/dev/null | grep -qx "true"; then
-  row PASS S3-audio-entitlement "com.apple.security.device.audio-input = true"
-else
-  row FAIL S3-audio-entitlement "audio-input entitlement missing or false"
-fi
-
-MIC_PURPOSE="$(plutil -extract NSMicrophoneUsageDescription raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
-SPEECH_PURPOSE="$(plutil -extract NSSpeechRecognitionUsageDescription raw "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
-if [[ -n "$MIC_PURPOSE" && -n "$SPEECH_PURPOSE" ]]; then
-  row PASS S4-purpose-strings "microphone + speech purpose strings present"
-else
-  row FAIL S4-purpose-strings "missing Info.plist usage descriptions (mic:'$MIC_PURPOSE' speech:'$SPEECH_PURPOSE')"
-fi
-
 {
   echo "stamp: $STAMP"
   echo "bundle: $APP_PATH"

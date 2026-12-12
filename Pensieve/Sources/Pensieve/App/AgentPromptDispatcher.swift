@@ -49,10 +49,7 @@ struct AgentDispatchMetadata: Equatable, Sendable {
         ? .acceptedUnconfirmed : .rejected)
   }
 
-  /// The ONE explanation of an accepted-but-unconfirmed launch. The dispatch
-  /// sheet paints it under an orange receipt; the dictation tafla has no such
-  /// chrome and carries the same sentence in its status line. One copy, so
-  /// neither surface can quietly downgrade the uncertainty.
+  /// Text accompanying an accepted receipt while the worker spawn is unconfirmed.
   static let unconfirmedLaunchExplanation =
     "Vibecrafted accepted this run, but Pensieve did not see its worker spawn record "
     + "within the confirmation window. The run may still start or already be running. "
@@ -192,6 +189,18 @@ struct AgentDispatchMetadata: Equatable, Sendable {
   }
 }
 
+struct AgentDispatchOptions: Equatable, Sendable {
+  var model: String? = nil
+  /// nil keeps the workflow default; false selects the working checkout;
+  /// true requests an isolated worktree through the canonical runtime.
+  var worktree: Bool? = nil
+
+  var selectedModel: String? {
+    let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return trimmed.isEmpty ? nil : trimmed
+  }
+}
+
 protocol AgentPromptLaunching: Sendable {
   /// `agents` are the POSITIONAL agent tokens, in CLI order. One token is a
   /// single-agent (or synthesizer-override) run; an empty list launches the
@@ -201,7 +210,8 @@ protocol AgentPromptLaunching: Sendable {
     workflow: String,
     agents: [String],
     payload: AgentDispatchPayload,
-    workingDirectoryURL: URL
+    workingDirectoryURL: URL,
+    options: AgentDispatchOptions
   ) throws -> AgentDispatchMetadata
 }
 
@@ -379,12 +389,14 @@ final class VibecraftedAgentPromptLauncher: AgentPromptLaunching, Sendable {
     workflow: String,
     agents: [String],
     payload: AgentDispatchPayload,
-    workingDirectoryURL: URL
+    workingDirectoryURL: URL,
+    options: AgentDispatchOptions = AgentDispatchOptions()
   ) throws -> AgentDispatchMetadata {
     try mcpClient.dispatch(
       workflow: workflow,
       agents: agents,
       payload: payload,
-      workingDirectoryURL: workingDirectoryURL)
+      workingDirectoryURL: workingDirectoryURL,
+      options: options)
   }
 }

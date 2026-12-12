@@ -29,7 +29,10 @@ final class WorkspaceOpenActivityTests: XCTestCase {
     XCTAssertNil(try store.readWorkspaceScans(for: identity))
   }
 
-  func testOversizedWorkspaceTreeDoesNotCreateAnUnreadablePresentationCache() throws {
+  /// Until 2026-11-19 a tree past the launch budget was not cached at all, so a large workspace
+  /// paid the full validation walk before its sidebar showed anything, on every open. Such a tree
+  /// is now cached for the off-main decode, while the launch-path read still refuses it.
+  func testWorkspaceTreeOverTheLaunchBudgetIsCachedForTheDeferredDecode() throws {
     let folder = try makeTemporaryFolder()
     let support = try makeTemporaryFolder(prefix: "PensieveOversizedCacheWriteTests")
     defer {
@@ -38,6 +41,120 @@ final class WorkspaceOpenActivityTests: XCTestCase {
     }
     let identity = WorkspaceIdentity.make(rootURL: folder, bookmarkData: nil)
     let store = WorkspaceCacheStore(baseDirectory: support)
+    let scans = [WorkspaceScan(documents: [], rootNode: Self.oversizedRoot(at: folder))]
+    try store.writeWorkspaceScans(scans, for: identity)
+
+    let cacheURL = store.workspaceScansURL(for: identity)
+    let byteCount = try XCTUnwrap(
+      try cacheURL.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+    XCTAssertGreaterThan(byteCount, WorkspaceCacheStore.synchronousPresentationCacheBudget)
+    XCTAssertNil(
+      try store.readWorkspaceScans(for: identity),
+      "the launch path must still refuse to decode a cache past its budget")
+    XCTAssertTrue(store.hasDeferredWorkspaceScans(for: identity))
+    let decoded = try XCTUnwrap(try store.readDeferredWorkspaceScans(for: identity))
+    XCTAssertEqual(decoded.first?.rootNode.children?.count, 1_000)
+  }
+
+  /// The synchronous open path encodes on the main actor, so it writes only what the launch path
+  /// can read back synchronously, and it never drops a large cache an off-main writer left.
+  func testLaunchBudgetWriteSkipsALargeTreeAndKeepsTheDeferredCache() throws {
+    let folder = try makeTemporaryFolder()
+    let support = try makeTemporaryFolder(prefix: "PensieveLaunchBudgetWriteTests")
+    defer {
+      try? FileManager.default.removeItem(at: folder)
+      try? FileManager.default.removeItem(at: support)
+    }
+    let identity = WorkspaceIdentity.make(rootURL: folder, bookmarkData: nil)
+    let store = WorkspaceCacheStore(baseDirectory: support)
+    let scans = [WorkspaceScan(documents: [], rootNode: Self.oversizedRoot(at: folder))]
+
+    try store.writeWorkspaceScansWithinLaunchBudget(scans, for: identity)
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: store.workspaceScansURL(for: identity).path))
+
+    try store.writeWorkspaceScans(scans, for: identity)
+    try store.writeWorkspaceScansWithinLaunchBudget(scans, for: identity)
+    XCTAssertTrue(store.hasDeferredWorkspaceScans(for: identity))
+  }
+
+  func testColdStartPublishesALargeCachedWorkspaceBeforeValidationWalkFinishes() async throws {
+    let folder = try makeTemporaryFolder()
+    let support = try makeTemporaryFolder(prefix: "PensieveLargeCachedWorkspaceTests")
+    defer {
+      try? FileManager.default.removeItem(at: folder)
+      try? FileManager.default.removeItem(at: support)
+    }
+    // Enough notes that the presentation cache cannot take the synchronous launch path.
+    let noteCount = 400
+    for index in 0..<noteCount {
+      let name = String(format: "note-%04d-with-a-name-long-enough-to-grow-the-cache.md", index)
+      try "# Note \(index)".write(
+        to: folder.appendingPathComponent(name), atomically: true, encoding: .utf8)
+    }
+
+    let store = WorkspaceCacheStore(baseDirectory: support)
+    let substrate = WorkspaceSubstrate(store: store)
+    let bookmarkStore = try temporaryBookmarkStore()
+    let indexDatabase = IndexDatabase(
+      databaseURL: support.appendingPathComponent("index.db", isDirectory: false))
+
+    let warmState = AppState()
+    let warmManager = FolderManager(
+      metadataStore: temporaryMetadataStore(),
+      indexDatabase: indexDatabase,
+      bookmarkStore: bookmarkStore,
+      workspaceSubstrate: substrate
+    )
+    warmManager.openInBackground(url: folder, into: warmState)
+    await warmManager.waitForPendingWorkspaceBuild()
+    await warmManager.waitForPendingIndexUpdate()
+    let cacheBytes = try XCTUnwrap(Self.presentationCacheByteCount(under: support))
+    XCTAssertGreaterThan(
+      cacheBytes, WorkspaceCacheStore.synchronousPresentationCacheBudget,
+      "the fixture must exercise the deferred decode, not the synchronous restore")
+
+    let scanStarted = DispatchSemaphore(value: 0)
+    let releaseScan = DispatchSemaphore(value: 0)
+    defer { releaseScan.signal() }
+    let coldState = AppState()
+    let coldManager = FolderManager(
+      metadataStore: temporaryMetadataStore(),
+      indexDatabase: indexDatabase,
+      bookmarkStore: bookmarkStore,
+      workspaceBuilder: { roots, exclusions in
+        scanStarted.signal()
+        releaseScan.wait()
+        return WorkspaceScanner.defaultBuilder(roots, exclusions)
+      },
+      workspaceSubstrate: substrate
+    )
+
+    coldManager.openInBackground(url: folder, into: coldState)
+    XCTAssertTrue(
+      coldState.documents.isEmpty,
+      "a cache past the launch budget must not be decoded on the opening thread")
+    XCTAssertEqual(scanStarted.wait(timeout: .now() + 1), .success)
+
+    let deadline = ContinuousClock.now + .seconds(5)
+    while coldState.documents.count < noteCount, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertEqual(
+      coldState.documents.count, noteCount,
+      "a large cached workspace must be usable while the validation walk is still blocked")
+    XCTAssertNil(
+      coldState.workspaceActivity,
+      "stale-while-revalidate must not cover cached content with an opening spinner")
+
+    releaseScan.signal()
+    await coldManager.waitForPendingWorkspaceBuild()
+    XCTAssertEqual(
+      coldState.documents.count, noteCount,
+      "the fresh walk must still publish after the deferred cache")
+  }
+
+  private static func oversizedRoot(at folder: URL) -> WorkspaceNode {
     let children = (0..<1_000).map { index in
       WorkspaceNode(
         id: "\(folder.path)/very-long-document-name-\(index)-for-presentation-cache.md",
@@ -46,12 +163,20 @@ final class WorkspaceOpenActivityTests: XCTestCase {
         url: nil,
         children: nil)
     }
-    let root = WorkspaceNode(
+    return WorkspaceNode(
       id: folder.path, name: "root", kind: .folder, url: folder, children: children)
-    try store.writeWorkspaceScans([WorkspaceScan(documents: [], rootNode: root)], for: identity)
+  }
 
-    XCTAssertFalse(
-      FileManager.default.fileExists(atPath: store.workspaceScansURL(for: identity).path))
+  private static func presentationCacheByteCount(under support: URL) -> Int? {
+    let workspaces = support.appendingPathComponent("Workspaces", isDirectory: true)
+    guard
+      let entries = try? FileManager.default.contentsOfDirectory(
+        at: workspaces, includingPropertiesForKeys: nil)
+    else { return nil }
+    return entries.lazy
+      .map { $0.appendingPathComponent("workspace-tree.plist", isDirectory: false) }
+      .compactMap { try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize }
+      .first
   }
 
   func testColdStartPublishesCachedWorkspaceBeforeValidationWalkFinishes() async throws {

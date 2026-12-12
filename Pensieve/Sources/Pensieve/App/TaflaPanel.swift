@@ -45,8 +45,11 @@ struct TaflaSurfaceBackground: View {
     if reduceTransparency {
       shape.fill(backing)
     } else if #available(macOS 26, *) {
-      backing.opacity(0.35)
-        .glassEffect(.regular.tint(backing.opacity(0.55)), in: shape)
+      // One glass owner, confined to the rounded shape: no skin-colour under-fill and
+      // no decorative tint (tint is reserved for meaning). Legibility comes from the
+      // system's vibrant foreground, never from a thicker veil.
+      shape.fill(.clear)
+        .glassEffect(.regular, in: shape)
     } else {
       shape.fill(.regularMaterial)
         .overlay { shape.fill(backing.opacity(0.35)) }
@@ -55,7 +58,7 @@ struct TaflaSurfaceBackground: View {
 }
 
 /// Shared non-activating floating panel recipe used by Pensieve's Tafla windows
-/// (Dictation, Ask native panel).
+/// (Ask native panel).
 ///
 /// A non-activating panel can still become key for its own controls (pickers,
 /// text inputs, buttons, scroll views) but never steals `isMainWindow` status from

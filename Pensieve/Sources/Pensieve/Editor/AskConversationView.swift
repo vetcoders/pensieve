@@ -1,5 +1,4 @@
 import AppKit
-import CodescribeBridge
 import SwiftUI
 import UniformTypeIdentifiers
 

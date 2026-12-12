@@ -19,17 +19,3 @@ func allowedNativeFixture(window: NSWindow) {
   window.isVisible = false
   _ = message
 }
-
-func allowedDeferredTaflaFixture(service: TranscriptionService) {
-  _ = TranscriptionTaflaPanelController(
-    service: service,
-    panelFactory: {
-      NSPanel(
-        contentRect: .zero,
-        styleMask: [.titled],
-        backing: .buffered,
-        defer: true)
-    },
-    presentPanel: { _ in },
-    dismissPanel: { _ in })
-}

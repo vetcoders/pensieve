@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Foundation
 import GRDB
 import Synchronization
@@ -207,8 +206,8 @@ final class AskHistoryStoreTests: XCTestCase {
     defer { host.invalidate() }
     for path in [selected.path, outside.path] {
       let arguments = try JSONSerialization.data(withJSONObject: ["path": path])
-      XCTAssertThrowsError(
-        try host.execute(
+      await assertAsyncThrows(
+        try await host.execute(
           name: "workspace_read", argumentsJson: String(decoding: arguments, as: UTF8.self)))
     }
   }
@@ -250,8 +249,8 @@ final class AskHistoryStoreTests: XCTestCase {
     defer { host.invalidate() }
     for path in [aliasFile.path, outsideFile.path] {
       let arguments = try JSONSerialization.data(withJSONObject: ["path": path])
-      XCTAssertThrowsError(
-        try host.execute(
+      await assertAsyncThrows(
+        try await host.execute(
           name: "workspace_read", argumentsJson: String(decoding: arguments, as: UTF8.self)))
     }
   }
@@ -336,7 +335,8 @@ final class AskHistoryStoreTests: XCTestCase {
     let thread = store.newThread(context: context)
     let originalBirth = try XCTUnwrap(history.load(id: thread.id)).createdAt
     thread.draft = "Unsent question"
-    thread.appendDictation("Dictated content")
+    thread.restore(
+      turns: [AskTurn(role: .dictation, text: "Dictated content")], draft: thread.draft)
     XCTAssertTrue(store.flushHistory())
 
     let reopened = AskThreadStore(makeAgent: makeAgent, history: history)
@@ -413,10 +413,10 @@ final class AskHistoryStoreTests: XCTestCase {
 /// The persistence path must remain inert even if a future regression eagerly asks for an agent.
 private final class HistoryTestAgent: AskAgentStreaming, Sendable {
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost,
-    provider: CsDocumentProvider?, listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting,
+    provider: AskProviderConfiguration?, listener: AskAgentListening
   ) async throws -> String {
-    throw CsError.Agent(msg: "Persistence tests do not submit requests.")
+    throw AskAgentError.failure(msg: "Persistence tests do not submit requests.")
   }
 
   func cancelTurn(threadId: String) -> Bool { false }

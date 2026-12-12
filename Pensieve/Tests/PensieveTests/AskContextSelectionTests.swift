@@ -15,7 +15,8 @@ final class AskContextSelectionTests: XCTestCase {
     let panel = AskPanelController(threads: store)
     let captured = panel.ensureThread(context: AskContextSelection.current(in: state))
     captured.draft = "Keep this question"
-    captured.appendDictation("Keep this transcript")
+    captured.restore(
+      turns: [AskTurn(role: .dictation, text: "Keep this transcript")], draft: captured.draft)
 
     state.documentSession = DocumentSession(document: second, text: "second")
     let same = panel.ensureThread(context: AskContextSelection.current(in: state))
@@ -42,8 +43,18 @@ final class AskContextSelectionTests: XCTestCase {
     XCTAssertTrue(context.files.isEmpty)
     state.documentSession = .untitled()
     let draft = AskContextSelection.current(in: state)
-    XCTAssertTrue(draft.roots.isEmpty)
+    XCTAssertEqual(
+      draft.roots, Set(roots),
+      "a thread born over a draft still sees the mounted workspace")
     XCTAssertEqual(draft.draftID, state.documentSession.askThreadID)
+    let adHoc = DocumentRef(id: URL(fileURLWithPath: "/elsewhere/note.md"), isAdHoc: true)
+    state.openFiles = [adHoc]
+    XCTAssertEqual(
+      AskContextSelection.current(in: state).files.map(\.url), [adHoc.url],
+      "a thread born in a workspace still sees the files open beside it")
+    XCTAssertTrue(
+      AskContextSelection.document(in: state).roots.isEmpty,
+      "the explicit current-file scope stays narrow")
     state.documentSession = .untitled()
     XCTAssertNotEqual(draft.draftID, AskContextSelection.current(in: state).draftID)
   }
@@ -57,7 +68,8 @@ final class AskContextSelectionTests: XCTestCase {
     let firstPanel = AskPanelController(defaults: defaults, threads: firstStore)
     let first = firstPanel.ensureThread(context: .empty)
     first.draft = "Saved first question"
-    first.appendDictation("Saved first transcript")
+    first.restore(
+      turns: [AskTurn(role: .dictation, text: "Saved first transcript")], draft: first.draft)
     XCTAssertTrue(firstStore.flushHistory())
 
     let reopenedStore = AskThreadStore(history: try AskHistoryStore(databaseURL: url))

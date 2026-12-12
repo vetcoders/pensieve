@@ -11,7 +11,7 @@ import XCTest
 /// 1450pt, and this suite exists to keep fixed:
 ///
 ///   * A toggle family is bridged into one `NSSegmentedControl` with no menu
-///     form at all, so scroll sync, auto reload, dictation and AI autocomplete
+///     form at all, so scroll sync, auto reload and AI autocomplete
 ///     simply ceased to exist once their families clipped.
 ///   * Where exactly one subitem DID carry a form, SwiftUI wrapped it in a
 ///     submenu of the same name, so "Reload Preview" and "Rewrite with AI" each
@@ -64,7 +64,7 @@ final class EditorToolbarOverflowTests: XCTestCase {
       "a 900pt window has to clip something, or this test is not testing the overflow at all")
 
     let titles = Self.overflowTitles(in: rig)
-    for wanted in ["Auto Reload Preview", "Scroll Sync", "Dictation", "AI Autocomplete"] {
+    for wanted in ["Auto Reload Preview", "Scroll Sync", "AI Autocomplete"] {
       XCTAssertTrue(
         titles.contains(wanted),
         "'\(wanted)' is a toggle chip inside a ControlGroup: once its family clips there is no "
@@ -460,7 +460,7 @@ final class EditorToolbarOverflowTests: XCTestCase {
     XCTAssertFalse(titles.isEmpty, "the » menu opens on an empty list")
     XCTAssertTrue(
       titles.contains("Assistants"),
-      "the assistants family — dictation, AI autocomplete, rewrite — is not in the » menu at all, "
+      "the assistants family — AI autocomplete and rewrite — is not in the » menu at all, "
         + "got \(titles)")
     XCTAssertTrue(
       titles.contains("Preview Runtime"),

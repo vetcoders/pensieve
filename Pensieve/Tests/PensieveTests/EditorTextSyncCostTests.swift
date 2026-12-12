@@ -141,7 +141,7 @@ final class EditorTextSyncCostTests: XCTestCase {
   }
 
   /// Control: a real change from outside the view — reload from disk, restore,
-  /// dictation — still has to land in the buffer.
+  /// a programmatic insertion — still has to land in the buffer.
   func testExternalTextChangeStillReachesTheBuffer() {
     let surface = MarkdownEditorSurface(text: document(), fontSize: 14)
     let replacement = "a completely different document\n"

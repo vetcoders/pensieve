@@ -1,4 +1,3 @@
-import CodescribeBridge
 import Synchronization
 import XCTest
 
@@ -11,7 +10,8 @@ final class AskThreadTests: XCTestCase {
     let id = UUID()
     let file = DocumentRef(id: URL(fileURLWithPath: "/tmp/ask-first.md"))
     let first = store.thread(for: id, context: AskContext(files: [file]))
-    first.appendDictation("keep this conversation")
+    first.restore(
+      turns: [AskTurn(role: .dictation, text: "keep this conversation")], draft: first.draft)
     let same = store.thread(for: id, context: .empty)
     XCTAssertTrue(first === same)
     XCTAssertEqual(same.context, AskContext(files: [file]))
@@ -98,18 +98,6 @@ final class AskThreadTests: XCTestCase {
       "Ask send is a visible turn, not a one-line alert")
   }
 
-  func testDictationAppendsAnUtteranceWithoutSending() {
-    let agent = RecordingAskAgent()
-    let thread = AskThread(id: UUID(), makeAgent: { agent })
-    thread.appendDictation("  spoken note  ")
-    thread.appendDictation("")
-
-    XCTAssertEqual(thread.turns.map(\.role), [.dictation])
-    XCTAssertEqual(thread.turns.map(\.text), ["spoken note"])
-    XCTAssertEqual(thread.phase, .idle)
-    XCTAssertTrue(agent.texts.isEmpty)
-  }
-
   func testLargeDocumentUsesOneAgentTurn() async throws {
     let agent = RecordingAskAgent()
     let thread = AskThread(id: UUID(), makeAgent: { agent })
@@ -145,7 +133,7 @@ final class AskThreadTests: XCTestCase {
     let store = AskThreadStore(makeAgent: { RecordingAskAgent() })
     let id = UUID()
     let first = store.thread(for: id)
-    first.appendDictation("keep me")
+    first.restore(turns: [AskTurn(role: .dictation, text: "keep me")], draft: first.draft)
     let second = store.thread(for: id)
 
     XCTAssertTrue(first === second)
@@ -204,8 +192,8 @@ private final class RecordingAskAgent: AskAgentStreaming, @unchecked Sendable {
   ) -> Bool { false }
 
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost, provider: CsDocumentProvider?,
-    listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting, provider: AskProviderConfiguration?,
+    listener: AskAgentListening
   ) async throws
     -> String
   {
@@ -213,7 +201,7 @@ private final class RecordingAskAgent: AskAgentStreaming, @unchecked Sendable {
       $0.texts.append(text)
       $0.threadIDs.append(threadId)
     }
-    let read = try workspace.execute(
+    let read = try await workspace.execute(
       name: "document_read", argumentsJson: "{\"offset\":0,\"limit\":8000}")
     state.withLock { $0.documentReads.append(read) }
     listener.onTextDelta(delta: "Hel")
@@ -226,7 +214,7 @@ private final class RecordingAskAgent: AskAgentStreaming, @unchecked Sendable {
 
 private final class SuspendedAskAgent: AskAgentStreaming, Sendable {
   private struct State: Sendable {
-    var listener: CsAgentListener?
+    var listener: AskAgentListening?
     var completion: CheckedContinuation<String, Never>?
     var cancelledThread: String?
   }
@@ -234,8 +222,8 @@ private final class SuspendedAskAgent: AskAgentStreaming, Sendable {
   var started: Bool { state.withLock { $0.completion != nil } }
   var cancelledThread: String? { state.withLock { $0.cancelledThread } }
   func streamWorkspace(
-    text: String, threadId: String, workspace: CsDocumentToolHost, provider: CsDocumentProvider?,
-    listener: CsAgentListener
+    text: String, threadId: String, workspace: AskToolHosting, provider: AskProviderConfiguration?,
+    listener: AskAgentListening
   ) async throws -> String {
     await withCheckedContinuation { completion in
       state.withLock {

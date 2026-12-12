@@ -73,8 +73,8 @@ final class SyntaxHighlighterTests: XCTestCase {
     XCTAssertEqual(color(storage, at: at), NSColor.labelColor)
     let f = font(storage, at: at)
     XCTAssertNotNil(f)
-    // Level-1 heading: baseFontSize + (7-1)*2 = 14 + 12 = 26, bold system font.
-    XCTAssertEqual(f?.pointSize, fontSize + CGFloat((7 - 1) * 2))
+    // Level-1 heading keeps the body size (no enlarged H1 since 2026-11-20); bold face.
+    XCTAssertEqual(f?.pointSize, fontSize)
     XCTAssertTrue(
       f.map { NSFontManager.shared.traits(of: $0).contains(.boldFontMask) } ?? false,
       "heading font should carry the bold trait")
@@ -118,11 +118,9 @@ final class SyntaxHighlighterTests: XCTestCase {
         XCTAssertNotEqual(
           painted?.familyName, systemFamily,
           "\(skin.rawValue) h\(level): heading fell back to the proportional system face")
-        // Control leg: switching family must not cost the level's own size or
-        // weight — the hierarchy the headings exist to express.
-        XCTAssertEqual(
-          painted?.pointSize, fontSize + CGFloat((7 - level) * 2),
-          "\(skin.rawValue) h\(level)")
+        // Control leg: switching family must not cost the body size or the bold
+        // weight that marks a heading in the source.
+        XCTAssertEqual(painted?.pointSize, fontSize, "\(skin.rawValue) h\(level)")
         XCTAssertTrue(
           painted.map { NSFontManager.shared.traits(of: $0).contains(.boldFontMask) } ?? false,
           "\(skin.rawValue) h\(level): heading lost its bold trait")
@@ -130,11 +128,16 @@ final class SyntaxHighlighterTests: XCTestCase {
     }
   }
 
-  func testHeadingLevelControlsSize() {
-    let md = "### Sub\n"
-    let storage = highlighted(md)
-    let at = index(of: "Sub", in: md)
-    XCTAssertEqual(font(storage, at: at)?.pointSize, fontSize + CGFloat((7 - 3) * 2))
+  /// Headings are marked by weight and the heading colour, not by size: enlarged h1…h6 made
+  /// project notes hard to read in the editor (decyzja Macieja, 2026-11-20 — colouring kept,
+  /// GitHub-style). The preview still renders the heading hierarchy.
+  func testHeadingsKeepTheBodySizeAtEveryLevel() {
+    for level in 1...6 {
+      let md = String(repeating: "#", count: level) + " Title\n"
+      let storage = highlighted(md)
+      let at = index(of: "Title", in: md)
+      XCTAssertEqual(font(storage, at: at)?.pointSize, fontSize, "h\(level)")
+    }
   }
 
   // MARK: - Bold
