@@ -37,11 +37,12 @@ final class TaflaPanelThemeBinding {
 
 struct TaflaSurfaceBackground: View {
   let theme: PensieveTheme
+  var cornerRadius: CGFloat = 14
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   var body: some View {
     let backing = Color(nsColor: theme.tokens.source.nsColor)
-    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
     if reduceTransparency {
       shape.fill(backing)
     } else if #available(macOS 26, *) {

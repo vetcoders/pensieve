@@ -831,6 +831,22 @@ enum WindowChromeRecipe {
       .reduce(0) { $0 + max(0, $1.view.frame.height) }
   }
 
+  /// Sidebar top inset needed to clear any full-width chrome below the toolbar.
+  ///
+  /// On pre-macOS-26 layouts a native tab bar spans the full window width across
+  /// the sidebar column, so the sidebar must skip `belowToolbarChromeHeight`.
+  /// On macOS 26+ (linked against the Tahoe SDK) `NavigationSplitView` renders a
+  /// full-height floating sidebar capsule and AppKit scopes the native tab bar to
+  /// the detail column only, so adding `belowToolbarChromeHeight` to the sidebar
+  /// creates a dead 36 pt gap under the traffic lights.
+  static func sidebarBelowToolbarInset(
+    in window: NSWindow?,
+    floatingSidebarClearsTabBar: Bool = webContentInsetsOwnedByOS
+  ) -> CGFloat {
+    guard !floatingSidebarClearsTabBar else { return 0 }
+    return belowToolbarChromeHeight(in: window)
+  }
+
   static func contentLayoutRect(in view: NSView) -> NSRect? {
     guard let window = view.window else { return nil }
     return view.convert(window.contentLayoutRect, from: nil)
@@ -1129,7 +1145,7 @@ struct SidebarChromeInsetSink: NSViewRepresentable {
     }
 
     func report() {
-      let height = WindowChromeRecipe.belowToolbarChromeHeight(in: window)
+      let height = WindowChromeRecipe.sidebarBelowToolbarInset(in: window)
       guard reported != height else { return }
       reported = height
       onChange(height)

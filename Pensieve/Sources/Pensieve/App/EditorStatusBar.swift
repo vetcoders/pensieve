@@ -91,7 +91,8 @@ struct EditorStatusBar: View {
     }
     .font(.system(size: 10.5))
     .lineLimit(1)
-    .padding(.horizontal, 12)
+    .padding(.leading, 18)
+    .padding(.trailing, 20)
     .frame(height: 26)
     .frame(maxWidth: .infinity)
     .background(.bar)

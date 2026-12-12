@@ -191,6 +191,16 @@ final class Pensieve070RegressionTests: XCTestCase {
     tabAccessory.view = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 36))
     sceneWindow.addTitlebarAccessoryViewController(tabAccessory)
     XCTAssertEqual(WindowChromeRecipe.belowToolbarChromeHeight(in: sceneWindow), 36)
+    XCTAssertEqual(
+      WindowChromeRecipe.sidebarBelowToolbarInset(
+        in: sceneWindow, floatingSidebarClearsTabBar: true),
+      0,
+      "Tahoe floating sidebar capsule must not add a 36 pt gap under the traffic lights")
+    XCTAssertEqual(
+      WindowChromeRecipe.sidebarBelowToolbarInset(
+        in: sceneWindow, floatingSidebarClearsTabBar: false),
+      36,
+      "Pre-26 full-width tab bar still clears the sidebar header")
   }
 
   func testToggleSidebarFlipsWindowSidebarVisibilityState() {
