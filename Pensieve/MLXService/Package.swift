@@ -8,7 +8,7 @@ let package = Package(
     .package(path: "../Sources/MLXContract"),
     .package(
       url: "https://github.com/LibraxisAI/mlx-swift-lm.git",
-      revision: "7aafb0adab60749d08f870d3501057fd2673059a"),
+      revision: "b6b7bc15ceff824aa8cc158a87274a90364219ec"),
   ],
   targets: [
     .executableTarget(

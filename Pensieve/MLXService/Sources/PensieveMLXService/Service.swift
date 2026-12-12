@@ -1,4 +1,5 @@
 import Foundation
+import MLXServiceContract
 import MLXServiceRuntime
 import PensieveMLXContract
 import Synchronization
@@ -98,7 +99,7 @@ actor ServiceScheduler {
         job.peer.finish()
       } catch is CancellationError {
         job.peer.finish(.interrupted)
-      } catch let error as RuntimeMLXServiceError {
+      } catch let error as MLXServiceContract.MLXServiceError {
         job.peer.finish(Self.bridgeError(error))
       } catch {
         Logger(subsystem: "io.vetcoders.pensieve.mlx", category: "inference")
@@ -112,19 +113,19 @@ actor ServiceScheduler {
   }
 
   private static func bridgeRequest(_ request: PensieveMLXContract.MLXRequest)
-    -> RuntimeMLXRequest
+    -> MLXServiceContract.MLXRequest
   {
-    let residency: RuntimeMLXResidency =
+    let residency: MLXServiceContract.MLXResidency =
       switch request.residencyHint {
       case .keepWarm: .keepWarm
       case .evictAfter: .evictAfter
       }
-    let operation: RuntimeMLXOperation =
+    let operation: MLXServiceContract.MLXOperation =
       switch request.operation {
       case .transcribe(let pcm, let language, let hotwords):
         .transcribe(
           pcm16kMono: pcm,
-          language: RuntimeMLXLanguage(rawValue: language.rawValue),
+          language: MLXServiceContract.MLXLanguage(rawValue: language.rawValue),
           hotwords: hotwords)
       case .generate(let prompt, let images, let maxTokens, let jsonSchema):
         .generate(prompt: prompt, images: images, maxTokens: maxTokens, jsonSchema: jsonSchema)
@@ -137,11 +138,11 @@ actor ServiceScheduler {
       case .ping:
         .ping
       }
-    return RuntimeMLXRequest(
+    return MLXServiceContract.MLXRequest(
       operation: operation, model: request.model, residencyHint: residency)
   }
 
-  private static func bridgeEvent(_ event: RuntimeMLXEvent)
+  private static func bridgeEvent(_ event: MLXServiceContract.MLXEvent)
     -> PensieveMLXContract.MLXEvent?
   {
     switch event {
@@ -172,7 +173,7 @@ actor ServiceScheduler {
     }
   }
 
-  private static func bridgeError(_ error: RuntimeMLXServiceError)
+  private static func bridgeError(_ error: MLXServiceContract.MLXServiceError)
     -> PensieveMLXContract.MLXServiceError
   {
     switch error {

@@ -1,5 +1,5 @@
 {
-  "originHash" : "adbcdca5f48ca9980427a5b0dd480cd052a7faf0bc30b6217bff03e8ab15b187",
+  "originHash" : "19929a9970f9076433c463c1b4ef422cdcc5c821eac19ef00a643e3eef2ca8b7",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -49,7 +49,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/LibraxisAI/mlx-swift-lm.git",
       "state" : {
-        "revision" : "7aafb0adab60749d08f870d3501057fd2673059a"
+        "revision" : "b6b7bc15ceff824aa8cc158a87274a90364219ec"
       }
     },
     {
