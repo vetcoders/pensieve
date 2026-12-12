@@ -474,33 +474,39 @@ struct DocumentEmptyStateView: View {
     // that ignored the theme (parchment: cream titlebar, grey body) and stayed
     // put on a skin switch.
     let palette = EmptyStatePalette(theme: themeManager.skin)
-    VStack(spacing: 26) {
-      EmptyStateWordmark(size: 40, palette: palette)
+    GeometryReader { proxy in
+      ScrollView(.vertical) {
+        VStack(spacing: 26) {
+          EmptyStateWordmark(size: 40, palette: palette)
 
-      EmptyStateShortcuts(palette: palette)
+          EmptyStateShortcuts(palette: palette)
 
-      EmptyStateRecents(store: controller.recentDocuments)
+          EmptyStateRecents(store: controller.recentDocuments)
 
-      Text(BuildIdentity.current.conciseLabel)
-        .font(.caption)
-        .foregroundStyle(.tertiary)
-        .accessibilityIdentifier("pensieve.emptyState.buildIdentity")
+          Text(BuildIdentity.current.conciseLabel)
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+            .accessibilityIdentifier("pensieve.emptyState.buildIdentity")
 
-      RecoveredDraftsSection(palette: palette)
+          RecoveredDraftsSection(palette: palette)
+        }
+        // The hierarchical levels the shared chrome asks for (`.secondary` labels,
+        // the `.tertiary` build line) resolve against these, so every glyph on the
+        // pane comes from the skin instead of the system label colours — which, on a
+        // skin whose surface disagrees with its pinned appearance, land unreadable.
+        .foregroundStyle(
+          Color(palette.primaryText),
+          Color(palette.secondaryText),
+          Color(palette.tertiaryText)
+        )
+        .padding(.horizontal, 32)
+        .padding(.vertical, 28)
+        .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+      }
+      .scrollIndicators(.automatic)
     }
-    // The hierarchical levels the shared chrome asks for (`.secondary` labels,
-    // the `.tertiary` build line) resolve against these, so every glyph on the
-    // pane comes from the skin instead of the system label colours — which, on a
-    // skin whose surface disagrees with its pinned appearance, land unreadable.
-    .foregroundStyle(
-      Color(palette.primaryText),
-      Color(palette.secondaryText),
-      Color(palette.tertiaryText)
-    )
-    .padding(32)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Color(palette.background).ignoresSafeArea(.container, edges: .top))
-    .ignoresSafeArea(.container, edges: .top)
     // The launcher is the only place a crash draft can be reached, so it reads
     // the recovery directory every time it comes back on screen — including
     // after a Close, which is exactly when a draft may have just been retired.
