@@ -123,6 +123,39 @@ enum TableNormalizer {
     text.split(whereSeparator: isMarkdownLineEnding).contains { looksLikeTableRow(String($0)) }
   }
 
+  static func containsMarkdownTable(_ text: String) -> Bool {
+    var probe = ProtectedTableLines()
+    probe.visit(Document(parsing: text))
+    return !probe.tables.isEmpty
+  }
+
+  static func isProtectedPasteContext(prefix: Substring, suffix: Substring) -> Bool {
+    let probeText = "pensieve_paste_probe"
+    let context = String(prefix) + probeText + String(suffix)
+    var protected = ProtectedTableLines()
+    protected.visit(Document(parsing: context))
+    let probeLine = prefix.reduce(1) { isMarkdownLineEnding($1) ? $0 + 1 : $0 }
+    return protected.code.contains(probeLine) || protected.tables.contains(probeLine)
+  }
+
+  static func markdownTable(fromHTML html: String, asciiSafe: Bool = false) -> String? {
+    guard html.range(of: "<table", options: .caseInsensitive) != nil else { return nil }
+    guard let parsed = HTMLTableParser.parse(html) else { return nil }
+    return renderMarkdownTable(
+      rows: parsed.rows,
+      alignments: parsed.alignments,
+      asciiSafe: asciiSafe
+    )
+  }
+
+  static func markdownTable(fromTSV tsv: String, asciiSafe: Bool = false) -> String? {
+    guard tsv.contains("\t") else { return nil }
+    guard !containsTableSmell(tsv), !containsMarkdownTable(tsv) else { return nil }
+    guard !containsFenceLine(tsv) else { return nil }
+    guard let rows = parseTSVRows(tsv) else { return nil }
+    return renderMarkdownTable(rows: rows, alignments: [], asciiSafe: asciiSafe)
+  }
+
   private static func stripANSI(_ string: String) -> String {
     let range = NSRange(location: 0, length: (string as NSString).length)
     return ansiRegex.stringByReplacingMatches(
@@ -247,15 +280,1121 @@ enum TableNormalizer {
       data.allSatisfy({ $0.count == commonWidth })
     else { return nil }
 
-    var markdown: [String] = []
-    markdown.append("| " + data[0].joined(separator: " | ") + " |")
-    markdown.append("|" + Array(repeating: "---", count: commonWidth).joined(separator: "|") + "|")
-    markdown.append(
-      contentsOf: data.dropFirst().map { row in
-        "| " + row.joined(separator: " | ") + " |"
-      }
-    )
-    return markdown.joined(separator: "\n")
+    return renderMarkdownTable(rows: data, alignments: [], asciiSafe: false)
   }
 
+  private enum ColumnAlignment {
+    case none
+    case left
+    case center
+    case right
+
+    var delimiter: String {
+      switch self {
+      case .none: return "---"
+      case .left: return ":---"
+      case .center: return ":---:"
+      case .right: return "---:"
+      }
+    }
+  }
+
+  private static func renderMarkdownTable(
+    rows: [[String]],
+    alignments: [ColumnAlignment],
+    asciiSafe: Bool
+  ) -> String? {
+    guard let header = rows.first, !header.isEmpty else { return nil }
+    let columnCount = rows.map(\.count).max() ?? 0
+    guard columnCount >= 1 else { return nil }
+
+    let paddedRows = rows.map { row -> [String] in
+      if row.count >= columnCount {
+        return Array(row.prefix(columnCount))
+      }
+      return row + Array(repeating: "", count: columnCount - row.count)
+    }
+
+    let delimiters = (0..<columnCount).map { column -> String in
+      if column < alignments.count {
+        return alignments[column].delimiter
+      }
+      return ColumnAlignment.none.delimiter
+    }
+
+    var markdown: [String] = []
+    markdown.append("| " + paddedRows[0].joined(separator: " | ") + " |")
+    markdown.append("|" + delimiters.joined(separator: "|") + "|")
+    for row in paddedRows.dropFirst() {
+      markdown.append("| " + row.joined(separator: " | ") + " |")
+    }
+    let rendered = markdown.joined(separator: "\n")
+    return asciiSafe ? makeASCIISafe(rendered) : rendered
+  }
+
+  private static func escapeUnescapedPipes(_ text: String) -> String {
+    var result = ""
+    result.reserveCapacity(text.count)
+    var consecutiveBackslashes = 0
+    for character in text {
+      if character == "\\" {
+        result.append(character)
+        consecutiveBackslashes += 1
+      } else if character == "|" {
+        if consecutiveBackslashes.isMultiple(of: 2) {
+          result.append("\\|")
+        } else {
+          result.append("|")
+        }
+        consecutiveBackslashes = 0
+      } else {
+        result.append(character)
+        consecutiveBackslashes = 0
+      }
+    }
+    return result
+  }
+
+  private static func containsFenceLine(_ text: String) -> Bool {
+    let normalized =
+      text
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
+    return normalized.split(separator: "\n", omittingEmptySubsequences: false).contains { line in
+      let trimmed = line.trimmingCharacters(in: .whitespaces)
+      return trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")
+    }
+  }
+
+  private static func formatCellLines(_ raw: String) -> String {
+    let normalized =
+      raw
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
+    let lines =
+      normalized
+      .split(separator: "\n", omittingEmptySubsequences: false)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
+      .map(escapeUnescapedPipes)
+    return lines.joined(separator: "<br>")
+  }
+
+  private static func parseTSVRows(_ raw: String) -> [[String]]? {
+    let normalized =
+      raw
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
+
+    var records: [[String]] = []
+    var currentRow: [String] = []
+    var currentField = ""
+    var atFieldStart = true
+    var inQuotes = false
+    var afterClosingQuote = false
+
+    var index = normalized.startIndex
+    while index < normalized.endIndex {
+      let ch = normalized[index]
+      if inQuotes {
+        if ch == "\"" {
+          let next = normalized.index(after: index)
+          if next < normalized.endIndex && normalized[next] == "\"" {
+            currentField.append("\"")
+            index = normalized.index(after: next)
+            continue
+          }
+          inQuotes = false
+          afterClosingQuote = true
+          index = next
+          continue
+        }
+        currentField.append(ch)
+        index = normalized.index(after: index)
+      } else {
+        if atFieldStart && ch == "\"" {
+          inQuotes = true
+          atFieldStart = false
+          index = normalized.index(after: index)
+        } else if ch == "\t" {
+          currentRow.append(currentField)
+          currentField = ""
+          atFieldStart = true
+          afterClosingQuote = false
+          index = normalized.index(after: index)
+        } else if ch == "\n" {
+          currentRow.append(currentField)
+          records.append(currentRow)
+          currentRow = []
+          currentField = ""
+          atFieldStart = true
+          afterClosingQuote = false
+          index = normalized.index(after: index)
+        } else {
+          if afterClosingQuote {
+            guard ch == " " else { return nil }
+          } else {
+            currentField.append(ch)
+            atFieldStart = false
+          }
+          index = normalized.index(after: index)
+        }
+      }
+    }
+
+    if inQuotes {
+      return nil
+    }
+    if !currentRow.isEmpty || !currentField.isEmpty {
+      currentRow.append(currentField)
+      records.append(currentRow)
+    }
+
+    while let first = records.first,
+      first.count == 1 && first[0].trimmingCharacters(in: .whitespaces).isEmpty
+    {
+      records.removeFirst()
+    }
+    while let last = records.last,
+      last.count == 1 && last[0].trimmingCharacters(in: .whitespaces).isEmpty
+    {
+      records.removeLast()
+    }
+
+    guard records.count >= 2 else { return nil }
+    guard records.allSatisfy({ $0.count >= 2 }) else { return nil }
+
+    let rows = records.map { row in
+      row.map(formatCellLines)
+    }
+
+    // Reject tab-indented source code / Makefile recipes where every row starts
+    // with an empty first column or most rows only have leading tabs before code.
+    if rows.allSatisfy({ $0.first?.isEmpty == true }) {
+      return nil
+    }
+    let indentedCodeLikeCount = rows.reduce(0) { count, row in
+      let isIndentedSingleValue =
+        row.first?.isEmpty == true && row.filter({ !$0.isEmpty }).count <= 1
+      return count + (isIndentedSingleValue ? 1 : 0)
+    }
+    if indentedCodeLikeCount * 2 >= rows.count {
+      return nil
+    }
+
+    let hasAnyContent = rows.contains { row in row.contains { !$0.isEmpty } }
+    guard hasAnyContent else { return nil }
+
+    let maxColumns = rows.map(\.count).max() ?? 0
+    guard maxColumns >= 2 else { return nil }
+
+    if rows.count == 2 {
+      guard abs(rows[0].count - rows[1].count) <= 1 else { return nil }
+    } else {
+      var widthCounts: [Int: Int] = [:]
+      for row in rows {
+        widthCounts[row.count, default: 0] += 1
+      }
+      let modeCount = widthCounts.values.max() ?? 0
+      guard modeCount * 2 > rows.count else { return nil }
+    }
+
+    return rows.map { row in
+      if row.count >= maxColumns { return row }
+      return row + Array(repeating: "", count: maxColumns - row.count)
+    }
+  }
+
+  private struct ParsedHTMLTable {
+    let rows: [[String]]
+    let alignments: [ColumnAlignment]
+  }
+
+  private enum HTMLTableParser {
+    private enum Token {
+      case openTag(name: String, attributes: [String: String], selfClosing: Bool)
+      case closeTag(name: String)
+      case text(String)
+    }
+
+    private enum InlineKind {
+      case bold
+      case italic
+      case code
+      case strike
+      case link(href: String)
+    }
+
+    private struct InlineFrame {
+      let kind: InlineKind?
+      var content: String = ""
+    }
+
+    private enum TableSection {
+      case head
+      case body
+      case foot
+    }
+
+    private static let maxColspan = 64
+    private static let skippedSubtreeTags: Set<String> = [
+      "style", "script", "noscript", "title", "head", "colgroup",
+    ]
+    private static let rawTextTags: Set<String> = ["style", "script"]
+    private static let voidTags: Set<String> = [
+      "area", "base", "br", "col", "embed", "hr", "img", "input",
+      "link", "meta", "param", "source", "track", "wbr",
+    ]
+    private static let cellBlockTags: Set<String> = [
+      "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+      "blockquote", "pre", "ul", "ol",
+    ]
+
+    private static let namedEntities: [String: String] = [
+      "amp": "&",
+      "lt": "<",
+      "gt": ">",
+      "quot": "\"",
+      "apos": "'",
+      "nbsp": " ",
+      "ndash": "\u{2013}",
+      "mdash": "\u{2014}",
+      "hellip": "\u{2026}",
+      "lsquo": "\u{2018}",
+      "rsquo": "\u{2019}",
+      "ldquo": "\u{201C}",
+      "rdquo": "\u{201D}",
+      "bull": "\u{2022}",
+      "middot": "\u{00B7}",
+      "times": "\u{00D7}",
+      "divide": "\u{00F7}",
+      "plusmn": "\u{00B1}",
+      "copy": "\u{00A9}",
+      "reg": "\u{00AE}",
+      "trade": "\u{2122}",
+      "larr": "\u{2190}",
+      "rarr": "\u{2192}",
+      "uarr": "\u{2191}",
+      "darr": "\u{2193}",
+      "le": "\u{2264}",
+      "ge": "\u{2265}",
+      "ne": "\u{2260}",
+      "euro": "\u{20AC}",
+      "pound": "\u{00A3}",
+      "yen": "\u{00A5}",
+      "sect": "\u{00A7}",
+      "deg": "\u{00B0}",
+    ]
+
+    static func parse(_ html: String) -> ParsedHTMLTable? {
+      let normalized =
+        html
+        .replacingOccurrences(of: "\r\n", with: "\n")
+        .replacingOccurrences(of: "\r", with: "\n")
+      let tokens = tokenize(normalized)
+
+      var skipStack: [String] = []
+      var tableDepth = 0
+      var topLevelTableCount = 0
+      var hasProseOutsideTable = false
+
+      var section: TableSection = .body
+      var headRows: [[String]] = []
+      var bodyRows: [[String]] = []
+      var footRows: [[String]] = []
+      var alignments: [ColumnAlignment] = []
+      var sourceCellCount = 0
+
+      var inRow = false
+      var currentRowCells: [String] = []
+      var currentColumnIndex = 0
+
+      var inCell = false
+      var currentCellColspan = 1
+      var inlineFrames: [InlineFrame] = []
+      var preDepth = 0
+
+      func appendToActiveFrame(_ text: String) {
+        guard !text.isEmpty, !inlineFrames.isEmpty else { return }
+        let lastIndex = inlineFrames.count - 1
+        if text.hasPrefix(" "), inlineFrames[lastIndex].content.hasSuffix(" "), preDepth == 0 {
+          inlineFrames[lastIndex].content.append(contentsOf: text.dropFirst())
+        } else {
+          inlineFrames[lastIndex].content.append(text)
+        }
+      }
+
+      func appendSoftBreakToActiveFrame() {
+        guard !inlineFrames.isEmpty else { return }
+        let lastIndex = inlineFrames.count - 1
+        let current = inlineFrames[lastIndex].content
+        guard !current.isEmpty, !current.hasSuffix("\n") else { return }
+        inlineFrames[lastIndex].content.append("\n")
+      }
+
+      func collapseInlineFrame(_ frame: InlineFrame) -> String {
+        guard let kind = frame.kind else { return frame.content }
+        return wrapInlineContent(frame.content, kind: kind)
+      }
+
+      func flushCell() {
+        guard inCell else { return }
+        while inlineFrames.count > 1 {
+          let popped = inlineFrames.removeLast()
+          let rendered = collapseInlineFrame(popped)
+          appendToActiveFrame(rendered)
+        }
+        let rawCell = inlineFrames.first?.content ?? ""
+        let formattedCell = TableNormalizer.formatCellLines(rawCell)
+        currentRowCells.append(formattedCell)
+        if currentCellColspan > 1 {
+          currentRowCells.append(contentsOf: Array(repeating: "", count: currentCellColspan - 1))
+        }
+        currentColumnIndex += currentCellColspan
+        inCell = false
+        currentCellColspan = 1
+        inlineFrames.removeAll(keepingCapacity: true)
+        preDepth = 0
+      }
+
+      func flushRow() {
+        flushCell()
+        guard inRow else { return }
+        if !currentRowCells.isEmpty {
+          switch section {
+          case .head: headRows.append(currentRowCells)
+          case .body: bodyRows.append(currentRowCells)
+          case .foot: footRows.append(currentRowCells)
+          }
+        }
+        currentRowCells.removeAll(keepingCapacity: true)
+        currentColumnIndex = 0
+        inRow = false
+      }
+
+      func recordAlignment(_ alignment: ColumnAlignment, at column: Int) {
+        guard alignment != .none else { return }
+        if column >= alignments.count {
+          alignments.append(
+            contentsOf: Array(repeating: ColumnAlignment.none, count: column - alignments.count + 1)
+          )
+        }
+        if alignments[column] == .none {
+          alignments[column] = alignment
+        }
+      }
+
+      for token in tokens {
+        switch token {
+        case .openTag(let name, let attributes, let selfClosing):
+          if !skipStack.isEmpty {
+            if skippedSubtreeTags.contains(name) && !selfClosing {
+              skipStack.append(name)
+            }
+            continue
+          }
+          if skippedSubtreeTags.contains(name) {
+            if !selfClosing && !voidTags.contains(name) {
+              skipStack.append(name)
+            }
+            continue
+          }
+
+          if name == "table" {
+            if tableDepth == 0 {
+              topLevelTableCount += 1
+              if topLevelTableCount > 1 {
+                return nil
+              }
+            }
+            tableDepth += 1
+            continue
+          }
+
+          guard tableDepth >= 1 else { continue }
+
+          if tableDepth > 1 {
+            if inCell {
+              if name == "tr" || cellBlockTags.contains(name) || name == "br" {
+                appendSoftBreakToActiveFrame()
+              } else if name == "td" || name == "th" {
+                appendToActiveFrame(" ")
+              }
+            }
+            continue
+          }
+
+          switch name {
+          case "thead":
+            flushRow()
+            section = .head
+          case "tbody":
+            flushRow()
+            section = .body
+          case "tfoot":
+            flushRow()
+            section = .foot
+          case "tr":
+            flushRow()
+            inRow = true
+            currentRowCells = []
+            currentColumnIndex = 0
+          case "th", "td":
+            if !inRow {
+              inRow = true
+              currentRowCells = []
+              currentColumnIndex = 0
+            }
+            flushCell()
+            inCell = true
+            sourceCellCount += 1
+            currentCellColspan = parseColspan(attributes["colspan"])
+            let alignment = parseAlignment(attributes)
+            recordAlignment(alignment, at: currentColumnIndex)
+            inlineFrames = [InlineFrame(kind: nil)]
+            preDepth = 0
+          default:
+            guard inCell else { continue }
+            if name == "br" {
+              appendSoftBreakToActiveFrame()
+            } else if name == "img" {
+              if let alt = attributes["alt"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !alt.isEmpty
+              {
+                appendToActiveFrame(alt)
+              }
+            } else if cellBlockTags.contains(name) {
+              appendSoftBreakToActiveFrame()
+              if name == "pre" && !selfClosing {
+                preDepth += 1
+              }
+            } else if !selfClosing {
+              if let inlineKind = inlineKind(for: name, attributes: attributes) {
+                inlineFrames.append(InlineFrame(kind: inlineKind))
+              }
+            }
+          }
+
+        case .closeTag(let name):
+          if !skipStack.isEmpty {
+            if let match = skipStack.lastIndex(of: name) {
+              skipStack.removeSubrange(match...)
+            }
+            continue
+          }
+
+          if name == "table" {
+            if tableDepth == 1 {
+              flushRow()
+            }
+            if tableDepth > 0 {
+              tableDepth -= 1
+            }
+            continue
+          }
+
+          guard tableDepth >= 1 else { continue }
+
+          if tableDepth > 1 {
+            if inCell && (name == "tr" || cellBlockTags.contains(name)) {
+              appendSoftBreakToActiveFrame()
+            }
+            continue
+          }
+
+          switch name {
+          case "thead", "tbody", "tfoot":
+            flushRow()
+            section = .body
+          case "tr":
+            flushRow()
+          case "th", "td":
+            flushCell()
+          default:
+            guard inCell else { continue }
+            if cellBlockTags.contains(name) {
+              if name == "pre" && preDepth > 0 {
+                preDepth -= 1
+              }
+              appendSoftBreakToActiveFrame()
+            } else if let targetKind = closingInlineKind(for: name) {
+              if let matchIndex = inlineFrames.lastIndex(where: { matches($0.kind, targetKind) }),
+                matchIndex > 0
+              {
+                while inlineFrames.count - 1 >= matchIndex {
+                  let popped = inlineFrames.removeLast()
+                  let rendered = collapseInlineFrame(popped)
+                  appendToActiveFrame(rendered)
+                }
+              }
+            }
+          }
+
+        case .text(let raw):
+          guard skipStack.isEmpty else { continue }
+          let decoded = decodeEntities(raw)
+          if tableDepth == 0 {
+            if containsVisibleProse(decoded) {
+              hasProseOutsideTable = true
+            }
+            continue
+          }
+          guard inCell else { continue }
+          let inCode =
+            preDepth > 0
+            || inlineFrames.contains {
+              if case .code = $0.kind { return true }
+              return false
+            }
+          appendCellText(
+            decoded,
+            preserveSpaces: inCode,
+            preserveAllNewlines: preDepth > 0,
+            appendText: appendToActiveFrame,
+            appendBreak: appendSoftBreakToActiveFrame
+          )
+        }
+      }
+
+      if tableDepth >= 1 {
+        flushRow()
+      }
+
+      guard topLevelTableCount == 1, !hasProseOutsideTable else { return nil }
+
+      let allRows = headRows + bodyRows + footRows
+      guard !allRows.isEmpty, sourceCellCount >= 2 else { return nil }
+      let maxColumns = allRows.map(\.count).max() ?? 0
+      guard maxColumns >= 1 else { return nil }
+      guard !(allRows.count == 1 && maxColumns == 1) else { return nil }
+      let hasAnyContent = allRows.contains { row in row.contains { !$0.isEmpty } }
+      guard hasAnyContent else { return nil }
+
+      return ParsedHTMLTable(rows: allRows, alignments: alignments)
+    }
+
+    private static func appendCellText(
+      _ decoded: String,
+      preserveSpaces: Bool,
+      preserveAllNewlines: Bool,
+      appendText: (String) -> Void,
+      appendBreak: () -> Void
+    ) {
+      if preserveAllNewlines {
+        let parts = decoded.split(separator: "\n", omittingEmptySubsequences: false)
+        for (offset, part) in parts.enumerated() {
+          if offset > 0 {
+            appendBreak()
+          }
+          appendText(String(part))
+        }
+        return
+      }
+
+      if !decoded.contains("\n") {
+        let collapsed = preserveSpaces ? decoded : collapseHorizontalSpaces(decoded)
+        appendText(collapsed)
+        return
+      }
+
+      let rawLines = decoded.split(separator: "\n", omittingEmptySubsequences: false)
+      let nonEmptyLineIndices = rawLines.indices.filter {
+        !rawLines[$0].trimmingCharacters(in: .whitespaces).isEmpty
+      }
+      if nonEmptyLineIndices.isEmpty {
+        // Pure whitespace containing newlines (e.g. indentation between tags).
+        appendText(" ")
+        return
+      }
+
+      for (position, lineIndex) in nonEmptyLineIndices.enumerated() {
+        if position > 0 {
+          appendBreak()
+        }
+        var segment = String(rawLines[lineIndex])
+        if !preserveSpaces {
+          segment = collapseHorizontalSpaces(segment)
+        }
+        if position > 0 {
+          segment = trimLeadingSpaces(segment)
+        } else if lineIndex > rawLines.startIndex {
+          // Leading newline before text after an inline tag behaves as a single word space.
+          segment = " " + trimLeadingSpaces(segment)
+        }
+        if position < nonEmptyLineIndices.count - 1 {
+          segment = trimTrailingSpaces(segment)
+        } else if lineIndex < rawLines.index(before: rawLines.endIndex) {
+          // Trailing newline after the last non-empty segment before an inline tag
+          // behaves as a single word space in HTML.
+          segment = trimTrailingSpaces(segment) + " "
+        }
+        appendText(segment)
+      }
+    }
+
+    private static func collapseHorizontalSpaces(_ text: String) -> String {
+      var result = ""
+      result.reserveCapacity(text.count)
+      var previousWasSpace = false
+      for ch in text {
+        if ch == " " || ch == "\t" {
+          if !previousWasSpace {
+            result.append(" ")
+            previousWasSpace = true
+          }
+        } else {
+          result.append(ch)
+          previousWasSpace = false
+        }
+      }
+      return result
+    }
+
+    private static func trimLeadingSpaces(_ text: String) -> String {
+      String(text.drop(while: { $0 == " " || $0 == "\t" }))
+    }
+
+    private static func trimTrailingSpaces(_ text: String) -> String {
+      var end = text.endIndex
+      while end > text.startIndex {
+        let prev = text.index(before: end)
+        if text[prev] == " " || text[prev] == "\t" {
+          end = prev
+        } else {
+          break
+        }
+      }
+      return String(text[..<end])
+    }
+
+    private static func inlineKind(
+      for tagName: String,
+      attributes: [String: String]
+    ) -> InlineKind? {
+      switch tagName {
+      case "strong", "b": return .bold
+      case "em", "i": return .italic
+      case "code": return .code
+      case "del", "s", "strike": return .strike
+      case "a":
+        let href = attributes["href"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return .link(href: href)
+      default:
+        return nil
+      }
+    }
+
+    private static func closingInlineKind(for tagName: String) -> InlineKind? {
+      switch tagName {
+      case "strong", "b": return .bold
+      case "em", "i": return .italic
+      case "code": return .code
+      case "del", "s", "strike": return .strike
+      case "a": return .link(href: "")
+      default: return nil
+      }
+    }
+
+    private static func matches(_ lhs: InlineKind?, _ rhs: InlineKind) -> Bool {
+      switch (lhs, rhs) {
+      case (.bold, .bold), (.italic, .italic), (.code, .code), (.strike, .strike),
+        (.link, .link):
+        return true
+      default:
+        return false
+      }
+    }
+
+    private static func wrapInlineContent(_ raw: String, kind: InlineKind) -> String {
+      let leadingEnd = raw.firstIndex { !$0.isWhitespace } ?? raw.endIndex
+      if leadingEnd == raw.endIndex {
+        return raw.contains("\n") ? "\n" : (raw.isEmpty ? "" : " ")
+      }
+      var trailingStart = raw.endIndex
+      while trailingStart > leadingEnd {
+        let prev = raw.index(before: trailingStart)
+        if raw[prev].isWhitespace {
+          trailingStart = prev
+        } else {
+          break
+        }
+      }
+
+      let leading = String(raw[..<leadingEnd])
+      let core = String(raw[leadingEnd..<trailingStart])
+      let trailing = String(raw[trailingStart...])
+
+      let wrapped: String
+      switch kind {
+      case .bold:
+        wrapped = "**\(core)**"
+      case .italic:
+        wrapped = "*\(core)*"
+      case .strike:
+        wrapped = "~~\(core)~~"
+      case .code:
+        let codeLines = core.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+          let lineText = String(line).trimmingCharacters(in: .whitespaces)
+          return lineText.isEmpty ? "" : wrapCodeSpan(lineText)
+        }
+        wrapped = codeLines.joined(separator: "\n")
+      case .link(let href):
+        if let safeHref = sanitizedLinkDestination(href) {
+          wrapped = "[\(core)](\(safeHref))"
+        } else {
+          wrapped = core
+        }
+      }
+
+      return leading + wrapped + trailing
+    }
+
+    private static func wrapCodeSpan(_ content: String) -> String {
+      var longestRun = 0
+      var currentRun = 0
+      for ch in content {
+        if ch == "`" {
+          currentRun += 1
+          longestRun = max(longestRun, currentRun)
+        } else {
+          currentRun = 0
+        }
+      }
+      let fence = String(repeating: "`", count: longestRun + 1)
+      let needsPadding =
+        content.hasPrefix("`") || content.hasSuffix("`")
+        || (content.hasPrefix(" ") && content.hasSuffix(" ") && !content.allSatisfy { $0 == " " })
+      if needsPadding {
+        return "\(fence) \(content) \(fence)"
+      }
+      return "\(fence)\(content)\(fence)"
+    }
+
+    private static func sanitizedLinkDestination(_ rawHref: String) -> String? {
+      let trimmed = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { return nil }
+      let lowered = trimmed.lowercased()
+      if lowered.hasPrefix("javascript:") || lowered.hasPrefix("vbscript:")
+        || lowered.hasPrefix("data:")
+      {
+        return nil
+      }
+      if trimmed.contains(" ") || trimmed.contains("(") || trimmed.contains(")") {
+        return "<\(trimmed)>"
+      }
+      return trimmed
+    }
+
+    private static func parseColspan(_ value: String?) -> Int {
+      guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let parsed = Int(raw), parsed >= 1
+      else { return 1 }
+      return min(parsed, maxColspan)
+    }
+
+    private static func parseAlignment(_ attributes: [String: String]) -> ColumnAlignment {
+      if let align = attributes["align"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+      {
+        switch align {
+        case "left": return .left
+        case "center": return .center
+        case "right": return .right
+        default: break
+        }
+      }
+
+      if let style = attributes["style"] {
+        for declaration in style.split(separator: ";") {
+          guard let colon = declaration.firstIndex(of: ":") else { continue }
+          let property = declaration[..<colon]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+          guard property == "text-align" else { continue }
+          var value = declaration[declaration.index(after: colon)...]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+          if let importantRange = value.range(of: "!important") {
+            value = value[..<importantRange.lowerBound]
+              .trimmingCharacters(in: .whitespacesAndNewlines)
+          }
+          switch value {
+          case "left": return .left
+          case "center": return .center
+          case "right": return .right
+          default: break
+          }
+        }
+      }
+
+      return .none
+    }
+
+    private static func containsVisibleProse(_ text: String) -> Bool {
+      text.unicodeScalars.contains { scalar in
+        if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+          return false
+        }
+        // Ignore zero-width space and BOM wrappers that browsers occasionally emit.
+        return scalar.value != 0x200B && scalar.value != 0xFEFF
+      }
+    }
+
+    private static func tokenize(_ html: String) -> [Token] {
+      var tokens: [Token] = []
+      var index = html.startIndex
+      var textStart = index
+
+      func flushText(upTo end: String.Index) {
+        guard textStart < end else { return }
+        tokens.append(.text(String(html[textStart..<end])))
+        textStart = end
+      }
+
+      while index < html.endIndex {
+        guard html[index] == "<" else {
+          index = html.index(after: index)
+          continue
+        }
+
+        let afterOpen = html.index(after: index)
+        guard afterOpen < html.endIndex else {
+          index = afterOpen
+          break
+        }
+
+        // HTML comment: <!-- ... -->
+        if html[afterOpen...].hasPrefix("!--") {
+          flushText(upTo: index)
+          let searchStart = html.index(afterOpen, offsetBy: 3)
+          if let commentEnd = html[searchStart...].range(of: "-->") {
+            index = commentEnd.upperBound
+          } else {
+            index = html.endIndex
+          }
+          textStart = index
+          continue
+        }
+
+        // Declarations or processing instructions: <!DOCTYPE ...>, <?xml ...?>
+        let firstChar = html[afterOpen]
+        if firstChar == "!" || firstChar == "?" {
+          flushText(upTo: index)
+          if let closeBracket = html[afterOpen...].firstIndex(of: ">") {
+            index = html.index(after: closeBracket)
+          } else {
+            index = html.endIndex
+          }
+          textStart = index
+          continue
+        }
+
+        // Closing tag: </name>
+        if firstChar == "/" {
+          let nameStart = html.index(after: afterOpen)
+          if nameStart < html.endIndex && isASCIIAlpha(html[nameStart]) {
+            flushText(upTo: index)
+            var cursor = nameStart
+            while cursor < html.endIndex && isTagNameChar(html[cursor]) {
+              cursor = html.index(after: cursor)
+            }
+            let tagName = html[nameStart..<cursor].lowercased()
+            if let closeBracket = html[cursor...].firstIndex(of: ">") {
+              index = html.index(after: closeBracket)
+            } else {
+              index = html.endIndex
+            }
+            tokens.append(.closeTag(name: tagName))
+            textStart = index
+            continue
+          }
+          index = afterOpen
+          continue
+        }
+
+        // Opening tag: <name ...>
+        guard isASCIIAlpha(firstChar) else {
+          // Literal '<' in text (e.g. "1 < 2").
+          index = afterOpen
+          continue
+        }
+
+        flushText(upTo: index)
+        var cursor = afterOpen
+        while cursor < html.endIndex && isTagNameChar(html[cursor]) {
+          cursor = html.index(after: cursor)
+        }
+        let tagName = html[afterOpen..<cursor].lowercased()
+
+        var attributes: [String: String] = [:]
+        var selfClosing = false
+
+        while cursor < html.endIndex {
+          while cursor < html.endIndex && html[cursor].isWhitespace {
+            cursor = html.index(after: cursor)
+          }
+          guard cursor < html.endIndex else { break }
+
+          if html[cursor] == ">" {
+            cursor = html.index(after: cursor)
+            break
+          }
+          if html[cursor] == "/" {
+            let next = html.index(after: cursor)
+            if next < html.endIndex && html[next] == ">" {
+              selfClosing = true
+              cursor = html.index(after: next)
+              break
+            }
+            cursor = next
+            continue
+          }
+
+          let attrNameStart = cursor
+          while cursor < html.endIndex
+            && !html[cursor].isWhitespace
+            && html[cursor] != "="
+            && html[cursor] != ">"
+            && html[cursor] != "/"
+          {
+            cursor = html.index(after: cursor)
+          }
+          let attrName = html[attrNameStart..<cursor].lowercased()
+
+          while cursor < html.endIndex && html[cursor].isWhitespace {
+            cursor = html.index(after: cursor)
+          }
+
+          var attrValue = ""
+          if cursor < html.endIndex && html[cursor] == "=" {
+            cursor = html.index(after: cursor)
+            while cursor < html.endIndex && html[cursor].isWhitespace {
+              cursor = html.index(after: cursor)
+            }
+            if cursor < html.endIndex && (html[cursor] == "\"" || html[cursor] == "'") {
+              let quote = html[cursor]
+              cursor = html.index(after: cursor)
+              let valueStart = cursor
+              while cursor < html.endIndex && html[cursor] != quote {
+                cursor = html.index(after: cursor)
+              }
+              attrValue = decodeEntities(String(html[valueStart..<cursor]))
+              if cursor < html.endIndex && html[cursor] == quote {
+                cursor = html.index(after: cursor)
+              }
+            } else {
+              let valueStart = cursor
+              while cursor < html.endIndex
+                && !html[cursor].isWhitespace
+                && html[cursor] != ">"
+              {
+                cursor = html.index(after: cursor)
+              }
+              attrValue = decodeEntities(String(html[valueStart..<cursor]))
+            }
+          }
+
+          if !attrName.isEmpty {
+            attributes[attrName] = attrValue
+          }
+        }
+
+        let isSelfClosing = selfClosing || voidTags.contains(tagName)
+        tokens.append(.openTag(name: tagName, attributes: attributes, selfClosing: isSelfClosing))
+        index = cursor
+        textStart = index
+
+        // Raw-text elements (<style>, <script>) skip content up to their matching close tag
+        // so CSS selectors like `td > p` or JS `<` operators cannot confuse tag parsing.
+        if !isSelfClosing && rawTextTags.contains(tagName) {
+          let closeNeedle = "</\(tagName)"
+          if let closeRange = html[index...].range(of: closeNeedle, options: .caseInsensitive) {
+            if let closeEnd = html[closeRange.upperBound...].firstIndex(of: ">") {
+              index = html.index(after: closeEnd)
+            } else {
+              index = html.endIndex
+            }
+            tokens.append(.closeTag(name: tagName))
+          } else {
+            index = html.endIndex
+          }
+          textStart = index
+        }
+      }
+
+      flushText(upTo: html.endIndex)
+      return tokens
+    }
+
+    private static func decodeEntities(_ text: String) -> String {
+      guard text.contains("&") else { return text }
+      var result = ""
+      result.reserveCapacity(text.count)
+      var index = text.startIndex
+
+      while index < text.endIndex {
+        guard text[index] == "&" else {
+          result.append(text[index])
+          index = text.index(after: index)
+          continue
+        }
+
+        let afterAmp = text.index(after: index)
+        if let semi = text[afterAmp...].firstIndex(of: ";") {
+          let distance = text.distance(from: afterAmp, to: semi)
+          if distance >= 1 && distance <= 16 {
+            let entityBody = String(text[afterAmp..<semi])
+            if let decoded = decodeSingleEntity(entityBody) {
+              result.append(decoded)
+              index = text.index(after: semi)
+              continue
+            }
+          }
+        }
+
+        result.append("&")
+        index = afterAmp
+      }
+
+      return result
+    }
+
+    private static func decodeSingleEntity(_ body: String) -> String? {
+      if body.hasPrefix("#") {
+        let digits = body.dropFirst()
+        let codePoint: UInt32?
+        if digits.hasPrefix("x") || digits.hasPrefix("X") {
+          codePoint = UInt32(digits.dropFirst(), radix: 16)
+        } else {
+          codePoint = UInt32(digits, radix: 10)
+        }
+        guard let value = codePoint, value != 0, let scalar = UnicodeScalar(value) else {
+          return nil
+        }
+        if value == 0x00A0 {
+          return " "
+        }
+        return String(scalar)
+      }
+      return namedEntities[body] ?? namedEntities[body.lowercased()]
+    }
+
+    private static func isASCIIAlpha(_ ch: Character) -> Bool {
+      guard ch.unicodeScalars.count == 1, let v = ch.unicodeScalars.first?.value else {
+        return false
+      }
+      return (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A)
+    }
+
+    private static func isTagNameChar(_ ch: Character) -> Bool {
+      guard ch.unicodeScalars.count == 1, let v = ch.unicodeScalars.first?.value else {
+        return false
+      }
+      return (v >= 0x41 && v <= 0x5A)
+        || (v >= 0x61 && v <= 0x7A)
+        || (v >= 0x30 && v <= 0x39)
+        || v == 0x2D  // -
+        || v == 0x3A  // :
+    }
+  }
 }

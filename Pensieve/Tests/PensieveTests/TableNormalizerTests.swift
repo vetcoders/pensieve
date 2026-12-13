@@ -207,4 +207,25 @@ final class TableNormalizerTests: XCTestCase {
     XCTAssertTrue(TableNormalizer.containsTableSmell("\u{2502} a \u{2502} b \u{2502}"))
     XCTAssertTrue(TableNormalizer.containsTableSmell("| a | b | c |"))
   }
+
+  func testContainsMarkdownTableDetectsValidGFMTablesOnly() {
+    XCTAssertTrue(TableNormalizer.containsMarkdownTable("| A | B |\n|---|---|\n| A \\| B | 1 |"))
+    XCTAssertTrue(TableNormalizer.containsMarkdownTable("A | B\n---|---\n1 | 2"))
+    XCTAssertFalse(TableNormalizer.containsMarkdownTable("A\tB\n1\t2"))
+    XCTAssertFalse(TableNormalizer.containsMarkdownTable("plain text"))
+  }
+
+  func testProtectedPasteContextBlocksFencedCodeAndExistingTables() {
+    XCTAssertTrue(
+      TableNormalizer.isProtectedPasteContext(prefix: "```swift\n"[...], suffix: "\n```"[...]))
+    XCTAssertTrue(
+      TableNormalizer.isProtectedPasteContext(prefix: "```text\n"[...], suffix: ""[...]))
+    XCTAssertTrue(
+      TableNormalizer.isProtectedPasteContext(
+        prefix: "| A | B |\n|---|---|\n| 1 | "[...], suffix: " |"[...]))
+    XCTAssertFalse(
+      TableNormalizer.isProtectedPasteContext(prefix: "```text\ncode\n```\n"[...], suffix: ""[...]))
+    XCTAssertFalse(
+      TableNormalizer.isProtectedPasteContext(prefix: "Intro paragraph\n"[...], suffix: ""[...]))
+  }
 }
