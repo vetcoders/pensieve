@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import UniformTypeIdentifiers
 import WebKit
 
@@ -150,6 +151,297 @@ enum DocumentExport {
     return "\(sanitized).\(fileExtension)"
   }
 
+  /// Standard A4 portrait page dimensions in CSS pixels / PDF points (96 DPI).
+  nonisolated static let pdfPortraitPageSize = CGSize(width: 794, height: 1123)
+  /// Standard A4 landscape page dimensions used automatically when a wide table
+  /// exceeds portrait content width.
+  nonisolated static let pdfLandscapePageSize = CGSize(width: 1123, height: 794)
+  /// Floor for per-table CSS zoom when fitting extreme-column tables onto a
+  /// landscape page; beyond this floor the page widens as a safety net so right
+  /// columns are never clipped.
+  nonisolated static let pdfMinimumTableScale: Double = 0.15
+
+  struct PDFPageGeometry: Equatable, Sendable {
+    let pageWidth: Double
+    let pageHeight: Double
+    let isLandscape: Bool
+  }
+
+  struct PDFPageBlock: Equatable, Sendable {
+    let top: Double
+    let bottom: Double
+    let keepWithNext: Bool
+  }
+
+  struct PDFPageSlice: Equatable, Sendable {
+    let top: Double
+    let height: Double
+
+    var bottom: Double { top + height }
+  }
+
+  enum PDFExportError: LocalizedError, Sendable {
+    case invalidPDFSlice
+    case failedToEncodePDF
+
+    var errorDescription: String? {
+      switch self {
+      case .invalidPDFSlice:
+        return "WebKit returned invalid PDF data for a paginated page slice."
+      case .failedToEncodePDF:
+        return "Failed to encode the combined multi-page PDF document."
+      }
+    }
+  }
+
+  /// Export-only stylesheet injected into the offscreen WebView before PDF
+  /// capture. Carries print pagination rules (`@media print` as well as direct
+  /// rules for `WKWebView.createPDF`, which renders screen media), removes the
+  /// fixed-position skin backdrop so every page inherits the page background,
+  /// expands `.markdown-body` to fill the chosen page width without dead right
+  /// margins, and opens horizontal table scroll wrappers so no column clips.
+  nonisolated static let pdfExportStylesheet = """
+    html,
+    body {
+      background: var(--vc-preview-page-background) !important;
+      height: auto !important;
+      min-height: 0;
+      overflow: visible !important;
+    }
+
+    body {
+      padding: 28px !important;
+    }
+
+    body::before {
+      display: none !important;
+    }
+
+    .markdown-body {
+      max-width: none !important;
+      margin: 0 !important;
+      width: 100% !important;
+    }
+
+    .markdown-body .vc-table-scroll,
+    .markdown-body div[data-vc-block]:has(table) {
+      overflow: visible !important;
+      max-width: none !important;
+    }
+
+    thead {
+      display: table-header-group;
+    }
+
+    tfoot {
+      display: table-footer-group;
+    }
+
+    tr,
+    img,
+    pre,
+    blockquote {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    h1,
+    h2,
+    h3,
+    h4,
+    h5,
+    h6 {
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    @media print {
+      thead {
+        display: table-header-group;
+      }
+
+      tfoot {
+        display: table-footer-group;
+      }
+
+      tr,
+      img,
+      pre,
+      blockquote {
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }
+
+      h1,
+      h2,
+      h3,
+      h4,
+      h5,
+      h6 {
+        break-after: avoid;
+        page-break-after: avoid;
+      }
+    }
+    """
+
+  /// Injects `pdfExportStylesheet` into rendered preview HTML before loading it
+  /// into the PDF export WebView so layout and pagination rules apply on the
+  /// initial pass.
+  nonisolated static func prepareHTMLForPDF(_ html: String) -> String {
+    let styleBlock = "<style id=\"vc-pdf-export-style\">\n\(pdfExportStylesheet)\n</style>"
+    if let headClose = html.range(of: "</head>", options: .caseInsensitive) {
+      var prepared = html
+      prepared.insert(contentsOf: "\n\(styleBlock)\n", at: headClose.lowerBound)
+      return prepared
+    }
+    return "\(styleBlock)\n\(html)"
+  }
+
+  /// Picks A4 portrait for ordinary documents and switches to A4 landscape when
+  /// the widest table exceeds the portrait content column (with a 2 pt
+  /// subpixel-rounding tolerance).
+  nonisolated static func resolvePageGeometry(
+    maxTableWidth: Double,
+    horizontalPadding: Double
+  ) -> PDFPageGeometry {
+    let portraitWidth = Double(pdfPortraitPageSize.width)
+    let portraitHeight = Double(pdfPortraitPageSize.height)
+    let clampedPadding = max(0, horizontalPadding)
+    let portraitContentWidth = max(1, portraitWidth - clampedPadding)
+
+    if maxTableWidth > portraitContentWidth + 2.0 {
+      return PDFPageGeometry(
+        pageWidth: Double(pdfLandscapePageSize.width),
+        pageHeight: Double(pdfLandscapePageSize.height),
+        isLandscape: true
+      )
+    }
+
+    return PDFPageGeometry(
+      pageWidth: portraitWidth,
+      pageHeight: portraitHeight,
+      isLandscape: false
+    )
+  }
+
+  /// Partitions vertical document space `[0, contentHeight]` into consecutive
+  /// page slices of height `<= pageHeight` that avoid cutting through atomic
+  /// blocks (`tr`, headings, paragraphs, code blocks, images) and avoid leaving
+  /// `keepWithNext` headers (`h1`–`h4`, `thead` rows) orphaned at page bottoms.
+  nonisolated static func computePageSlices(
+    contentHeight: Double,
+    pageHeight: Double,
+    blocks: [PDFPageBlock]
+  ) -> [PDFPageSlice] {
+    let safePageHeight = max(1.0, pageHeight)
+    let safeContentHeight = max(1.0, contentHeight)
+
+    if safeContentHeight <= safePageHeight + 1.0 {
+      return [PDFPageSlice(top: 0, height: safePageHeight)]
+    }
+
+    let sortedBlocks =
+      blocks
+      .compactMap { block -> PDFPageBlock? in
+        let top = max(0.0, block.top)
+        let bottom = min(safeContentHeight, block.bottom)
+        guard bottom > top else { return nil }
+        return PDFPageBlock(top: top, bottom: bottom, keepWithNext: block.keepWithNext)
+      }
+      .sorted { lhs, rhs in
+        if lhs.top != rhs.top { return lhs.top < rhs.top }
+        return lhs.bottom < rhs.bottom
+      }
+
+    var slices: [PDFPageSlice] = []
+    var currentTop = 0.0
+    let epsilon = 0.5
+
+    while currentTop + epsilon < safeContentHeight {
+      let idealBottom = currentTop + safePageHeight
+      if idealBottom >= safeContentHeight - epsilon {
+        slices.append(PDFPageSlice(top: currentTop, height: safeContentHeight - currentTop))
+        break
+      }
+
+      var candidateCut = idealBottom
+
+      // If any atomic block straddles the ideal page boundary and starts below
+      // the current page top, move the cut ahead of the earliest such block.
+      let straddlingTops =
+        sortedBlocks
+        .filter { block in
+          block.top > currentTop + epsilon
+            && block.top < idealBottom - epsilon
+            && block.bottom > idealBottom + epsilon
+        }
+        .map(\.top)
+      if let earliestTop = straddlingTops.min() {
+        candidateCut = earliestTop
+      }
+
+      // Avoid orphaning headings (h1-h4) or table headers at the bottom of a
+      // page: if the last kept block wants to stay with the next block, pull
+      // the page break above it (as long as the page still makes progress).
+      while true {
+        guard
+          let lastKept = sortedBlocks.last(where: { block in
+            block.top >= currentTop - epsilon && block.bottom <= candidateCut + epsilon
+          }),
+          lastKept.keepWithNext,
+          lastKept.top > currentTop + epsilon
+        else {
+          break
+        }
+        candidateCut = lastKept.top
+      }
+
+      // Re-check for overlapping blocks after a keepWithNext pullback.
+      let reStraddlingTops =
+        sortedBlocks
+        .filter { block in
+          block.top > currentTop + epsilon
+            && block.top < candidateCut - epsilon
+            && block.bottom > candidateCut + epsilon
+        }
+        .map(\.top)
+      if let earliestTop = reStraddlingTops.min() {
+        candidateCut = earliestTop
+      }
+
+      // When breaking in a gap between blocks, place the cut cleanly inside the
+      // whitespace gap (up to 12 pt) so neither page hugs the edge.
+      var cutY = candidateCut
+      if let previousBottom =
+        sortedBlocks
+        .filter({ $0.bottom <= candidateCut + epsilon })
+        .map(\.bottom)
+        .max(),
+        candidateCut - previousBottom >= 2.0
+      {
+        cutY = previousBottom + min((candidateCut - previousBottom) / 2.0, 12.0)
+      }
+
+      // Guarantee forward progress even for a single oversized block taller
+      // than one full page.
+      if cutY <= currentTop + 1.0 {
+        cutY = min(idealBottom, safeContentHeight)
+      }
+
+      slices.append(PDFPageSlice(top: currentTop, height: cutY - currentTop))
+      currentTop = cutY
+    }
+
+    return slices
+  }
+
+  /// Renders `document` into a paginated PDF at `outputURL` using an offscreen
+  /// `WKWebView` and `PDFKit.PDFDocument`.
+  ///
+  /// - Note: Platform limitation — `WKWebView.createPDF(configuration:)` always
+  ///   emits an untagged PDF (`Tagged: no`). Lack of a PDF/UA structure tree
+  ///   for assistive technologies is a limitation of WebKit's `createPDF` API
+  ///   itself rather than an export configuration choice.
   static func writePDF(
     document: PreviewDocument,
     to outputURL: URL,
@@ -175,6 +467,16 @@ enum DocumentExport {
   }
 }
 
+/// Offscreen WebKit PDF exporter.
+///
+/// Paginates tall documents by measuring DOM block/row bounds in JavaScript,
+/// capturing non-overlapping page slices via `WKPDFConfiguration.rect`, and
+/// combining them into a multi-page `PDFDocument` without requiring an
+/// `NSWindow` or `NSPrintOperation`.
+///
+/// Known WebKit limitation: PDFs produced by `WKWebView.createPDF(configuration:)`
+/// report `Tagged: no` (no PDF/UA tag tree for screen readers); WebKit does not
+/// expose a tagged-PDF option on `WKPDFConfiguration`.
 @MainActor
 private final class PDFExportJob: NSObject, WKNavigationDelegate {
   private let document: PreviewDocument
@@ -186,7 +488,7 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
   init(document: PreviewDocument, outputURL: URL) {
     self.document = document
     self.outputURL = outputURL
-    self.webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 794, height: 1123))
+    self.webView = WKWebView(frame: NSRect(origin: .zero, size: DocumentExport.pdfPortraitPageSize))
     super.init()
     // An export is a sheet of paper, not a window. Left unpinned this offscreen
     // WebView follows the exporting MACHINE's setting, so the same document
@@ -199,7 +501,8 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
 
   func start(completion: @escaping (Result<Void, Error>) -> Void) {
     self.completion = completion
-    webView.loadHTMLString(document.html, baseURL: document.baseURL)
+    let preparedHTML = DocumentExport.prepareHTMLForPDF(document.html)
+    webView.loadHTMLString(preparedHTML, baseURL: document.baseURL)
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -208,56 +511,427 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
 
     Task { @MainActor in
       do {
-        // Screen preview can scroll sideways. A static PDF must show every
-        // column at once. Isolate layout changes in this export-only WebView.
-        let pageWidth = try await webView.callAsyncJavaScript(
-          """
-          await document.fonts.ready;
-          const root = document.documentElement;
-          const originalWidth = root.clientWidth;
-          const blocks = document.querySelectorAll(".markdown-body div[data-vc-block]:has(table)");
-          for (const block of blocks) block.style.overflow = "visible";
-          root.style.overflowX = "visible";
-
-          // Keep the text column and the table layout used for measurement.
-          // Widen the PDF canvas only when a table extends beyond that column.
-          const body = document.body;
-          const padding = getComputedStyle(body).paddingRight;
-          body.style.width = originalWidth + "px";
-          body.style.paddingInline = padding;
-          let right = originalWidth;
-          for (const table of document.querySelectorAll(".markdown-body div[data-vc-block] table")) {
-            right = Math.max(right, table.getBoundingClientRect().right + parseFloat(padding));
-          }
-          return Math.ceil(right);
-          """, arguments: [:], in: nil, contentWorld: .defaultClient)
-        if let width = pageWidth as? NSNumber, width.doubleValue > webView.frame.width {
-          webView.setFrameSize(NSSize(width: width.doubleValue, height: webView.frame.height))
-        }
-        capturePDF()
+        try await paginateAndWritePDF()
+        finish(.success(()))
       } catch {
         finish(.failure(error))
       }
     }
   }
 
-  private func capturePDF() {
-    // Leave WKPDFConfiguration.rect nil so createPDF captures the full
-    // content bounds; assigning webView.bounds cropped long documents
-    // to the first viewport.
-    let configuration = WKPDFConfiguration()
-    webView.createPDF(configuration: configuration) { [weak self] result in
-      guard let self else { return }
-      switch result {
-      case .success(let data):
-        do {
-          try data.write(to: outputURL, options: .atomic)
-          finish(.success(()))
-        } catch {
-          finish(.failure(error))
+  private func paginateAndWritePDF() async throws {
+    // Step 1: Wait for bundled/system fonts and measure widest top-level table
+    // at A4 portrait width to decide portrait vs. landscape orientation.
+    let initialMetrics = try await measureInitialTableMetrics()
+    let geometry = DocumentExport.resolvePageGeometry(
+      maxTableWidth: initialMetrics.maxTableWidth,
+      horizontalPadding: initialMetrics.horizontalPadding
+    )
+
+    // Step 2: Resize the offscreen WebView when switching to landscape and wait
+    // for WebContent to complete its layout pass at the new width.
+    if geometry.isLandscape {
+      try await resizeWebView(width: geometry.pageWidth, height: geometry.pageHeight)
+    }
+
+    // Step 3: Scale any top-level table wider than the page content column so
+    // every column stays visible without stretching prose into a giant right
+    // margin, then measure vertical content bounds and atomic block geometry.
+    let layout = try await fitWideTablesAndMeasureLayout(geometry: geometry)
+
+    // Step 4: Safety net for extreme tables that hit `pdfMinimumTableScale`
+    // and still exceed the landscape page width — lock body width to the
+    // measured column so block heights stay valid, then widen the canvas so no
+    // right column is ever clipped.
+    if layout.effectivePageWidth > webView.frame.width + 0.5 {
+      try await lockBodyWidth(geometry.pageWidth)
+      try await resizeWebView(width: layout.effectivePageWidth, height: geometry.pageHeight)
+    }
+
+    // Step 5: Compute safe page slices that never bisect table rows or leave
+    // headings orphaned at page bottoms.
+    let slices = DocumentExport.computePageSlices(
+      contentHeight: layout.contentHeight,
+      pageHeight: geometry.pageHeight,
+      blocks: layout.blocks
+    )
+
+    // Extend `body` min-height so the single page or final page renders a full
+    // sheet height with consistent skin background color.
+    let requiredDocumentHeight =
+      (slices.last?.top ?? 0) + geometry.pageHeight
+    try await applyMinimumDocumentHeight(requiredDocumentHeight)
+
+    // Step 6: Render each page slice through WKWebView.createPDF and combine
+    // multi-page slices into one PDFDocument.
+    if slices.count == 1 {
+      let rect = CGRect(
+        x: 0,
+        y: 0,
+        width: layout.effectivePageWidth,
+        height: geometry.pageHeight
+      )
+      let data = try await createPDFData(rect: rect)
+      guard PDFDocument(data: data) != nil else {
+        throw DocumentExport.PDFExportError.invalidPDFSlice
+      }
+      try data.write(to: outputURL, options: .atomic)
+      return
+    }
+
+    let combined = PDFDocument()
+    for (index, slice) in slices.enumerated() {
+      let isLastPage = index == slices.count - 1
+      let captureHeight = isLastPage ? geometry.pageHeight : slice.height
+      let rect = CGRect(
+        x: 0,
+        y: slice.top,
+        width: layout.effectivePageWidth,
+        height: captureHeight
+      )
+      let sliceData = try await createPDFData(rect: rect)
+      guard let sliceDocument = PDFDocument(data: sliceData), sliceDocument.pageCount > 0 else {
+        throw DocumentExport.PDFExportError.invalidPDFSlice
+      }
+      for pageIndex in 0..<sliceDocument.pageCount {
+        if let page = sliceDocument.page(at: pageIndex) {
+          let copiedPage = (page.copy() as? PDFPage) ?? page
+          combined.insert(copiedPage, at: combined.pageCount)
         }
-      case .failure(let error):
-        finish(.failure(error))
+      }
+    }
+
+    guard let outputData = combined.dataRepresentation() else {
+      throw DocumentExport.PDFExportError.failedToEncodePDF
+    }
+    try outputData.write(to: outputURL, options: .atomic)
+  }
+
+  private struct InitialTableMetrics {
+    let maxTableWidth: Double
+    let horizontalPadding: Double
+  }
+
+  private struct MeasuredLayout {
+    let effectivePageWidth: Double
+    let contentHeight: Double
+    let blocks: [DocumentExport.PDFPageBlock]
+  }
+
+  private func measureInitialTableMetrics() async throws -> InitialTableMetrics {
+    let result = try await webView.callAsyncJavaScript(
+      """
+      await document.fonts.ready;
+      const body = document.body;
+      const bodyStyle = getComputedStyle(body);
+      const horizontalPadding =
+        (parseFloat(bodyStyle.paddingLeft) || 0) + (parseFloat(bodyStyle.paddingRight) || 0);
+      const topLevelTables = Array.from(document.querySelectorAll(".markdown-body table"))
+        .filter((table) => !table.parentElement || !table.parentElement.closest("table"));
+
+      let maxTableWidth = 0;
+      for (const table of topLevelTables) {
+        const rect = table.getBoundingClientRect();
+        maxTableWidth = Math.max(maxTableWidth, rect.width, table.scrollWidth);
+      }
+
+      return {
+        maxTableWidth: Math.ceil(maxTableWidth),
+        horizontalPadding: horizontalPadding
+      };
+      """,
+      arguments: [:],
+      in: nil,
+      contentWorld: .defaultClient
+    )
+
+    guard let dictionary = result as? [String: Any] else {
+      return InitialTableMetrics(maxTableWidth: 0, horizontalPadding: 56)
+    }
+    let maxTableWidth = (dictionary["maxTableWidth"] as? NSNumber)?.doubleValue ?? 0
+    let horizontalPadding = (dictionary["horizontalPadding"] as? NSNumber)?.doubleValue ?? 56
+    return InitialTableMetrics(maxTableWidth: maxTableWidth, horizontalPadding: horizontalPadding)
+  }
+
+  private func resizeWebView(width: Double, height: Double) async throws {
+    webView.setFrameSize(NSSize(width: width, height: height))
+    webView.layoutSubtreeIfNeeded()
+    // Poll clientWidth with setTimeout rather than requestAnimationFrame:
+    // offscreen WKWebViews without an attached NSWindow (such as headless unit
+    // tests) can throttle or suspend rAF callbacks.
+    _ = try await webView.callAsyncJavaScript(
+      """
+      for (let attempt = 0; attempt < 25; attempt++) {
+        if (Math.abs(document.documentElement.clientWidth - expectedWidth) <= 2) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      void document.body.offsetHeight;
+      return document.documentElement.clientWidth;
+      """,
+      arguments: ["expectedWidth": width],
+      in: nil,
+      contentWorld: .defaultClient
+    )
+  }
+
+  private func fitWideTablesAndMeasureLayout(
+    geometry: DocumentExport.PDFPageGeometry
+  ) async throws -> MeasuredLayout {
+    let result = try await webView.callAsyncJavaScript(
+      """
+      document.body.style.removeProperty("min-height");
+      const bodyStyle = getComputedStyle(document.body);
+      const padLeft = parseFloat(bodyStyle.paddingLeft) || 0;
+      const padRight = parseFloat(bodyStyle.paddingRight) || 0;
+      const padBottom = parseFloat(bodyStyle.paddingBottom) || 0;
+      const availableWidth = Math.max(1, targetPageWidth - padLeft - padRight);
+      const maxAtomicHeight = targetPageHeight * 0.85;
+
+      const topLevelTables = Array.from(document.querySelectorAll(".markdown-body table"))
+        .filter((table) => !table.parentElement || !table.parentElement.closest("table"));
+
+      const tableScaleMap = new Map();
+      for (const table of topLevelTables) {
+        const rect = table.getBoundingClientRect();
+        const naturalWidth = Math.max(rect.width, table.scrollWidth);
+        if (naturalWidth > availableWidth + 0.5) {
+          let scale = Math.max(minTableScale, availableWidth / naturalWidth);
+          table.style.minWidth = "0";
+          table.style.maxWidth = "none";
+          table.style.width = Math.ceil(naturalWidth) + "px";
+          table.style.zoom = String(scale);
+          void table.offsetHeight;
+
+          const scaledRect = table.getBoundingClientRect();
+          if (scaledRect.width > availableWidth + 0.5 && scale > minTableScale) {
+            scale = Math.max(minTableScale, scale * (availableWidth / scaledRect.width));
+            table.style.zoom = String(scale);
+            void table.offsetHeight;
+          }
+          tableScaleMap.set(table, scale);
+        }
+      }
+
+      void document.body.offsetHeight;
+
+      let effectivePageWidth = targetPageWidth;
+      for (const table of topLevelTables) {
+        const right = table.getBoundingClientRect().right + padRight;
+        if (right > effectivePageWidth + 0.5) {
+          effectivePageWidth = Math.ceil(right);
+        }
+      }
+
+      const scrollY = window.scrollY || 0;
+      const blocks = [];
+      const pushBlock = (top, bottom, keepWithNext) => {
+        if (!Number.isFinite(top) || !Number.isFinite(bottom)) return;
+        if (bottom <= top + 0.5) return;
+        blocks.push({ top, bottom, keepWithNext: Boolean(keepWithNext) });
+      };
+
+      const pushLineRects = (element) => {
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let textNode = walker.nextNode();
+        let added = false;
+        while (textNode) {
+          if (textNode.nodeValue && textNode.nodeValue.trim().length > 0) {
+            const range = document.createRange();
+            range.selectNodeContents(textNode);
+            for (const lineRect of range.getClientRects()) {
+              if (lineRect.height > 0.5) {
+                pushBlock(lineRect.top + scrollY, lineRect.bottom + scrollY, false);
+                added = true;
+              }
+            }
+          }
+          textNode = walker.nextNode();
+        }
+        return added;
+      };
+
+      const atomicBlockquotes = new Set();
+      for (const quote of document.querySelectorAll(".markdown-body blockquote")) {
+        if (quote.closest("table")) continue;
+        if (quote.querySelector("table")) continue;
+        const rect = quote.getBoundingClientRect();
+        if (rect.height > 0 && rect.height <= maxAtomicHeight) {
+          atomicBlockquotes.add(quote);
+          pushBlock(rect.top + scrollY, rect.bottom + scrollY, false);
+        }
+      }
+
+      const isInsideAtomicBlockquote = (el) => {
+        let parent = el.parentElement;
+        while (parent) {
+          if (atomicBlockquotes.has(parent)) return true;
+          parent = parent.parentElement;
+        }
+        return false;
+      };
+
+      for (const table of topLevelTables) {
+        const tableRect = table.getBoundingClientRect();
+        const tableTop = tableRect.top + scrollY;
+        const tableBottom = tableRect.bottom + scrollY;
+        const scale = tableScaleMap.get(table) || 1;
+        const rows = Array.from(table.querySelectorAll("tr"))
+          .filter((row) => !row.parentElement || !row.parentElement.closest("tr"));
+
+        for (const row of rows) {
+          const rowRect = row.getBoundingClientRect();
+          let top = rowRect.top + scrollY;
+          let bottom = rowRect.bottom + scrollY;
+          if (top < tableTop - 2 || bottom > tableBottom + 2) {
+            top = tableTop + row.offsetTop * scale;
+            bottom = top + row.offsetHeight * scale;
+          }
+          const isHeaderRow = Boolean(row.closest("thead"));
+          pushBlock(top, bottom, isHeaderRow);
+        }
+      }
+
+      const selector = [
+        ".markdown-body h1",
+        ".markdown-body h2",
+        ".markdown-body h3",
+        ".markdown-body h4",
+        ".markdown-body h5",
+        ".markdown-body h6",
+        ".markdown-body p",
+        ".markdown-body pre",
+        ".markdown-body li",
+        ".markdown-body img",
+        ".markdown-body svg",
+        ".markdown-body hr",
+        ".markdown-body .mermaid",
+        ".markdown-body .vc-math-display"
+      ].join(", ");
+
+      for (const el of document.querySelectorAll(selector)) {
+        if (el.closest("table")) continue;
+        if (isInsideAtomicBlockquote(el)) continue;
+
+        const tag = el.tagName;
+        if (tag === "LI" && el.querySelector("p, ul, ol, table, pre, blockquote")) {
+          continue;
+        }
+        if ((tag === "IMG" || tag === "SVG") && el.closest("pre, .mermaid")) {
+          continue;
+        }
+
+        const rect = el.getBoundingClientRect();
+        if (rect.height <= 0.5) continue;
+
+        if (/^H[1-6]$/.test(tag)) {
+          pushBlock(rect.top + scrollY, rect.bottom + scrollY, /^H[1-4]$/.test(tag));
+        } else if (tag === "PRE" || tag === "P" || tag === "LI") {
+          if (rect.height <= maxAtomicHeight) {
+            pushBlock(rect.top + scrollY, rect.bottom + scrollY, false);
+          } else if (!pushLineRects(el)) {
+            pushBlock(rect.top + scrollY, rect.bottom + scrollY, false);
+          }
+        } else {
+          pushBlock(rect.top + scrollY, rect.bottom + scrollY, false);
+        }
+      }
+
+      let maxBlockBottom = 0;
+      for (const b of blocks) {
+        if (b.bottom > maxBlockBottom) maxBlockBottom = b.bottom;
+      }
+      const bodyRect = document.body.getBoundingClientRect();
+      const article = document.querySelector(".markdown-body");
+      const articleBottom = article ? article.getBoundingClientRect().bottom + scrollY : 0;
+      const contentHeight = Math.ceil(
+        Math.max(
+          bodyRect.bottom + scrollY,
+          articleBottom + padBottom,
+          maxBlockBottom + padBottom,
+          1
+        )
+      );
+
+      return {
+        effectivePageWidth,
+        contentHeight,
+        blocks
+      };
+      """,
+      arguments: [
+        "targetPageWidth": geometry.pageWidth,
+        "targetPageHeight": geometry.pageHeight,
+        "minTableScale": DocumentExport.pdfMinimumTableScale,
+      ],
+      in: nil,
+      contentWorld: .defaultClient
+    )
+
+    guard let dictionary = result as? [String: Any] else {
+      return MeasuredLayout(
+        effectivePageWidth: geometry.pageWidth,
+        contentHeight: geometry.pageHeight,
+        blocks: []
+      )
+    }
+
+    let effectivePageWidth =
+      (dictionary["effectivePageWidth"] as? NSNumber)?.doubleValue ?? geometry.pageWidth
+    let contentHeight =
+      (dictionary["contentHeight"] as? NSNumber)?.doubleValue ?? geometry.pageHeight
+    let rawBlocks = dictionary["blocks"] as? [[String: Any]] ?? []
+    let blocks = rawBlocks.compactMap { item -> DocumentExport.PDFPageBlock? in
+      guard
+        let top = (item["top"] as? NSNumber)?.doubleValue,
+        let bottom = (item["bottom"] as? NSNumber)?.doubleValue
+      else {
+        return nil
+      }
+      let keepWithNext = (item["keepWithNext"] as? NSNumber)?.boolValue ?? false
+      return DocumentExport.PDFPageBlock(top: top, bottom: bottom, keepWithNext: keepWithNext)
+    }
+
+    return MeasuredLayout(
+      effectivePageWidth: max(geometry.pageWidth, effectivePageWidth),
+      contentHeight: max(1, contentHeight),
+      blocks: blocks
+    )
+  }
+
+  private func lockBodyWidth(_ width: Double) async throws {
+    _ = try await webView.callAsyncJavaScript(
+      """
+      document.body.style.width = Math.ceil(lockedWidth) + "px";
+      void document.body.offsetHeight;
+      return document.body.getBoundingClientRect().width;
+      """,
+      arguments: ["lockedWidth": width],
+      in: nil,
+      contentWorld: .defaultClient
+    )
+  }
+
+  private func applyMinimumDocumentHeight(_ height: Double) async throws {
+    _ = try await webView.callAsyncJavaScript(
+      """
+      document.body.style.setProperty("min-height", Math.ceil(requiredHeight) + "px", "important");
+      void document.body.offsetHeight;
+      return document.body.getBoundingClientRect().height;
+      """,
+      arguments: ["requiredHeight": height],
+      in: nil,
+      contentWorld: .defaultClient
+    )
+  }
+
+  private func createPDFData(rect: CGRect?) async throws -> Data {
+    let configuration = WKPDFConfiguration()
+    configuration.rect = rect
+    return try await withCheckedThrowingContinuation { continuation in
+      webView.createPDF(configuration: configuration) { result in
+        continuation.resume(with: result)
       }
     }
   }
