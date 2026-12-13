@@ -233,6 +233,11 @@ enum DocumentExport {
       display: table-header-group;
     }
 
+    .markdown-body table th,
+    .markdown-body thead th {
+      letter-spacing: normal !important;
+    }
+
     tfoot {
       display: table-footer-group;
     }

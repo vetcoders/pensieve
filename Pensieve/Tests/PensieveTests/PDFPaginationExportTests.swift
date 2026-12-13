@@ -252,9 +252,11 @@ final class PDFPaginationExportTests: XCTestCase {
     file: StaticString = #filePath,
     line: UInt = #line
   ) throws -> Int {
+    let preview = String((pdf.string ?? "").prefix(400))
+      .replacingOccurrences(of: "\n", with: " ⏎ ")
     let selection = try XCTUnwrap(
       pdf.findString(marker).first,
-      "Missing PDF text: \(marker). Pages: \(pdf.pageCount). Text preview: \(String((pdf.string ?? "").prefix(400)))",
+      "Missing PDF text: \(marker). Pages: \(pdf.pageCount). Text preview: \(preview)",
       file: file,
       line: line
     )
