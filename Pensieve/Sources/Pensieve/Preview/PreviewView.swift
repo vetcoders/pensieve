@@ -22,9 +22,14 @@ struct PreviewView: View {
   @EnvironmentObject private var themeManager: ThemeManager
   @EnvironmentObject private var controller: AppController
   private let scrollSyncCoordinator: ScrollSyncCoordinator?
+  private let continuityStore: PreviewContinuityStore?
 
-  init(scrollSyncCoordinator: ScrollSyncCoordinator? = nil) {
+  init(
+    scrollSyncCoordinator: ScrollSyncCoordinator? = nil,
+    continuityStore: PreviewContinuityStore? = nil
+  ) {
     self.scrollSyncCoordinator = scrollSyncCoordinator
+    self.continuityStore = continuityStore
   }
 
   var body: some View {
@@ -39,6 +44,7 @@ struct PreviewView: View {
       autoReload: appState.previewAutoReload,
       refreshToken: appState.previewRefreshToken,
       scrollSyncCoordinator: scrollSyncCoordinator,
+      continuityStore: continuityStore,
       onTaskToggle: { [weak controller] click in
         controller?.togglePreviewTask(click)
       }
@@ -64,6 +70,7 @@ struct PreviewRepresentable: NSViewRepresentable {
   let autoReload: Bool
   let refreshToken: Int
   let scrollSyncCoordinator: ScrollSyncCoordinator?
+  var continuityStore: PreviewContinuityStore? = nil
   var onTaskToggle: ((TaskListToggle.Click) -> Void)? = nil
 
   /// Base URL for relative resource resolution inside the preview WebView.
@@ -83,7 +90,8 @@ struct PreviewRepresentable: NSViewRepresentable {
   }
 
   func makeNSView(context: Context) -> PreviewWebView {
-    let view = PreviewWebView(frame: .zero)
+    let view = PreviewWebView(frame: .zero, continuityStore: continuityStore)
+    view.applyThemeChrome(for: skin)
     view.onTaskToggle = onTaskToggle
     context.coordinator.attach(view: view)
     context.coordinator.submit(request: currentRequest, autoReload: autoReload, initial: true)
@@ -145,6 +153,13 @@ struct PreviewRepresentable: NSViewRepresentable {
 
     func attach(view: PreviewWebView) {
       previewView = view
+      if let seededRequest = view.adoptedAppliedRequest,
+        let seededDocument = view.adoptedLastDocument
+      {
+        pipeline.seedAppliedState(request: seededRequest, document: seededDocument)
+        lastAccepted = seededRequest
+      }
+      view.appliedRequestProvider = { [weak self] in self?.pipeline.lastApplied }
       pipeline.attach(sink: view)
       scrollSyncCoordinator?.attachPreviewTarget(view)
     }

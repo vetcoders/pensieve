@@ -14,6 +14,196 @@ private final class PreviewTaskMessageRelay: NSObject, WKScriptMessageHandler {
   }
 }
 
+/// Passive scroll-state relay (preview -> continuity store only). Never feeds
+/// back into `ScrollSyncCoordinator` or the source editor; exists solely to
+/// preserve the reader's preview position across reloads and mode round-trips.
+private final class PreviewScrollMessageRelay: NSObject, WKScriptMessageHandler {
+  weak var view: PreviewWebView?
+
+  func userContentController(
+    _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
+  ) {
+    guard message.frameInfo.isMainFrame else { return }
+    view?.handleScrollStateMessage(message.body)
+  }
+}
+
+/// Logical document identity for saved preview scroll state.
+/// Deliberately excludes `refreshToken` so mode switches and manual refreshes
+/// restore the same document's scroll position, while opening another document
+/// resets scroll cleanly to top.
+struct PreviewScrollDocumentKey: Equatable, Sendable {
+  let documentID: UUID?
+  let sourceURL: URL?
+
+  init(documentID: UUID?, sourceURL: URL?) {
+    self.documentID = documentID
+    self.sourceURL = sourceURL
+  }
+
+  init(document: PreviewDocument) {
+    self.documentID = document.documentID
+    self.sourceURL = document.sourceURL
+  }
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    if lhs.documentID != nil || rhs.documentID != nil {
+      return lhs.documentID == rhs.documentID
+    }
+    return lhs.sourceURL == rhs.sourceURL
+  }
+}
+
+/// Snapshot of the preview's vertical viewport scroll plus per-table horizontal
+/// scroll offsets (`.vc-table-scroll` keyed by `data-vc-block`, with index
+/// fallback when block indices shift).
+struct PreviewScrollState: Equatable, Sendable {
+  var scrollX: Double
+  var scrollY: Double
+  var tableScrollLeftByBlock: [String: Double]
+  var tableScrollLeftByIndex: [Double]
+
+  static let zero = PreviewScrollState(
+    scrollX: 0,
+    scrollY: 0,
+    tableScrollLeftByBlock: [:],
+    tableScrollLeftByIndex: []
+  )
+
+  var hasNonZeroScroll: Bool {
+    scrollX > 0
+      || scrollY > 0
+      || tableScrollLeftByBlock.values.contains(where: { $0 > 0 })
+      || tableScrollLeftByIndex.contains(where: { $0 > 0 })
+  }
+}
+
+/// Reusable live `WKWebView` session owned by `PreviewContinuityStore` so
+/// toggling `.split` ↔ `.preview` transfers the already-loaded `WKWebView`
+/// directly into the new pane without destroying WebContent, flashing blank,
+/// re-parsing markdown, or losing reading position.
+@MainActor
+final class PreviewWebSession {
+  let webView: WKWebView
+  fileprivate let taskMessageRelay: PreviewTaskMessageRelay
+  fileprivate let scrollMessageRelay: PreviewScrollMessageRelay
+  weak var owner: PreviewWebView?
+  fileprivate var loadedIdentity: PreviewLoadIdentity?
+  var lastDocument: PreviewDocument?
+  var lastAppliedRequest: PreviewRenderRequest?
+  var appliedStyleHTML: String?
+  var hasInjectedKaTeX = false
+  var activeNavigation: WKNavigation?
+  var navigationDocument: PreviewDocument?
+  var automaticRecoveryCount = 0
+  var isRecoveryPaused = false
+  var hasDeferredLoadWhileUnselected = false
+  private(set) var isInvalidated = false
+
+  init() {
+    let taskMessages = PreviewTaskMessageRelay()
+    let scrollMessages = PreviewScrollMessageRelay()
+    self.taskMessageRelay = taskMessages
+    self.scrollMessageRelay = scrollMessages
+    self.webView = PreviewWebView.makeConfiguredWebView(
+      taskMessages: taskMessages,
+      scrollMessages: scrollMessages)
+  }
+
+  func invalidate() {
+    guard !isInvalidated else { return }
+    isInvalidated = true
+    owner = nil
+    taskMessageRelay.view = nil
+    scrollMessageRelay.view = nil
+    webView.navigationDelegate = nil
+    webView.configuration.userContentController.removeScriptMessageHandler(
+      forName: PreviewWebView.taskMessageName)
+    webView.configuration.userContentController.removeScriptMessageHandler(
+      forName: PreviewWebView.scrollStateMessageName)
+    webView.stopLoading()
+    webView.removeFromSuperview()
+  }
+}
+
+/// Per-window continuity host owned by `EditorPreviewSplit` (outside SwiftUI
+/// `@Observable` tracking so updates during layout never trigger re-renders).
+///
+/// Holds two complementary layers of continuity:
+///   1. A reusable `PreviewWebSession` kept alive across `.split` ↔ `.preview`
+///      transitions (zero reload, zero blank flash, pixel-exact scroll).
+///   2. A `PreviewScrollState` safety net keyed by `PreviewScrollDocumentKey`
+///      that restores vertical + horizontal table scroll after full reloads or
+///      round-trips through `.source` / `.focus`, and resets immediately when
+///      switching to a different document.
+@MainActor
+final class PreviewContinuityStore {
+  private(set) var scrollDocumentKey: PreviewScrollDocumentKey?
+  private(set) var savedScrollState: PreviewScrollState?
+  private(set) var liveSession: PreviewWebSession?
+  private(set) var keepsLiveSession = false
+
+  isolated deinit {
+    liveSession?.invalidate()
+  }
+
+  func syncActiveDocument(_ key: PreviewScrollDocumentKey) {
+    if scrollDocumentKey != key {
+      scrollDocumentKey = key
+      savedScrollState = nil
+    }
+  }
+
+  func resetScrollState() {
+    scrollDocumentKey = nil
+    savedScrollState = nil
+  }
+
+  func recordScrollState(_ state: PreviewScrollState, for key: PreviewScrollDocumentKey) {
+    if let activeKey = scrollDocumentKey, activeKey != key {
+      return
+    }
+    scrollDocumentKey = key
+    savedScrollState = state
+  }
+
+  func savedScrollState(for key: PreviewScrollDocumentKey) -> PreviewScrollState? {
+    guard scrollDocumentKey == key, let state = savedScrollState, state.hasNonZeroScroll else {
+      return nil
+    }
+    return state
+  }
+
+  func setKeepsLiveSession(_ keep: Bool) {
+    keepsLiveSession = keep
+    if !keep, let session = liveSession, session.owner == nil {
+      invalidateLiveSession()
+    }
+  }
+
+  func configureForLayout(keepsLiveSession keep: Bool, resetScroll: Bool = false) {
+    setKeepsLiveSession(keep)
+    if resetScroll {
+      resetScrollState()
+    }
+  }
+
+  func acquireSession(createsWebContent: Bool) -> PreviewWebSession? {
+    guard createsWebContent else { return nil }
+    if let existing = liveSession, !existing.isInvalidated {
+      return existing
+    }
+    let session = PreviewWebSession()
+    liveSession = session
+    return session
+  }
+
+  func invalidateLiveSession() {
+    liveSession?.invalidate()
+    liveSession = nil
+  }
+}
+
 /// AppKit-side preview sink.
 ///
 /// Owns a WKWebView and the viewport / external-link bridge surface. This is
@@ -28,7 +218,9 @@ private final class PreviewTaskMessageRelay: NSObject, WKScriptMessageHandler {
 ///   • Routes activated `http(s)` / `mailto` links to `NSWorkspace` instead of
 ///     navigating the WebView itself.
 final class PreviewWebView: NSView {
-  private let webView: WKWebView?
+  private var webView: WKWebView?
+  private weak var continuityStore: PreviewContinuityStore?
+  private var adoptedSession: PreviewWebSession?
   private let recoveryNotice = NSStackView()
   private var loadGeneration: UInt64 = 0
   private var updateInFlight = false
@@ -45,6 +237,14 @@ final class PreviewWebView: NSView {
   /// Stylesheet the loaded page is known to carry, so a same-identity edit can
   /// skip re-shipping an unchanged (and font-payload-heavy) style block.
   private var appliedStyleHTML: String?
+  /// Tracks whether the currently loaded page already carries the bundled KaTeX
+  /// CSS + JS runtime (~640 KB) so subsequent edits only re-invoke math rendering.
+  private var hasInjectedKaTeX = false
+  /// Request already rendered into an adopted live session when mounting after
+  /// a `.split` ↔ `.preview` toggle.
+  private(set) var adoptedAppliedRequest: PreviewRenderRequest?
+  var adoptedLastDocument: PreviewDocument? { adoptedSession != nil ? lastDocument : nil }
+  var appliedRequestProvider: (() -> PreviewRenderRequest?)?
   /// Last skin `applyThemeChrome` was asked for, so a re-parent can re-assert the
   /// chrome without waiting for a document the render dedupe may never send.
   private var assertedSkin: PensieveTheme?
@@ -74,6 +274,8 @@ final class PreviewWebView: NSView {
   // Test seam: observes the in-place update script without a live WebContent process.
   var inPlaceUpdateObserver: ((String) -> Void)?
   var updateScriptEvaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
+  // Test seam: observes saved scroll restoration scripts after full-page loads.
+  var scrollRestoreScriptEvaluator: ((String) -> Void)?
   /// A task checkbox was clicked: its `data-vc-task` number, the state the
   /// page showed before the click, and the name it was drawn with. The preview
   /// only reports; the owner of the document buffer decides whether the source
@@ -81,6 +283,7 @@ final class PreviewWebView: NSView {
   var onTaskToggle: ((TaskListToggle.Click) -> Void)?
 
   static let taskMessageName = "vcTask"
+  static let scrollStateMessageName = "vcScrollState"
   /// Root-element attribute naming the buffer a page was rendered from.
   static let documentAttributeName = "data-vc-document"
   /// Delegated at the document, so it keeps working after an in-place update
@@ -104,6 +307,81 @@ final class PreviewWebView: NSView {
     }, false);
     """
 
+  /// Passive scroll-state observer that debounces viewport and `.vc-table-scroll`
+  /// scroll positions into `PreviewContinuityStore`. Strictly passive: never
+  /// drives editor scroll or touches `ScrollSyncCoordinator`.
+  static let scrollObserverScript = """
+    (function() {
+      if (window.__vcScrollObserverInstalled) return;
+      window.__vcScrollObserverInstalled = true;
+      let timer = null;
+      function collectAndPost() {
+        timer = null;
+        if (!window.webkit || !window.webkit.messageHandlers || !window.webkit.messageHandlers.\(scrollStateMessageName)) {
+          return;
+        }
+        const byBlock = {};
+        const byIndex = [];
+        const article = document.querySelector('article.markdown-body');
+        if (article) {
+          const containers = article.querySelectorAll('.vc-table-scroll');
+          for (let i = 0; i < containers.length; i += 1) {
+            const el = containers[i];
+            const left = el.scrollLeft || 0;
+            byIndex.push(left);
+            if (left > 0) {
+              const blockKey = el.getAttribute('data-vc-block');
+              if (blockKey !== null && blockKey !== '') {
+                byBlock[blockKey] = left;
+              }
+            }
+          }
+        }
+        window.webkit.messageHandlers.\(scrollStateMessageName).postMessage({
+          x: window.scrollX || 0,
+          y: window.scrollY || 0,
+          byBlock: byBlock,
+          byIndex: byIndex,
+          document: document.documentElement.getAttribute('\(documentAttributeName)') || ''
+        });
+      }
+      function schedule() {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+        timer = setTimeout(collectAndPost, 80);
+      }
+      window.addEventListener('scroll', schedule, { passive: true });
+      document.addEventListener('scroll', function(event) {
+        const target = event.target;
+        if (target && target.classList && target.classList.contains('vc-table-scroll')) {
+          schedule();
+        }
+      }, { passive: true, capture: true });
+    })();
+    """
+
+  fileprivate static func makeConfiguredWebView(
+    taskMessages: PreviewTaskMessageRelay,
+    scrollMessages: PreviewScrollMessageRelay
+  ) -> WKWebView {
+    let configuration = WKWebViewConfiguration()
+    configuration.userContentController.add(taskMessages, name: Self.taskMessageName)
+    configuration.userContentController.add(scrollMessages, name: Self.scrollStateMessageName)
+    configuration.userContentController.addUserScript(
+      WKUserScript(
+        source: Self.taskClickScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+    configuration.userContentController.addUserScript(
+      WKUserScript(
+        source: Self.scrollObserverScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+    let webView = WKWebView(frame: .zero, configuration: configuration)
+    webView.setValue(false, forKey: "drawsBackground")
+    webView.underPageBackgroundColor = WindowChromeRecipe.titlebarGlassBackingColor(for: .default)
+    webView.setAccessibilityIdentifier("pensieve.preview")
+    webView.translatesAutoresizingMaskIntoConstraints = false
+    return webView
+  }
+
   /// Decodes a page message. The page is rendered from arbitrary markdown, so
   /// nothing here is trusted beyond "task N, named L, was shown as S".
   func handleTaskMessage(_ body: Any) {
@@ -117,28 +395,102 @@ final class PreviewWebView: NSView {
       TaskListToggle.Click(index: index, shown: state, label: label, document: document))
   }
 
+  /// Decodes a passive scroll-state snapshot from the page and persists it on
+  /// `continuityStore` for the currently active document only.
+  func handleScrollStateMessage(_ body: Any) {
+    guard !isInvalidated, let continuityStore, let payload = body as? [String: Any] else { return }
+    let messageDocumentID = (payload["document"] as? String).flatMap(UUID.init(uuidString:))
+    if let activeDocID = lastDocument?.documentID,
+      let messageDocumentID,
+      activeDocID != messageDocumentID
+    {
+      return
+    }
+    let scrollX = (payload["x"] as? NSNumber)?.doubleValue ?? 0
+    let scrollY = (payload["y"] as? NSNumber)?.doubleValue ?? 0
+    var byBlock: [String: Double] = [:]
+    if let rawByBlock = payload["byBlock"] as? [String: Any] {
+      for (key, value) in rawByBlock {
+        if let number = (value as? NSNumber)?.doubleValue, number.isFinite, number > 0 {
+          byBlock[key] = number
+        }
+      }
+    }
+    var byIndex: [Double] = []
+    if let rawByIndex = payload["byIndex"] as? [Any] {
+      byIndex.reserveCapacity(rawByIndex.count)
+      for value in rawByIndex {
+        let number = (value as? NSNumber)?.doubleValue ?? 0
+        byIndex.append(number.isFinite ? max(0, number) : 0)
+      }
+    }
+    let key = PreviewScrollDocumentKey(
+      documentID: messageDocumentID ?? lastDocument?.documentID,
+      sourceURL: lastDocument?.sourceURL)
+    let state = PreviewScrollState(
+      scrollX: scrollX.isFinite ? max(0, scrollX) : 0,
+      scrollY: scrollY.isFinite ? max(0, scrollY) : 0,
+      tableScrollLeftByBlock: byBlock,
+      tableScrollLeftByIndex: byIndex)
+    continuityStore.recordScrollState(state, for: key)
+  }
+
   override convenience init(frame frameRect: NSRect) {
-    self.init(frame: frameRect, createsWebContent: true)
+    self.init(frame: frameRect, createsWebContent: true, continuityStore: nil)
+  }
+
+  convenience init(frame frameRect: NSRect, continuityStore: PreviewContinuityStore?) {
+    self.init(frame: frameRect, createsWebContent: true, continuityStore: continuityStore)
   }
 
   /// State-machine tests run without starting a WebKit helper process.
-  init(frame frameRect: NSRect, createsWebContent: Bool) {
-    let configuration = WKWebViewConfiguration()
-    let taskMessages = PreviewTaskMessageRelay()
-    configuration.userContentController.add(taskMessages, name: Self.taskMessageName)
-    configuration.userContentController.addUserScript(
-      WKUserScript(
-        source: Self.taskClickScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-    webView = createsWebContent ? WKWebView(frame: .zero, configuration: configuration) : nil
+  init(
+    frame frameRect: NSRect,
+    createsWebContent: Bool,
+    continuityStore: PreviewContinuityStore? = nil
+  ) {
+    self.continuityStore = continuityStore
+    let session = continuityStore?.acquireSession(createsWebContent: createsWebContent)
+    self.adoptedSession = session
+    var standaloneTaskMessages: PreviewTaskMessageRelay?
+    var standaloneScrollMessages: PreviewScrollMessageRelay?
+    if let session {
+      webView = session.webView
+    } else if createsWebContent {
+      let taskMessages = PreviewTaskMessageRelay()
+      let scrollMessages = PreviewScrollMessageRelay()
+      standaloneTaskMessages = taskMessages
+      standaloneScrollMessages = scrollMessages
+      webView = Self.makeConfiguredWebView(
+        taskMessages: taskMessages,
+        scrollMessages: scrollMessages)
+    } else {
+      webView = nil
+    }
     super.init(frame: frameRect)
-    taskMessages.view = self
 
-    if let webView {
-      webView.setValue(false, forKey: "drawsBackground")
-      webView.underPageBackgroundColor = WindowChromeRecipe.titlebarGlassBackingColor(for: .default)
-      webView.setAccessibilityIdentifier("pensieve.preview")
-      webView.translatesAutoresizingMaskIntoConstraints = false
-      webView.navigationDelegate = self
+    if let session {
+      if let previousOwner = session.owner, previousOwner !== self {
+        previousOwner.relinquishSessionForHandoff()
+      }
+      loadedIdentity = session.loadedIdentity
+      lastDocument = session.lastDocument
+      adoptedAppliedRequest = session.lastAppliedRequest
+      appliedStyleHTML = session.appliedStyleHTML
+      hasInjectedKaTeX = session.hasInjectedKaTeX
+      activeNavigation = session.activeNavigation
+      navigationDocument = session.navigationDocument
+      automaticRecoveryCount = session.automaticRecoveryCount
+      isRecoveryPaused = session.isRecoveryPaused
+      hasDeferredLoadWhileUnselected = session.hasDeferredLoadWhileUnselected
+      session.owner = self
+      session.taskMessageRelay.view = self
+      session.scrollMessageRelay.view = self
+      session.webView.navigationDelegate = self
+    } else {
+      standaloneTaskMessages?.view = self
+      standaloneScrollMessages?.view = self
+      webView?.navigationDelegate = self
     }
 
     let message = NSTextField(
@@ -151,7 +503,7 @@ final class PreviewWebView: NSView {
     recoveryNotice.spacing = 12
     recoveryNotice.addArrangedSubview(message)
     recoveryNotice.addArrangedSubview(reload)
-    recoveryNotice.isHidden = true
+    recoveryNotice.isHidden = !isRecoveryPaused
     addSubview(recoveryNotice)
     recoveryNotice.translatesAutoresizingMaskIntoConstraints = false
     NSLayoutConstraint.activate([
@@ -161,6 +513,7 @@ final class PreviewWebView: NSView {
       recoveryNotice.widthAnchor.constraint(lessThanOrEqualTo: widthAnchor, multiplier: 0.9),
     ])
     attachWebViewIfNeeded()
+    webView?.isHidden = isRecoveryPaused
     // The controller's own `scriptEvaluator` is the single injectable seam for
     // glass-script choreography (see PreviewThemeTests); here it always targets
     // the live WKWebView.
@@ -244,6 +597,7 @@ final class PreviewWebView: NSView {
   /// WKWebView process stay stable while typing.
   func load(document: PreviewDocument) {
     guard !isInvalidated else { return }
+    continuityStore?.syncActiveDocument(PreviewScrollDocumentKey(document: document))
     lastDocument = document
     applyThemeChrome(for: document.skin)
     let identity = PreviewLoadIdentity(document: document)
@@ -530,25 +884,130 @@ final class PreviewWebView: NSView {
     loadFullPage(document, identity: PreviewLoadIdentity(document: document))
   }
 
+  /// Transfers ownership of the shared `PreviewWebSession` without stopping or
+  /// destroying `WKWebView`, preserving its DOM and scroll state for the next
+  /// `PreviewWebView` mounting across `.split` ↔ `.preview`.
+  func relinquishSessionForHandoff() {
+    guard let session = adoptedSession else { return }
+    session.loadedIdentity = loadedIdentity
+    session.lastDocument = lastDocument
+    session.lastAppliedRequest = appliedRequestProvider?() ?? adoptedAppliedRequest
+    session.appliedStyleHTML = appliedStyleHTML
+    session.hasInjectedKaTeX = hasInjectedKaTeX
+    session.activeNavigation = activeNavigation
+    session.navigationDocument = navigationDocument
+    session.automaticRecoveryCount = automaticRecoveryCount
+    session.isRecoveryPaused = isRecoveryPaused
+    session.hasDeferredLoadWhileUnselected = hasDeferredLoadWhileUnselected
+    NSLayoutConstraint.deactivate(webViewConstraints)
+    webViewConstraints.removeAll()
+    if session.webView.superview === self {
+      session.webView.removeFromSuperview()
+    }
+    if session.owner === self {
+      session.webView.navigationDelegate = nil
+      session.taskMessageRelay.view = nil
+      session.scrollMessageRelay.view = nil
+      session.owner = nil
+    }
+    adoptedSession = nil
+    webView = nil
+  }
+
   /// SwiftUI dismantling is final for this sink. Late WebKit callbacks cannot
   /// restart a detached preview or retain its latest document indefinitely.
+  /// When a live session is being preserved across `.split` ↔ `.preview`,
+  /// ownership is relinquished instead of tearing down WebContent.
   func invalidate() {
     guard !isInvalidated else { return }
     isInvalidated = true
     stopObservingTabVisibility()
     loadGeneration &+= 1
     updateInFlight = false
+    if adoptedSession != nil {
+      if continuityStore?.keepsLiveSession == true {
+        relinquishSessionForHandoff()
+      } else {
+        NSLayoutConstraint.deactivate(webViewConstraints)
+        webViewConstraints.removeAll()
+        continuityStore?.invalidateLiveSession()
+        adoptedSession = nil
+        webView = nil
+      }
+    } else if let standaloneWebView = webView {
+      standaloneWebView.navigationDelegate = nil
+      standaloneWebView.configuration.userContentController.removeScriptMessageHandler(
+        forName: Self.taskMessageName)
+      standaloneWebView.configuration.userContentController.removeScriptMessageHandler(
+        forName: Self.scrollStateMessageName)
+      standaloneWebView.stopLoading()
+      webView = nil
+    }
     activeNavigation = nil
     navigationDocument = nil
     lastDocument = nil
+    adoptedAppliedRequest = nil
+    appliedRequestProvider = nil
     loadedIdentity = nil
     appliedStyleHTML = nil
-    webView?.navigationDelegate = nil
-    webView?.configuration.userContentController.removeScriptMessageHandler(
-      forName: Self.taskMessageName)
+    hasInjectedKaTeX = false
     onTaskToggle = nil
-    webView?.stopLoading()
     titlebarGlassController.invalidate()
+  }
+
+  /// Builds the JS snippet that restores a saved vertical + per-table horizontal
+  /// scroll state after a full-page load (`.split` → `.source` → `.preview`,
+  /// manual refresh, or WebContent recovery).
+  static func scrollRestoreScript(for state: PreviewScrollState) -> String {
+    let byBlockJSON = javaScriptJSONLiteral(state.tableScrollLeftByBlock)
+    let byIndexJSON = javaScriptJSONLiteral(state.tableScrollLeftByIndex)
+    let targetX = state.scrollX.isFinite ? max(0, state.scrollX) : 0
+    let targetY = state.scrollY.isFinite ? max(0, state.scrollY) : 0
+    return """
+      (function() {
+        const targetX = \(targetX);
+        const targetY = \(targetY);
+        const byBlock = \(byBlockJSON);
+        const byIndex = \(byIndexJSON);
+        const applyScroll = function() {
+          const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+          window.scrollTo(targetX, Math.min(targetY, maxY));
+          const article = document.querySelector('article.markdown-body');
+          if (!article) return;
+          const containers = article.querySelectorAll('.vc-table-scroll');
+          containers.forEach(function(el, index) {
+            const blockKey = el.getAttribute('data-vc-block');
+            let savedLeft = 0;
+            if (blockKey !== null && blockKey !== '' && Object.prototype.hasOwnProperty.call(byBlock, blockKey)) {
+              savedLeft = Number(byBlock[blockKey]) || 0;
+            } else if (index < byIndex.length) {
+              savedLeft = Number(byIndex[index]) || 0;
+            }
+            if (savedLeft > 0) {
+              const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+              el.scrollLeft = Math.min(savedLeft, maxX);
+            }
+          });
+        };
+        applyScroll();
+        requestAnimationFrame(applyScroll);
+        return true;
+      })();
+      """
+  }
+
+  func restoreSavedScrollIfNeeded(for document: PreviewDocument) {
+    guard !isInvalidated, !isRecoveryPaused, !isUnselectedTabWindow else { return }
+    guard
+      let savedState = continuityStore?.savedScrollState(
+        for: PreviewScrollDocumentKey(document: document))
+    else { return }
+    let script = Self.scrollRestoreScript(for: savedState)
+    if let scrollRestoreScriptEvaluator {
+      scrollRestoreScriptEvaluator(script)
+    } else {
+      webView?.evaluateJavaScript(script, completionHandler: nil)
+    }
   }
 
   // Scroll sync is deliberately ONE-WAY (editor → preview). The preview-side
@@ -581,6 +1040,9 @@ final class PreviewWebView: NSView {
     // The full HTML embeds this stylesheet inline, so the page carries it
     // already — the next same-identity edit has nothing to re-ship.
     appliedStyleHTML = document.styleHTML
+    hasInjectedKaTeX =
+      document.containsMath
+      && ((document.katexCSS?.isEmpty == false) || (document.katexJavaScript?.isEmpty == false))
     titlebarGlassController.fullPageLoadDidStart()
     fullPageLoadObserver?(document)
   }
@@ -588,6 +1050,18 @@ final class PreviewWebView: NSView {
   private func updateLoadedPage(_ document: PreviewDocument) {
     updateInFlight = true
     let generation = loadGeneration
+    let katexInjection = katexUpdateScript(for: document)
+    let mathRenderScript: String
+    if document.containsMath {
+      if katexInjection.isEmpty && hasInjectedKaTeX {
+        mathRenderScript =
+          "if (typeof window.vcRenderMath === 'function') { window.vcRenderMath(); }"
+      } else {
+        mathRenderScript = Self.mathBootstrapScript
+      }
+    } else {
+      mathRenderScript = ""
+    }
     let script = """
       (function() {
         const previousX = window.scrollX || 0;
@@ -596,6 +1070,17 @@ final class PreviewWebView: NSView {
         if (!article) {
           return false;
         }
+
+        const previousTableScrollByBlock = Object.create(null);
+        const previousTableScrollByIndex = [];
+        article.querySelectorAll('.vc-table-scroll').forEach(function(el) {
+          const left = el.scrollLeft || 0;
+          previousTableScrollByIndex.push(left);
+          const blockKey = el.getAttribute('data-vc-block');
+          if (blockKey !== null && blockKey !== '') {
+            previousTableScrollByBlock[blockKey] = left;
+          }
+        });
 
       \(styleUpdateScript(for: document))
         article.innerHTML = \(PreviewWebView.javaScriptStringLiteral(document.bodyHTML));
@@ -607,32 +1092,27 @@ final class PreviewWebView: NSView {
           document.head.appendChild(script);
         }
 
-        const katexCSS = \(PreviewWebView.javaScriptStringLiteral(document.katexCSS ?? ""));
-        if (katexCSS) {
-          let katexStyle = document.getElementById('vc-katex-style');
-          if (!katexStyle) {
-            katexStyle = document.createElement('style');
-            katexStyle.id = 'vc-katex-style';
-            document.head.appendChild(katexStyle);
-          }
-          if (katexStyle.textContent !== katexCSS) {
-            katexStyle.textContent = katexCSS;
-          }
-        }
+      \(katexInjection)
 
-        const katexRuntime = \(PreviewWebView.javaScriptStringLiteral(document.katexJavaScript ?? ""));
-        if (katexRuntime && !window.katex) {
-          const script = document.createElement('script');
-          script.text = katexRuntime;
-          document.head.appendChild(script);
-        }
-
-        \(document.containsMath ? Self.mathBootstrapScript : "")
+        \(mathRenderScript)
         \(document.mermaidJavaScript == nil ? "" : Self.mermaidBootstrapScript)
 
         requestAnimationFrame(function() {
           const maxY = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
           window.scrollTo(previousX, Math.min(previousY, maxY));
+          article.querySelectorAll('.vc-table-scroll').forEach(function(el, index) {
+            const blockKey = el.getAttribute('data-vc-block');
+            let savedLeft = 0;
+            if (blockKey !== null && blockKey !== '' && Object.prototype.hasOwnProperty.call(previousTableScrollByBlock, blockKey)) {
+              savedLeft = previousTableScrollByBlock[blockKey];
+            } else if (index < previousTableScrollByIndex.length) {
+              savedLeft = previousTableScrollByIndex[index];
+            }
+            if (savedLeft > 0) {
+              const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+              el.scrollLeft = Math.min(savedLeft, maxX);
+            }
+          });
         });
         return true;
       })();
@@ -654,6 +1134,38 @@ final class PreviewWebView: NSView {
       }
       webView?.evaluateJavaScript(script, completionHandler: webKitCompletion)
     }
+  }
+
+  /// Injects the ~640 KB KaTeX stylesheet + JS runtime at most once per loaded
+  /// page. Subsequent edits of a document containing math skip re-serializing
+  /// the payload across the WebKit bridge and only invoke `window.vcRenderMath`.
+  private func katexUpdateScript(for document: PreviewDocument) -> String {
+    guard document.containsMath, !hasInjectedKaTeX else { return "" }
+    let cssPayload = document.katexCSS ?? ""
+    let jsPayload = document.katexJavaScript ?? ""
+    guard !cssPayload.isEmpty || !jsPayload.isEmpty else { return "" }
+    hasInjectedKaTeX = true
+    return """
+        const katexCSS = \(PreviewWebView.javaScriptStringLiteral(cssPayload));
+        if (katexCSS) {
+          let katexStyle = document.getElementById('vc-katex-style');
+          if (!katexStyle) {
+            katexStyle = document.createElement('style');
+            katexStyle.id = 'vc-katex-style';
+            document.head.appendChild(katexStyle);
+          }
+          if (katexStyle.textContent !== katexCSS) {
+            katexStyle.textContent = katexCSS;
+          }
+        }
+
+        const katexRuntime = \(PreviewWebView.javaScriptStringLiteral(jsPayload));
+        if (katexRuntime && !window.katex) {
+          const script = document.createElement('script');
+          script.text = katexRuntime;
+          document.head.appendChild(script);
+        }
+      """
   }
 
   /// The `<style>` half of the in-place update — omitted entirely when the loaded
@@ -923,8 +1435,47 @@ final class PreviewWebView: NSView {
 
       .markdown-body a {
         color: var(--vc-preview-link) !important;
+        border: none;
+        margin: 0;
         overflow-wrap: anywhere;
         word-break: break-word;
+      }
+
+      .markdown-body a:hover,
+      .markdown-body a:active {
+        background: transparent;
+        background-image: none;
+        box-shadow: none;
+        text-shadow: none;
+        border: none;
+        border-radius: 0;
+        padding: 0;
+        margin: 0;
+        color: var(--vc-preview-link);
+        text-decoration: underline;
+      }
+
+      .markdown-body a.wikilink:hover {
+        background: rgba(75, 107, 251, 0.16);
+        border-radius: 4px;
+        padding: 0 0.18em;
+      }
+
+      .markdown-body kbd {
+        display: inline-block;
+        padding: 0.12em 0.42em;
+        font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, "Cascadia Code", monospace;
+        font-size: 0.85em;
+        line-height: 1.2;
+        color: var(--vc-preview-text);
+        background: var(--vc-preview-code-bg);
+        border: 1px solid var(--vc-preview-border);
+        border-bottom-width: 2px;
+        border-radius: 4px;
+        box-shadow: inset 0 -1px 0 var(--vc-preview-border);
+        text-transform: none;
+        letter-spacing: normal;
+        vertical-align: baseline;
       }
 
       .markdown-body code,
@@ -1024,23 +1575,69 @@ final class PreviewWebView: NSView {
 
       .markdown-body .vc-table-scroll,
       .markdown-body div[data-vc-block]:has(table) {
+        display: block;
         max-width: 100%;
         overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
       }
 
-      .markdown-body div[data-vc-block] table {
+      .markdown-body .vc-table-scroll::-webkit-scrollbar {
+        height: 8px;
+      }
+
+      .markdown-body .vc-table-scroll::-webkit-scrollbar-track {
+        background: color-mix(in srgb, var(--vc-preview-border) 35%, transparent);
+        border-radius: 4px;
+      }
+
+      .markdown-body .vc-table-scroll::-webkit-scrollbar-thumb {
+        background: color-mix(in srgb, var(--vc-preview-muted) 55%, var(--vc-preview-border));
+        border-radius: 4px;
+      }
+
+      .markdown-body .vc-table-scroll::-webkit-scrollbar-thumb:hover {
+        background: var(--vc-preview-muted);
+      }
+
+      .markdown-body table {
         display: table;
         width: 100%;
         table-layout: auto;
         border-collapse: collapse;
       }
 
+      .markdown-body .vc-table-scroll table {
+        width: 100%;
+      }
+
+      .markdown-body blockquote table {
+        color: var(--vc-preview-text);
+        font-style: normal;
+      }
+
       .markdown-body table tr {
         background: transparent !important;
       }
 
-      .markdown-body table tr:nth-child(2n) {
+      .markdown-body table tbody tr:nth-child(2n) {
         background: var(--vc-preview-row-alt) !important;
+      }
+
+      .markdown-body table th {
+        text-align: left;
+      }
+
+      .markdown-body thead th {
+        border-bottom: 2px solid var(--vc-preview-border) !important;
+        line-height: 1.35;
+      }
+
+      .markdown-body thead th code {
+        text-transform: none;
+        letter-spacing: normal;
+        font-size: 0.95em;
+        padding: 0.08em 0.35em;
+        border-radius: 3px;
       }
 
       .markdown-body table th,
@@ -1048,6 +1645,11 @@ final class PreviewWebView: NSView {
         padding: 0.3em 0.6em;
         overflow-wrap: normal;
         word-break: normal;
+      }
+
+      .markdown-body table td:empty::after,
+      .markdown-body table th:empty::after {
+        content: "\\00a0";
       }
 
       .markdown-body table .vc-long-token {
@@ -1222,6 +1824,7 @@ final class PreviewWebView: NSView {
           --vc-preview-warning: #8a6a20;
           --vc-preview-positive: #4a5a3c;
           --vc-preview-parchment-bg: #f7f2e4;
+          --vc-preview-thead-text: #5c5246;
           --vc-preview-page-background: var(--vc-preview-parchment-bg);
         }
         .markdown-body {
@@ -1248,13 +1851,17 @@ final class PreviewWebView: NSView {
           border-bottom: 1px solid var(--vc-preview-border) !important;
           border-collapse: collapse;
         }
+        .markdown-body table tbody tr,
+        .markdown-body table tbody tr:nth-child(2n) {
+          background: transparent !important;
+        }
         .markdown-body thead th {
           background: transparent !important;
           border-bottom: 1px solid var(--vc-preview-border) !important;
-          font: 500 0.72em/1 "Newsreader", Georgia, serif;
+          font: 500 0.72em/1.35 "Newsreader", Georgia, serif;
           letter-spacing: 0.09em;
           text-transform: uppercase;
-          color: var(--vc-preview-muted) !important;
+          color: var(--vc-preview-thead-text) !important;
         }
         .markdown-body table td, .markdown-body table th {
           border-left: 0 !important;
@@ -1306,14 +1913,40 @@ final class PreviewWebView: NSView {
           border-radius: 4px;
           border-collapse: separate;
           border-spacing: 0;
-          overflow: hidden;
           font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
           font-size: 0.9em;
           font-variant-numeric: tabular-nums;
         }
+        .markdown-body table th,
+        .markdown-body table td {
+          border-top: 0 !important;
+          border-left: 0 !important;
+          border-right: 1px solid var(--vc-preview-border) !important;
+          border-bottom: 1px solid var(--vc-preview-border) !important;
+        }
+        .markdown-body table th:last-child,
+        .markdown-body table td:last-child {
+          border-right: 0 !important;
+        }
+        .markdown-body table tbody tr:last-child td {
+          border-bottom: 0 !important;
+        }
+        .markdown-body table thead tr:first-child th:first-child {
+          border-top-left-radius: 3px;
+        }
+        .markdown-body table thead tr:first-child th:last-child {
+          border-top-right-radius: 3px;
+        }
+        .markdown-body table tbody tr:last-child td:first-child {
+          border-bottom-left-radius: 3px;
+        }
+        .markdown-body table tbody tr:last-child td:last-child {
+          border-bottom-right-radius: 3px;
+        }
         .markdown-body thead th {
           background: var(--vc-preview-graphite-thead) !important;
-          font: 500 0.72em/1 "JetBrains Mono", monospace;
+          border-bottom: 2px solid color-mix(in srgb, var(--vc-preview-muted) 35%, var(--vc-preview-border)) !important;
+          font: 500 0.72em/1.35 "JetBrains Mono", monospace;
           letter-spacing: 0.1em;
           text-transform: uppercase;
           color: var(--vc-preview-muted) !important;
@@ -1379,11 +2012,37 @@ final class PreviewWebView: NSView {
           border-radius: 7px;
           border-collapse: separate;
           border-spacing: 0;
-          overflow: hidden;
+        }
+        .markdown-body table th,
+        .markdown-body table td {
+          border-top: 0 !important;
+          border-left: 0 !important;
+          border-right: 1px solid var(--vc-preview-border) !important;
+          border-bottom: 1px solid var(--vc-preview-border) !important;
+        }
+        .markdown-body table th:last-child,
+        .markdown-body table td:last-child {
+          border-right: 0 !important;
+        }
+        .markdown-body table tbody tr:last-child td {
+          border-bottom: 0 !important;
+        }
+        .markdown-body table thead tr:first-child th:first-child {
+          border-top-left-radius: 6px;
+        }
+        .markdown-body table thead tr:first-child th:last-child {
+          border-top-right-radius: 6px;
+        }
+        .markdown-body table tbody tr:last-child td:first-child {
+          border-bottom-left-radius: 6px;
+        }
+        .markdown-body table tbody tr:last-child td:last-child {
+          border-bottom-right-radius: 6px;
         }
         .markdown-body thead th {
           background: var(--vc-preview-code-bg) !important;
-          font: 600 0.72em/1 "Archivo", sans-serif;
+          border-bottom: 2px solid var(--vc-preview-border) !important;
+          font: 600 0.72em/1.35 "Archivo", sans-serif;
           letter-spacing: 0.08em;
           text-transform: uppercase;
           color: var(--vc-preview-muted) !important;
@@ -1440,12 +2099,13 @@ final class PreviewWebView: NSView {
         .markdown-body thead th {
           background: transparent !important;
           border-bottom: 1px solid var(--vc-preview-border) !important;
-          font: 600 0.7em/1 "IBM Plex Mono", ui-monospace, monospace;
+          font: 600 0.7em/1.35 "IBM Plex Mono", ui-monospace, monospace;
           letter-spacing: 0.1em;
           text-transform: uppercase;
           color: var(--vc-preview-muted) !important;
         }
-        .markdown-body tbody tr {
+        .markdown-body table tbody tr,
+        .markdown-body table tbody tr:nth-child(2n) {
           background: transparent !important;
           border-bottom: 1px solid #eef1f4 !important;
         }
@@ -1514,6 +2174,11 @@ final class PreviewWebView: NSView {
           text-decoration: none;
           border-bottom: 1px solid #a8a8a8;
         }
+        .markdown-body a:hover,
+        .markdown-body a:active {
+          text-decoration: none;
+          border-bottom: 1px solid var(--vc-preview-text);
+        }
         .markdown-body :not(pre) > code, .markdown-body tt {
           background: var(--vc-preview-code-bg) !important;
           color: var(--vc-preview-text) !important;
@@ -1560,6 +2225,7 @@ final class PreviewWebView: NSView {
           border-bottom: 1px solid var(--vc-preview-border) !important;
           font-weight: 700;
           font-size: 0.8em;
+          line-height: 1.35;
           color: var(--vc-preview-muted) !important;
         }
         .markdown-body table td, .markdown-body table th {
@@ -1579,30 +2245,33 @@ final class PreviewWebView: NSView {
 
   static let mathBootstrapScript: String = """
     (function() {
-      const nodes = Array.from(document.querySelectorAll('[data-vc-math]'));
-      if (!nodes.length) return;
+      window.vcRenderMath = function() {
+        const nodes = Array.from(document.querySelectorAll('[data-vc-math]'));
+        if (!nodes.length) return;
 
-      if (!window.katex || typeof window.katex.render !== 'function') {
-        nodes.forEach(function(node) {
-          node.setAttribute('title', 'KaTeX runtime unavailable');
-        });
-        return;
-      }
-
-      nodes.forEach(function(node) {
-        const tex = node.getAttribute('data-vc-tex') || '';
-        const displayMode = node.getAttribute('data-vc-math') === 'display';
-        try {
-          window.katex.render(tex, node, {
-            displayMode: displayMode,
-            throwOnError: false,
-            strict: false
+        if (!window.katex || typeof window.katex.render !== 'function') {
+          nodes.forEach(function(node) {
+            node.setAttribute('title', 'KaTeX runtime unavailable');
           });
-        } catch (error) {
-          node.classList.add('vc-math-error');
-          node.setAttribute('title', error && error.message ? error.message : String(error));
+          return;
         }
-      });
+
+        nodes.forEach(function(node) {
+          const tex = node.getAttribute('data-vc-tex') || '';
+          const displayMode = node.getAttribute('data-vc-math') === 'display';
+          try {
+            window.katex.render(tex, node, {
+              displayMode: displayMode,
+              throwOnError: false,
+              strict: false
+            });
+          } catch (error) {
+            node.classList.add('vc-math-error');
+            node.setAttribute('title', error && error.message ? error.message : String(error));
+          }
+        });
+      };
+      window.vcRenderMath();
     })();
     """
 
@@ -1719,6 +2388,16 @@ final class PreviewWebView: NSView {
       let literal = String(data: data, encoding: .utf8)
     else {
       return "\"\""
+    }
+    return literal
+  }
+
+  private static func javaScriptJSONLiteral(_ value: Any) -> String {
+    guard
+      let data = try? JSONSerialization.data(withJSONObject: value, options: []),
+      let literal = String(data: data, encoding: .utf8)
+    else {
+      return "{}"
     }
     return literal
   }
@@ -1948,6 +2627,9 @@ extension PreviewWebView: WKNavigationDelegate {
       return
     }
     titlebarGlassController.navigationDidFinish()
+    if let loadedDocument {
+      restoreSavedScrollIfNeeded(for: loadedDocument)
+    }
     if let document = lastDocument, document != loadedDocument, !updateInFlight {
       updateLoadedPage(document)
     }

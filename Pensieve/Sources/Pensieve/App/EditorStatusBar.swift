@@ -25,42 +25,15 @@ struct EditorStatusBar: View {
   static let skinPickerIdentifier = "pensieve.statusbar.skinPicker"
   static let askToggleIdentifier = "pensieve.statusbar.askToggle"
 
-  private var text: String { appState.activeDocumentText }
-
-  private var metrics: DocumentMetrics { DocumentMetrics.measure(text) }
-
-  private var caret: CaretPosition {
-    CaretPosition.resolve(utf16Offset: appState.caretUTF16Offset, in: text)
-  }
-
-  /// Selection length in Unicode scalars (code points), resolved from the
-  /// UTF-16 range AppKit reported. Zero ⇒ the item is hidden.
-  private var selectionCharacters: Int {
-    let length = appState.selectionUTF16Length
-    guard length > 0 else { return 0 }
-    let ns = text as NSString
-    let location = min(max(appState.caretUTF16Offset, 0), ns.length)
-    let clampedLength = min(length, ns.length - location)
-    guard clampedLength > 0 else { return 0 }
-    return ns.substring(with: NSRange(location: location, length: clampedLength))
-      .unicodeScalars.count
-  }
-
   var body: some View {
     HStack(spacing: 14) {
-      item("Mode", appState.mode.label)
+      StatusBarMetricItem(label: "Mode", value: appState.mode.label)
 
-      item("Ln", "\(caret.line):\(caret.column)")
-      if selectionCharacters > 0 {
-        item("Sel", "\(selectionCharacters)")
-      }
+      StatusBarCaretSection()
 
       Spacer(minLength: 8)
 
-      item("Words", "\(metrics.words)")
-      item("Chars", "\(metrics.characters)")
-      item("Lines", "\(metrics.lines)")
-      item("Bytes", "\(metrics.bytes)")
+      StatusBarDocumentMetricsSection()
 
       Spacer(minLength: 8)
 
@@ -100,22 +73,6 @@ struct EditorStatusBar: View {
       Divider()
     }
     .accessibilityIdentifier("pensieve.statusbar")
-  }
-
-  /// A single `label · value` cell, matching the TextForge item shape: a muted
-  /// label and a tabular-figure value so digits don't jitter as they change.
-  @ViewBuilder
-  private func item(_ label: String, _ value: String) -> some View {
-    HStack(spacing: 4) {
-      Text(label)
-        .foregroundStyle(.secondary)
-      Text(value)
-        .foregroundStyle(.primary)
-        .monospacedDigit()
-    }
-    .fixedSize()
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(label): \(value)")
   }
 
   /// The reading-surface chip: `Theme / Flavor` in a hairline capsule that opens
@@ -188,6 +145,67 @@ struct EditorStatusBar: View {
   /// an in-flight Ask is never invisible.
   private var askToggleChip: some View {
     AskToggleChip()
+  }
+}
+
+/// A single `label · value` cell, matching the TextForge item shape: a muted
+/// label and a tabular-figure value so digits don't jitter as they change.
+private struct StatusBarMetricItem: View {
+  let label: String
+  let value: String
+
+  var body: some View {
+    HStack(spacing: 4) {
+      Text(label)
+        .foregroundStyle(.secondary)
+      Text(value)
+        .foregroundStyle(.primary)
+        .monospacedDigit()
+    }
+    .fixedSize()
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("\(label): \(value)")
+  }
+}
+
+/// Isolated caret/selection subview so arrow-key navigation invalidates ONLY
+/// `Ln` / `Sel` and never forces `DocumentMetrics.measure` to re-scan the whole
+/// document.
+private struct StatusBarCaretSection: View {
+  @Environment(AppState.self) private var appState
+
+  var body: some View {
+    let text = appState.activeDocumentText
+    let caret = CaretPosition.resolve(utf16Offset: appState.caretUTF16Offset, in: text)
+    let selectionCharacters = CaretPosition.scalarCount(
+      utf16Offset: appState.caretUTF16Offset,
+      utf16Length: appState.selectionUTF16Length,
+      in: text)
+
+    HStack(spacing: 14) {
+      StatusBarMetricItem(label: "Ln", value: "\(caret.line):\(caret.column)")
+      if selectionCharacters > 0 {
+        StatusBarMetricItem(label: "Sel", value: "\(selectionCharacters)")
+      }
+    }
+  }
+}
+
+/// Isolated document-metrics subview observing only `activeDocumentText` with a
+/// backing `DocumentMetricsCache` so unchanged text (mode switches, theme flips,
+/// caret movement) hits O(1) without rescanning a large buffer.
+private struct StatusBarDocumentMetricsSection: View {
+  @Environment(AppState.self) private var appState
+  @State private var metricsCache = DocumentMetricsCache()
+
+  var body: some View {
+    let metrics = metricsCache.metrics(for: appState.activeDocumentText)
+    HStack(spacing: 14) {
+      StatusBarMetricItem(label: "Words", value: "\(metrics.words)")
+      StatusBarMetricItem(label: "Chars", value: "\(metrics.characters)")
+      StatusBarMetricItem(label: "Lines", value: "\(metrics.lines)")
+      StatusBarMetricItem(label: "Bytes", value: "\(metrics.bytes)")
+    }
   }
 }
 

@@ -172,15 +172,28 @@ struct HTMLEmitter: MarkupVisitor {
   private mutating func tableRow(
     _ row: any Markup, tag: String, alignments: [Table.ColumnAlignment?]
   ) -> String {
-    let cells = row.children.enumerated().map { index, cell -> String in
-      let attribute: String
-      switch alignments.indices.contains(index) ? alignments[index] : nil {
-      case .left: attribute = " style=\"text-align:left\""
-      case .center: attribute = " style=\"text-align:center\""
-      case .right: attribute = " style=\"text-align:right\""
-      case nil: attribute = ""
+    let cells = row.children.enumerated().compactMap { index, cell -> String? in
+      let tableCell = cell as? Table.Cell
+      let colspan = tableCell?.colspan ?? 1
+      let rowspan = tableCell?.rowspan ?? 1
+      guard colspan > 0, rowspan > 0 else { return nil }
+
+      var spanAttributes = ""
+      if colspan > 1 {
+        spanAttributes += " colspan=\"\(colspan)\""
       }
-      let value = (cell as? Table.Cell)?.plainText ?? ""
+      if rowspan > 1 {
+        spanAttributes += " rowspan=\"\(rowspan)\""
+      }
+
+      let alignmentAttribute: String
+      switch alignments.indices.contains(index) ? alignments[index] : nil {
+      case .left: alignmentAttribute = " style=\"text-align:left\""
+      case .center: alignmentAttribute = " style=\"text-align:center\""
+      case .right: alignmentAttribute = " style=\"text-align:right\""
+      case nil: alignmentAttribute = ""
+      }
+      let value = tableCell?.plainText ?? ""
       let wrapping: String
       if value.split(whereSeparator: \.isWhitespace).contains(where: { $0.count > 40 }) {
         wrapping = " class=\"vc-long-token\""
@@ -189,7 +202,7 @@ struct HTMLEmitter: MarkupVisitor {
       } else {
         wrapping = ""
       }
-      return "<\(tag)\(attribute)\(wrapping)>\(visit(cell))</\(tag)>"
+      return "<\(tag)\(spanAttributes)\(alignmentAttribute)\(wrapping)>\(visit(cell))</\(tag)>"
     }.joined()
     return "<tr>\(cells)</tr>"
   }

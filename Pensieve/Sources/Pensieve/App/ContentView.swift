@@ -378,6 +378,7 @@ private struct RecoveredFileBanner: View {
 struct EditorPreviewSplit: View {
   @Environment(AppState.self) private var appState
   @State private var scrollSyncCoordinator = ScrollSyncCoordinator()
+  @State private var previewContinuity = PreviewContinuityStore()
 
   /// Minimum pane width below which `.split` collapses to a single pane.
   /// Two panes × 260 + ~40 chrome = 560; below that, side-by-side stops
@@ -391,7 +392,11 @@ struct EditorPreviewSplit: View {
     }
     .frame(
       minWidth: Self.paneMinWidth, maxWidth: .infinity,
-      minHeight: 0, maxHeight: .infinity)
+      minHeight: 0, maxHeight: .infinity
+    )
+    .onDisappear {
+      previewContinuity.invalidateLiveSession()
+    }
   }
 
   @ViewBuilder
@@ -399,10 +404,18 @@ struct EditorPreviewSplit: View {
     // The launcher-vs-editor split lives in `DocumentWindowSurface` so the
     // new-tab lifecycle can pin it without building a view tree — a staged open
     // is bufferless too, and must not look like the idle empty state.
-    switch DocumentWindowSurface.resolve(
+    let surface = DocumentWindowSurface.resolve(
       isLoading: appState.documentIsLoading,
       hasEditableBuffer: appState.documentHasEditableBuffer)
-    {
+    let keepsLivePreview =
+      surface == .editor
+      && (appState.mode == .preview
+        || (appState.mode == .split && width >= Self.narrowSplitThreshold))
+    let _ = previewContinuity.configureForLayout(
+      keepsLiveSession: keepsLivePreview,
+      resetScroll: surface != .editor)
+
+    switch surface {
     case .opening:
       DocumentOpeningView(title: appState.documentTitle)
     case .launcher:
@@ -414,7 +427,7 @@ struct EditorPreviewSplit: View {
       case .focus:
         FocusedEditorView()
       case .preview:
-        PreviewView()
+        PreviewView(continuityStore: previewContinuity)
       case .split:
         if width < Self.narrowSplitThreshold {
           // Window is too narrow for a real two-pane view; honor the
@@ -429,8 +442,11 @@ struct EditorPreviewSplit: View {
           HSplitView {
             EditorView(scrollSyncCoordinator: scrollSyncCoordinator)
               .frame(minWidth: Self.paneMinWidth, idealWidth: width / 2, maxWidth: .infinity)
-            PreviewView(scrollSyncCoordinator: scrollSyncCoordinator)
-              .frame(minWidth: Self.paneMinWidth, idealWidth: width / 2, maxWidth: .infinity)
+            PreviewView(
+              scrollSyncCoordinator: scrollSyncCoordinator,
+              continuityStore: previewContinuity
+            )
+            .frame(minWidth: Self.paneMinWidth, idealWidth: width / 2, maxWidth: .infinity)
           }
         }
       }

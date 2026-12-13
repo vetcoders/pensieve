@@ -24,15 +24,32 @@ struct DocumentMetrics: Equatable {
   static func measure(_ text: String) -> DocumentMetrics {
     if text.isEmpty { return .empty }
 
-    let characters = text.unicodeScalars.count
     let bytes = text.utf8.count
-
+    var characters = 0
+    var words = 0
     var lines = 1
-    for scalar in text.unicodeScalars where scalar == "\n" {
-      lines += 1
-    }
+    var inWord = false
 
-    let words = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
+    for scalar in text.unicodeScalars {
+      characters += 1
+      let value = scalar.value
+      if value == 0x0A {
+        lines += 1
+        inWord = false
+      } else if value < 0x80 {
+        if value == 0x20 || (value >= 0x09 && value <= 0x0D) {
+          inWord = false
+        } else if !inWord {
+          inWord = true
+          words += 1
+        }
+      } else if scalar.properties.isWhitespace {
+        inWord = false
+      } else if !inWord {
+        inWord = true
+        words += 1
+      }
+    }
 
     return DocumentMetrics(
       characters: characters,
@@ -40,6 +57,28 @@ struct DocumentMetrics: Equatable {
       lines: lines,
       bytes: bytes
     )
+  }
+}
+
+/// Caches `DocumentMetrics` for the last measured `String` value so unrelated
+/// status-bar refreshes (caret movement, mode toggles, theme switches) never
+/// re-scan a large document when its text has not changed. Swift `String`
+/// equality short-circuits in O(1) when both values share the same storage.
+@MainActor
+final class DocumentMetricsCache {
+  private var cachedText: String?
+  private var cachedMetrics: DocumentMetrics = .empty
+  private(set) var recomputationCount: Int = 0
+
+  func metrics(for text: String) -> DocumentMetrics {
+    if let cachedText, cachedText == text {
+      return cachedMetrics
+    }
+    let measured = DocumentMetrics.measure(text)
+    cachedText = text
+    cachedMetrics = measured
+    recomputationCount += 1
+    return measured
   }
 }
 
@@ -58,18 +97,84 @@ struct CaretPosition: Equatable {
   /// Resolve a caret position from a UTF-16 offset into `text` (the unit AppKit
   /// hands back from `selectedRange().location`). Out-of-range offsets clamp to
   /// the document bounds so a stale selection never crashes the status bar.
+  ///
+  /// Walks `text.utf16` in a single allocation-free pass (no `NSString` copy,
+  /// no line-array split), collapsing valid UTF-16 surrogate pairs into one
+  /// Unicode scalar and splitting lines on `"\n"` (`0x000A`).
   static func resolve(utf16Offset: Int, in text: String) -> CaretPosition {
-    let ns = text as NSString
-    let clamped = min(max(utf16Offset, 0), ns.length)
+    guard utf16Offset > 0, !text.isEmpty else { return .start }
 
-    // Prefix up to the caret, then split into lines. The last element is the
-    // current line; its scalar length + 1 is the column.
-    let prefix = ns.substring(to: clamped)
-    let linePieces = prefix.components(separatedBy: "\n")
-    let line = linePieces.count
-    let column = (linePieces.last?.unicodeScalars.count ?? 0) + 1
-    let offset = prefix.unicodeScalars.count
+    var line = 1
+    var column = 1
+    var offset = 0
+    var utf16Consumed = 0
+    var pendingHighSurrogate = false
+
+    for unit in text.utf16 {
+      if utf16Consumed >= utf16Offset {
+        break
+      }
+      utf16Consumed += 1
+
+      if pendingHighSurrogate {
+        pendingHighSurrogate = false
+        if (0xDC00...0xDFFF).contains(unit) {
+          // Low surrogate completes the pair already counted on its high unit.
+          continue
+        }
+      }
+
+      if unit == 0x000A {
+        line += 1
+        column = 1
+        offset += 1
+      } else {
+        if (0xD800...0xDBFF).contains(unit) {
+          pendingHighSurrogate = true
+        }
+        column += 1
+        offset += 1
+      }
+    }
 
     return CaretPosition(line: line, column: column, offset: offset)
+  }
+
+  /// Counts Unicode scalars inside `[utf16Offset, utf16Offset + utf16Length)`
+  /// in a single UTF-16 pass without copying substrings.
+  static func scalarCount(utf16Offset: Int, utf16Length: Int, in text: String) -> Int {
+    guard utf16Length > 0, !text.isEmpty else { return 0 }
+    let startOffset = max(utf16Offset, 0)
+    let endOffset = startOffset + utf16Length
+
+    var utf16Index = 0
+    var scalars = 0
+    var pendingHighSurrogate = false
+
+    for unit in text.utf16 {
+      if utf16Index >= endOffset {
+        break
+      }
+      let inRange = utf16Index >= startOffset
+      utf16Index += 1
+
+      if !inRange {
+        continue
+      }
+
+      if pendingHighSurrogate {
+        pendingHighSurrogate = false
+        if (0xDC00...0xDFFF).contains(unit) {
+          continue
+        }
+      }
+
+      if (0xD800...0xDBFF).contains(unit) {
+        pendingHighSurrogate = true
+      }
+      scalars += 1
+    }
+
+    return scalars
   }
 }
