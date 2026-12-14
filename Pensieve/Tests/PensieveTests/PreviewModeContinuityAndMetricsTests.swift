@@ -159,6 +159,29 @@ final class PreviewModeContinuityAndMetricsTests: XCTestCase {
     XCTAssertEqual(updated.lines, first.lines + 1)
   }
 
+  @MainActor
+  func testDocumentMetricsCacheRecomputesAcrossCanonicallyEquivalentUnicodeForms() {
+    let cache = DocumentMetricsCache()
+    let precomposed = "\u{00E9}"
+    let decomposed = "e\u{0301}"
+    XCTAssertEqual(precomposed, decomposed)
+
+    let first = cache.metrics(for: precomposed)
+    XCTAssertEqual(first.characters, 1)
+    XCTAssertEqual(first.bytes, 2)
+    XCTAssertEqual(cache.recomputationCount, 1)
+
+    let second = cache.metrics(for: decomposed)
+    XCTAssertEqual(second.characters, 2)
+    XCTAssertEqual(second.bytes, 3)
+    XCTAssertEqual(cache.recomputationCount, 2)
+
+    // Repeating the same representation stays an O(1) cache hit.
+    let repeated = cache.metrics(for: decomposed)
+    XCTAssertEqual(repeated, second)
+    XCTAssertEqual(cache.recomputationCount, 2)
+  }
+
   // MARK: - PreviewWebView update script: horizontal table scroll & KaTeX cache
 
   @MainActor
@@ -609,6 +632,78 @@ final class PreviewModeContinuityAndMetricsTests: XCTestCase {
     XCTAssertEqual(previewScripts.count, 1)
     let replayedScript = try XCTUnwrap(previewScripts.first)
     XCTAssertTrue(replayedScript.contains("queued-C"), replayedScript)
+  }
+
+  @MainActor
+  func testHandoffWhileUnsettledPreservesAutoReloadGate() throws {
+    let store = PreviewContinuityStore()
+    store.configureForLayout(keepsLiveSession: true)
+    let themeManager = ThemeManager()
+    let docID = UUID()
+    let docURL = URL(fileURLWithPath: "/tmp/auto-reload-gate.md")
+
+    let requestA = PreviewRenderRequest(
+      markdown: "base-A",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+    let requestB = PreviewRenderRequest(
+      markdown: "accepted-B",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+    let requestC = PreviewRenderRequest(
+      markdown: "blocked-C",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+
+    let splitView = PreviewWebView(
+      frame: NSRect(x: 0, y: 0, width: 500, height: 400), continuityStore: store)
+    let splitCoordinator = PreviewRepresentable.Coordinator(themeManager: themeManager)
+    splitCoordinator.attach(view: splitView)
+    splitCoordinator.submit(request: requestA, autoReload: true, initial: true)
+    splitView.finishActiveNavigationForTesting()
+
+    var pendingBCompletion: ((Any?, Error?) -> Void)?
+    splitView.updateScriptEvaluator = { _, completion in
+      pendingBCompletion = completion
+    }
+    // Accept B while Auto Reload is on; leave B in flight.
+    splitCoordinator.submit(request: requestB, autoReload: true, initial: true)
+    let finishB = try XCTUnwrap(pendingBCompletion)
+
+    // Pause Auto Reload and type C -> coordinator gates C.
+    splitCoordinator.submit(request: requestC, autoReload: false, initial: false)
+
+    // Switch `.split` -> `.preview` BEFORE B completes with Auto Reload still off.
+    store.configureForLayout(keepsLiveSession: true)
+    let previewView = PreviewWebView(
+      frame: NSRect(x: 0, y: 0, width: 1000, height: 400), continuityStore: store)
+    var previewScripts: [String] = []
+    previewView.updateScriptEvaluator = { script, completion in
+      previewScripts.append(script)
+      completion(true, nil)
+    }
+    let previewCoordinator = PreviewRepresentable.Coordinator(themeManager: themeManager)
+    previewCoordinator.attach(view: previewView)
+    previewCoordinator.submit(request: requestC, autoReload: false, initial: true)
+    PreviewRepresentable.dismantleNSView(splitView, coordinator: splitCoordinator)
+
+    // Completing B must not leak gated edit C onto the preview.
+    finishB(true, nil)
+    XCTAssertTrue(
+      previewScripts.allSatisfy { !$0.contains("blocked-C") },
+      "paused Auto Reload must keep blocking C across unsettled handoff: \(previewScripts)")
   }
 
   // MARK: - Helpers

@@ -157,9 +157,12 @@ struct PreviewRepresentable: NSViewRepresentable {
         let seededDocument = view.adoptedLastDocument
       {
         pipeline.seedAppliedState(request: seededRequest, document: seededDocument)
-        lastAccepted = seededRequest
+        lastAccepted = view.adoptedAcceptedRequest ?? seededRequest
+      } else if let acceptedRequest = view.adoptedAcceptedRequest {
+        lastAccepted = acceptedRequest
       }
       view.appliedRequestProvider = { [weak self] in self?.pipeline.lastApplied }
+      view.acceptedRequestProvider = { [weak self] in self?.lastAccepted }
       pipeline.attach(sink: view)
       scrollSyncCoordinator?.attachPreviewTarget(view)
     }

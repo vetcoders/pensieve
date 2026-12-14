@@ -62,8 +62,10 @@ struct DocumentMetrics: Equatable {
 
 /// Caches `DocumentMetrics` for the last measured `String` value so unrelated
 /// status-bar refreshes (caret movement, mode toggles, theme switches) never
-/// re-scan a large document when its text has not changed. Swift `String`
-/// equality short-circuits in O(1) when both values share the same storage.
+/// re-scan a large document when its text has not changed. Compares exact UTF-8
+/// representations (with an O(1) shared-storage fast path) instead of canonical
+/// `String` equality so canonically equivalent Unicode forms (e.g. `"\u{00E9}"`
+/// vs `"e\u{0301}"`) never reuse stale scalar or byte counts.
 @MainActor
 final class DocumentMetricsCache {
   private var cachedText: String?
@@ -71,7 +73,7 @@ final class DocumentMetricsCache {
   private(set) var recomputationCount: Int = 0
 
   func metrics(for text: String) -> DocumentMetrics {
-    if let cachedText, cachedText == text {
+    if let cachedText, Self.hasIdenticalUTF8(cachedText, text) {
       return cachedMetrics
     }
     let measured = DocumentMetrics.measure(text)
@@ -79,6 +81,24 @@ final class DocumentMetricsCache {
     cachedMetrics = measured
     recomputationCount += 1
     return measured
+  }
+
+  private static func hasIdenticalUTF8(_ lhs: String, _ rhs: String) -> Bool {
+    guard lhs.utf8.count == rhs.utf8.count else { return false }
+    if let sameStorage = lhs.utf8.withContiguousStorageIfAvailable({ lhsBuffer in
+      rhs.utf8.withContiguousStorageIfAvailable { rhsBuffer in
+        if lhsBuffer.baseAddress == rhsBuffer.baseAddress {
+          return true
+        }
+        guard let lhsBase = lhsBuffer.baseAddress, let rhsBase = rhsBuffer.baseAddress else {
+          return lhsBuffer.isEmpty && rhsBuffer.isEmpty
+        }
+        return memcmp(lhsBase, rhsBase, lhsBuffer.count) == 0
+      }
+    }), let sameStorage {
+      return sameStorage
+    }
+    return lhs.utf8.elementsEqual(rhs.utf8)
   }
 }
 

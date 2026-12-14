@@ -91,6 +91,7 @@ final class PreviewWebSession {
   fileprivate var loadedIdentity: PreviewLoadIdentity?
   var lastDocument: PreviewDocument?
   var lastAppliedRequest: PreviewRenderRequest?
+  var lastAcceptedRequest: PreviewRenderRequest?
   var appliedStyleHTML: String?
   var hasInjectedKaTeX = false
   var activeNavigation: WKNavigation?
@@ -246,8 +247,13 @@ final class PreviewWebView: NSView {
   /// Request already rendered into an adopted live session when mounting after
   /// a `.split` ↔ `.preview` toggle.
   private(set) var adoptedAppliedRequest: PreviewRenderRequest?
+  /// Most recently accepted request handed off across `.split` ↔ `.preview` so
+  /// the Auto Reload gate retains its baseline even when an in-flight render
+  /// has not yet settled into the DOM.
+  private(set) var adoptedAcceptedRequest: PreviewRenderRequest?
   var adoptedLastDocument: PreviewDocument? { adoptedSession != nil ? lastDocument : nil }
   var appliedRequestProvider: (() -> PreviewRenderRequest?)?
+  var acceptedRequestProvider: (() -> PreviewRenderRequest?)?
   /// Last skin `applyThemeChrome` was asked for, so a re-parent can re-assert the
   /// chrome without waiting for a document the render dedupe may never send.
   private var assertedSkin: PensieveTheme?
@@ -479,6 +485,7 @@ final class PreviewWebView: NSView {
       loadedIdentity = session.loadedIdentity
       lastDocument = session.lastDocument
       adoptedAppliedRequest = session.lastAppliedRequest
+      adoptedAcceptedRequest = session.lastAcceptedRequest
       appliedStyleHTML = session.appliedStyleHTML
       hasInjectedKaTeX = session.hasInjectedKaTeX
       activeNavigation = session.activeNavigation
@@ -916,6 +923,7 @@ final class PreviewWebView: NSView {
       && (activeNavigation == nil || navigationDocument == lastDocument)
     session.loadedIdentity = loadedIdentity
     session.lastDocument = lastDocument
+    session.lastAcceptedRequest = acceptedRequestProvider?() ?? adoptedAcceptedRequest
     session.lastAppliedRequest =
       isPageSettledForHandoff ? (appliedRequestProvider?() ?? adoptedAppliedRequest) : nil
     session.appliedStyleHTML = appliedStyleHTML
@@ -975,7 +983,9 @@ final class PreviewWebView: NSView {
     navigationDocument = nil
     lastDocument = nil
     adoptedAppliedRequest = nil
+    adoptedAcceptedRequest = nil
     appliedRequestProvider = nil
+    acceptedRequestProvider = nil
     loadedIdentity = nil
     appliedStyleHTML = nil
     hasInjectedKaTeX = false
