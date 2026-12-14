@@ -156,11 +156,18 @@ enum TableNormalizer {
   static func markdownTable(fromHTML html: String, asciiSafe: Bool = false) -> String? {
     guard hasHTMLTableCandidate(html) else { return nil }
     guard let parsed = HTMLTableParser.parse(html) else { return nil }
-    return renderMarkdownTable(
-      rows: parsed.rows,
-      alignments: parsed.alignments,
-      asciiSafe: asciiSafe
-    )
+    guard
+      let table = renderMarkdownTable(
+        rows: parsed.rows,
+        alignments: parsed.alignments,
+        asciiSafe: asciiSafe
+      )
+    else { return nil }
+    if let caption = parsed.caption {
+      let renderedCaption = asciiSafe ? makeASCIISafe(caption) : caption
+      return "\(renderedCaption)\n\n\(table)"
+    }
+    return table
   }
 
   static func markdownTable(fromTSV tsv: String, asciiSafe: Bool = false) -> String? {
@@ -582,6 +589,7 @@ enum TableNormalizer {
   }
 
   private struct ParsedHTMLTable {
+    let caption: String?
     let rows: [[String]]
     let alignments: [ColumnAlignment]
   }
@@ -601,9 +609,14 @@ enum TableNormalizer {
       case link(href: String)
     }
 
+    private enum InlineSegment {
+      case text(String)
+      case code(content: String, preserveIndentation: Bool)
+    }
+
     private struct InlineFrame {
       let kind: InlineKind?
-      var content: String = ""
+      var segments: [InlineSegment] = []
       var preserveIndentation: Bool = false
     }
 
@@ -654,6 +667,8 @@ enum TableNormalizer {
       var activeRowspans: [RowspanState?] = []
       var allocatedCellCount = 0
       var budgetExceeded = false
+      var inCaption = false
+      var captionBuffer = ""
 
       var inRow = false
       var currentRowCells: [String] = []
@@ -676,31 +691,102 @@ enum TableNormalizer {
         return true
       }
 
+      func appendToCaption(_ text: String) {
+        guard !text.isEmpty else { return }
+        if text.hasPrefix(" "), captionBuffer.hasSuffix(" ") {
+          captionBuffer.append(contentsOf: text.dropFirst())
+        } else {
+          captionBuffer.append(text)
+        }
+      }
+
       func appendToActiveFrame(_ text: String) {
         guard !text.isEmpty, !inlineFrames.isEmpty else { return }
         let lastIndex = inlineFrames.count - 1
-        if text.hasPrefix(" "), inlineFrames[lastIndex].content.hasSuffix(" "), preDepth == 0 {
-          inlineFrames[lastIndex].content.append(contentsOf: text.dropFirst())
+        if case .text(var existing) = inlineFrames[lastIndex].segments.last {
+          if text.hasPrefix(" "), existing.hasSuffix(" "), preDepth == 0 {
+            existing.append(contentsOf: text.dropFirst())
+          } else {
+            existing.append(text)
+          }
+          inlineFrames[lastIndex].segments[inlineFrames[lastIndex].segments.count - 1] = .text(
+            existing)
         } else {
-          inlineFrames[lastIndex].content.append(text)
+          inlineFrames[lastIndex].segments.append(.text(text))
+        }
+      }
+
+      func appendCodeToActiveFrame(_ content: String, preserveIndentation: Bool) {
+        guard !content.isEmpty, !inlineFrames.isEmpty else { return }
+        let lastIndex = inlineFrames.count - 1
+        if case .code(let previousContent, let previousPreserve) = inlineFrames[lastIndex]
+          .segments.last
+        {
+          inlineFrames[lastIndex].segments[inlineFrames[lastIndex].segments.count - 1] = .code(
+            content: previousContent + content,
+            preserveIndentation: previousPreserve || preserveIndentation
+          )
+        } else {
+          inlineFrames[lastIndex].segments.append(
+            .code(content: content, preserveIndentation: preserveIndentation))
         }
       }
 
       func appendSoftBreakToActiveFrame() {
         guard !inlineFrames.isEmpty else { return }
         let lastIndex = inlineFrames.count - 1
-        let current = inlineFrames[lastIndex].content
-        guard !current.isEmpty, !current.hasSuffix("\n") else { return }
-        inlineFrames[lastIndex].content.append("\n")
+        guard let lastSegment = inlineFrames[lastIndex].segments.last else { return }
+        let endsWithNewline: Bool
+        switch lastSegment {
+        case .text(let value): endsWithNewline = value.isEmpty || value.hasSuffix("\n")
+        case .code(let content, _): endsWithNewline = content.hasSuffix("\n")
+        }
+        guard !endsWithNewline else { return }
+        appendToActiveFrame("\n")
       }
 
-      func collapseInlineFrame(_ frame: InlineFrame) -> String {
-        guard let kind = frame.kind else { return frame.content }
-        return wrapInlineContent(
-          frame.content,
-          kind: kind,
-          preserveIndentation: frame.preserveIndentation
-        )
+      func rawText(of frame: InlineFrame) -> String {
+        frame.segments.map { segment in
+          switch segment {
+          case .text(let value): return value
+          case .code(let content, _): return content
+          }
+        }.joined()
+      }
+
+      func renderSegments(of frame: InlineFrame) -> String {
+        frame.segments.map { segment in
+          switch segment {
+          case .text(let value):
+            return value
+          case .code(let content, let preserveIndentation):
+            return wrapInlineContent(
+              content,
+              kind: .code,
+              preserveIndentation: preserveIndentation
+            )
+          }
+        }.joined()
+      }
+
+      func collapseInlineFrameIntoParent(_ popped: InlineFrame) {
+        guard let kind = popped.kind else {
+          appendToActiveFrame(renderSegments(of: popped))
+          return
+        }
+        if case .code = kind {
+          appendCodeToActiveFrame(
+            rawText(of: popped),
+            preserveIndentation: popped.preserveIndentation
+          )
+        } else {
+          let rendered = wrapInlineContent(
+            renderSegments(of: popped),
+            kind: kind,
+            preserveIndentation: popped.preserveIndentation
+          )
+          appendToActiveFrame(rendered)
+        }
       }
 
       func consumeActiveRowspanAtCurrentColumn() -> Bool {
@@ -738,10 +824,9 @@ enum TableNormalizer {
         guard reserveCellBudget(currentCellColspan) else { return }
         while inlineFrames.count > 1 {
           let popped = inlineFrames.removeLast()
-          let rendered = collapseInlineFrame(popped)
-          appendToActiveFrame(rendered)
+          collapseInlineFrameIntoParent(popped)
         }
-        let rawCell = inlineFrames.first?.content ?? ""
+        let rawCell = inlineFrames.first.map(renderSegments(of:)) ?? ""
         let formattedCell = TableNormalizer.formatPreEscapedCellLines(rawCell)
         currentRowCells.append(formattedCell)
         if currentCellColspan > 1 {
@@ -856,21 +941,34 @@ enum TableNormalizer {
           }
 
           switch name {
+          case "caption":
+            if !inCell {
+              flushRow()
+              if !captionBuffer.isEmpty && !captionBuffer.hasSuffix(" ") {
+                captionBuffer.append(" ")
+              }
+              inCaption = !selfClosing
+            }
           case "thead":
+            inCaption = false
             resetRowspanGroup()
             section = .head
           case "tbody":
+            inCaption = false
             resetRowspanGroup()
             section = .body
           case "tfoot":
+            inCaption = false
             resetRowspanGroup()
             section = .foot
           case "tr":
+            inCaption = false
             flushRow()
             inRow = true
             currentRowCells = []
             currentColumnIndex = 0
           case "th", "td":
+            inCaption = false
             if !inRow {
               inRow = true
               currentRowCells = []
@@ -896,6 +994,14 @@ enum TableNormalizer {
             inlineFrames = [InlineFrame(kind: nil)]
             preDepth = 0
           default:
+            if inCaption && !inCell {
+              if name == "br" || cellBlockTags.contains(name) {
+                if !captionBuffer.isEmpty && !captionBuffer.hasSuffix(" ") {
+                  captionBuffer.append(" ")
+                }
+              }
+              continue
+            }
             guard inCell else { continue }
             if name == "br" {
               appendSoftBreakToActiveFrame()
@@ -953,6 +1059,8 @@ enum TableNormalizer {
           }
 
           switch name {
+          case "caption":
+            inCaption = false
           case "thead", "tbody", "tfoot":
             resetRowspanGroup()
             section = .body
@@ -973,8 +1081,7 @@ enum TableNormalizer {
               {
                 while inlineFrames.count - 1 >= matchIndex {
                   let popped = inlineFrames.removeLast()
-                  let rendered = collapseInlineFrame(popped)
-                  appendToActiveFrame(rendered)
+                  collapseInlineFrameIntoParent(popped)
                 }
               }
             }
@@ -987,6 +1094,12 @@ enum TableNormalizer {
             if containsVisibleProse(decoded) {
               hasProseOutsideTable = true
             }
+            continue
+          }
+          if inCaption && !inCell && tableDepth == 1 {
+            let collapsed = collapseHorizontalSpaces(
+              decoded.replacingOccurrences(of: "\n", with: " "))
+            appendToCaption(TableNormalizer.escapeLiteralCellText(collapsed))
             continue
           }
           guard inCell else { continue }
@@ -1024,7 +1137,9 @@ enum TableNormalizer {
       let hasAnyContent = allRows.contains { row in row.contains { !$0.isEmpty } }
       guard hasAnyContent else { return nil }
 
-      return ParsedHTMLTable(rows: allRows, alignments: alignments)
+      let trimmedCaption = captionBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+      let caption = trimmedCaption.isEmpty ? nil : trimmedCaption
+      return ParsedHTMLTable(caption: caption, rows: allRows, alignments: alignments)
     }
 
     private static func appendCellText(

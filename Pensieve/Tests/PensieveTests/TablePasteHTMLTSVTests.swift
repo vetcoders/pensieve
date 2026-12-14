@@ -281,6 +281,40 @@ final class TablePasteHTMLTSVTests: XCTestCase {
       """
     let preCodeMarkdown = try XCTUnwrap(TableNormalizer.markdownTable(fromHTML: preCodeHTML))
     XCTAssertTrue(preCodeMarkdown.contains("`    first`<br>`        second`"), preCodeMarkdown)
+
+    // Adjacent <code> elements without intervening whitespace must coalesce
+    // instead of emitting colliding backtick fences (`a``b`).
+    let adjacentCodeHTML = """
+      <table>
+        <tr><th>Case</th><th>Output</th></tr>
+        <tr><td>Adjacent</td><td><code>a</code><code>b</code></td></tr>
+        <tr><td>Separated</td><td><code>a</code> <code>b</code></td></tr>
+      </table>
+      """
+    let adjacentCodeMarkdown = try XCTUnwrap(
+      TableNormalizer.markdownTable(fromHTML: adjacentCodeHTML))
+    XCTAssertTrue(adjacentCodeMarkdown.contains("| Adjacent | `ab` |"), adjacentCodeMarkdown)
+    XCTAssertFalse(adjacentCodeMarkdown.contains("`a``b`"), adjacentCodeMarkdown)
+    XCTAssertTrue(adjacentCodeMarkdown.contains("| Separated | `a` `b` |"), adjacentCodeMarkdown)
+
+    // Non-empty <caption> text must be preserved above the generated Markdown table.
+    let captionedHTML = """
+      <table>
+        <caption>2026 Revenue</caption>
+        <tr><th>Region</th><th>Total</th></tr>
+        <tr><td>EU</td><td>100</td></tr>
+      </table>
+      """
+    XCTAssertEqual(
+      TableNormalizer.markdownTable(fromHTML: captionedHTML),
+      """
+      2026 Revenue
+
+      | Region | Total |
+      |---|---|
+      | EU | 100 |
+      """
+    )
   }
 
   func testRaggedTSVExceedingCellBudgetAndHTMLSpanBombFallbackWithoutOverallocating() {
