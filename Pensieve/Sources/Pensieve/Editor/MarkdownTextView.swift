@@ -500,6 +500,11 @@ class MarkdownTextView: NSTextView {
   private static let tabSeparatedValuesPasteboardType = NSPasteboard.PasteboardType(
     "public.tab-separated-values-text")
 
+  /// Test seam: invoked only when `pasteTableIfNeeded(from:)` reaches the
+  /// full-document Markdown context probe (after cheap clipboard-candidate and
+  /// line-boundary guards).
+  var pasteContextProbeObserver: (() -> Void)?
+
   @discardableResult
   func pasteTableIfNeeded(from pasteboard: NSPasteboard) -> Bool {
     guard isEditable, tableTidyOnPaste else { return false }
@@ -517,19 +522,41 @@ class MarkdownTextView: NSTextView {
       return pasteTableIfNeeded(rawString)
     }
 
+    // Cheap clipboard-candidate guard before probing the document context so
+    // ordinary plain-text pastes never reparse large documents on the main actor.
+    let htmlCandidate = pasteboard.string(forType: .html).flatMap {
+      TableNormalizer.hasHTMLTableCandidate($0) ? $0 : nil
+    }
+    let tsvCandidates = [
+      pasteboard.string(forType: .tabularText),
+      pasteboard.string(forType: Self.tabSeparatedValuesPasteboardType),
+      rawString,
+    ].compactMap { candidate -> String? in
+      guard let candidate, TableNormalizer.hasTSVCandidate(candidate) else { return nil }
+      return candidate
+    }
+    guard htmlCandidate != nil || !tsvCandidates.isEmpty else { return false }
+
     let insertionRange = selectedRange()
     let source = string
     guard let selection = Range(insertionRange, in: source) else { return false }
     let prefix = source[..<selection.lowerBound]
     let suffix = source[selection.upperBound...]
 
+    // Match the existing normalization path: decline conversion on partial lines
+    // so surrounding text is never glued onto the table header or final row.
+    guard !TableNormalizer.isPartialLinePasteContext(prefix: prefix, suffix: suffix) else {
+      return false
+    }
+
     // Protect fenced/indented code blocks and existing Markdown tables at the caret.
+    pasteContextProbeObserver?()
     guard !TableNormalizer.isProtectedPasteContext(prefix: prefix, suffix: suffix) else {
       return false
     }
 
     // 2) HTML `<table>` payloads (browsers, spreadsheets, Notion, ChatGPT, etc.).
-    if let html = pasteboard.string(forType: .html),
+    if let html = htmlCandidate,
       let markdown = TableNormalizer.markdownTable(fromHTML: html, asciiSafe: asciiSafeTables)
     {
       return insertSmartPasteTable(
@@ -541,13 +568,7 @@ class MarkdownTextView: NSTextView {
     }
 
     // 3) TSV payloads (`tabularText`, `public.tab-separated-values-text`, or plain text).
-    let tsvCandidates = [
-      pasteboard.string(forType: .tabularText),
-      pasteboard.string(forType: Self.tabSeparatedValuesPasteboardType),
-      rawString,
-    ]
-    for candidate in tsvCandidates {
-      guard let tsv = candidate else { continue }
+    for tsv in tsvCandidates {
       if let markdown = TableNormalizer.markdownTable(fromTSV: tsv, asciiSafe: asciiSafeTables) {
         return insertSmartPasteTable(
           markdown,

@@ -124,9 +124,24 @@ enum TableNormalizer {
   }
 
   static func containsMarkdownTable(_ text: String) -> Bool {
+    guard text.contains("|"), text.contains("-") else { return false }
     var probe = ProtectedTableLines()
     probe.visit(Document(parsing: text))
     return !probe.tables.isEmpty
+  }
+
+  static func isPartialLinePasteContext(prefix: Substring, suffix: Substring) -> Bool {
+    let partialFirstLine = prefix.last.map(isMarkdownLineEnding) == false
+    let partialLastLine = suffix.first.map(isMarkdownLineEnding) == false
+    return partialFirstLine || partialLastLine
+  }
+
+  static func hasHTMLTableCandidate(_ html: String) -> Bool {
+    html.range(of: "<table", options: .caseInsensitive) != nil
+  }
+
+  static func hasTSVCandidate(_ text: String) -> Bool {
+    text.contains("\t") && text.contains(where: isMarkdownLineEnding)
   }
 
   static func isProtectedPasteContext(prefix: Substring, suffix: Substring) -> Bool {
@@ -139,7 +154,7 @@ enum TableNormalizer {
   }
 
   static func markdownTable(fromHTML html: String, asciiSafe: Bool = false) -> String? {
-    guard html.range(of: "<table", options: .caseInsensitive) != nil else { return nil }
+    guard hasHTMLTableCandidate(html) else { return nil }
     guard let parsed = HTMLTableParser.parse(html) else { return nil }
     return renderMarkdownTable(
       rows: parsed.rows,
@@ -149,7 +164,7 @@ enum TableNormalizer {
   }
 
   static func markdownTable(fromTSV tsv: String, asciiSafe: Bool = false) -> String? {
-    guard tsv.contains("\t") else { return nil }
+    guard hasTSVCandidate(tsv) else { return nil }
     guard !containsTableSmell(tsv), !containsMarkdownTable(tsv) else { return nil }
     guard !containsFenceLine(tsv) else { return nil }
     guard let rows = parseTSVRows(tsv) else { return nil }
@@ -299,6 +314,17 @@ enum TableNormalizer {
     }
   }
 
+  /// Aggregate cell cap (`rows * columns`) enforced before dense padding so a
+  /// ragged clipboard payload cannot allocate millions of cells on the editor
+  /// thread.
+  static let maxRenderedCells = 50_000
+
+  private static func withinCellBudget(rowCount: Int, columnCount: Int) -> Bool {
+    guard rowCount > 0, columnCount > 0 else { return false }
+    let (totalCells, overflow) = rowCount.multipliedReportingOverflow(by: columnCount)
+    return !overflow && totalCells <= maxRenderedCells
+  }
+
   private static func renderMarkdownTable(
     rows: [[String]],
     alignments: [ColumnAlignment],
@@ -307,6 +333,7 @@ enum TableNormalizer {
     guard let header = rows.first, !header.isEmpty else { return nil }
     let columnCount = rows.map(\.count).max() ?? 0
     guard columnCount >= 1 else { return nil }
+    guard withinCellBudget(rowCount: rows.count, columnCount: columnCount) else { return nil }
 
     let paddedRows = rows.map { row -> [String] in
       if row.count >= columnCount {
@@ -332,27 +359,28 @@ enum TableNormalizer {
     return asciiSafe ? makeASCIISafe(rendered) : rendered
   }
 
-  private static func escapeUnescapedPipes(_ text: String) -> String {
+  /// Escapes literal clipboard text so characters that carry Markdown or HTML
+  /// meaning render as the original visible text instead of active syntax.
+  private static func escapeLiteralCellText(_ text: String) -> String {
     var result = ""
     result.reserveCapacity(text.count)
-    var consecutiveBackslashes = 0
     for character in text {
-      if character == "\\" {
+      switch character {
+      case "\\", "|", "<", "*", "_", "~", "`", "[", "]":
+        result.append("\\")
         result.append(character)
-        consecutiveBackslashes += 1
-      } else if character == "|" {
-        if consecutiveBackslashes.isMultiple(of: 2) {
-          result.append("\\|")
-        } else {
-          result.append("|")
-        }
-        consecutiveBackslashes = 0
-      } else {
+      default:
         result.append(character)
-        consecutiveBackslashes = 0
       }
     }
     return result
+  }
+
+  /// Inside a GFM table cell code span, `\|` is the only sequence unescaped by
+  /// the table parser; other backslashes stay literal, so only `|` is escaped.
+  private static func escapePipesInCodeSpan(_ text: String) -> String {
+    guard text.contains("|") else { return text }
+    return text.replacingOccurrences(of: "|", with: "\\|")
   }
 
   private static func containsFenceLine(_ text: String) -> Bool {
@@ -366,7 +394,7 @@ enum TableNormalizer {
     }
   }
 
-  private static func formatCellLines(_ raw: String) -> String {
+  private static func formatLiteralCellLines(_ raw: String) -> String {
     let normalized =
       raw
       .replacingOccurrences(of: "\r\n", with: "\n")
@@ -376,7 +404,20 @@ enum TableNormalizer {
       .split(separator: "\n", omittingEmptySubsequences: false)
       .map { $0.trimmingCharacters(in: .whitespaces) }
       .filter { !$0.isEmpty }
-      .map(escapeUnescapedPipes)
+      .map(escapeLiteralCellText)
+    return lines.joined(separator: "<br>")
+  }
+
+  private static func formatPreEscapedCellLines(_ raw: String) -> String {
+    let normalized =
+      raw
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .replacingOccurrences(of: "\r", with: "\n")
+    let lines =
+      normalized
+      .split(separator: "\n", omittingEmptySubsequences: false)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
     return lines.joined(separator: "<br>")
   }
 
@@ -464,8 +505,12 @@ enum TableNormalizer {
     guard records.count >= 2 else { return nil }
     guard records.allSatisfy({ $0.count >= 2 }) else { return nil }
 
+    let maxColumns = records.map(\.count).max() ?? 0
+    guard maxColumns >= 2 else { return nil }
+    guard withinCellBudget(rowCount: records.count, columnCount: maxColumns) else { return nil }
+
     let rows = records.map { row in
-      row.map(formatCellLines)
+      row.map(formatLiteralCellLines)
     }
 
     // Reject tab-indented source code / Makefile recipes where every row starts
@@ -484,9 +529,6 @@ enum TableNormalizer {
 
     let hasAnyContent = rows.contains { row in row.contains { !$0.isEmpty } }
     guard hasAnyContent else { return nil }
-
-    let maxColumns = rows.map(\.count).max() ?? 0
-    guard maxColumns >= 2 else { return nil }
 
     if rows.count == 2 {
       guard abs(rows[0].count - rows[1].count) <= 1 else { return nil }
@@ -536,7 +578,13 @@ enum TableNormalizer {
       case foot
     }
 
+    private enum RowspanState {
+      case remaining(Int)
+      case untilGroupEnd
+    }
+
     private static let maxColspan = 64
+    private static let maxRowspan = 1000
     private static let skippedSubtreeTags: Set<String> = [
       "style", "script", "noscript", "title", "head", "colgroup",
     ]
@@ -548,42 +596,6 @@ enum TableNormalizer {
     private static let cellBlockTags: Set<String> = [
       "p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6",
       "blockquote", "pre", "ul", "ol",
-    ]
-
-    private static let namedEntities: [String: String] = [
-      "amp": "&",
-      "lt": "<",
-      "gt": ">",
-      "quot": "\"",
-      "apos": "'",
-      "nbsp": " ",
-      "ndash": "\u{2013}",
-      "mdash": "\u{2014}",
-      "hellip": "\u{2026}",
-      "lsquo": "\u{2018}",
-      "rsquo": "\u{2019}",
-      "ldquo": "\u{201C}",
-      "rdquo": "\u{201D}",
-      "bull": "\u{2022}",
-      "middot": "\u{00B7}",
-      "times": "\u{00D7}",
-      "divide": "\u{00F7}",
-      "plusmn": "\u{00B1}",
-      "copy": "\u{00A9}",
-      "reg": "\u{00AE}",
-      "trade": "\u{2122}",
-      "larr": "\u{2190}",
-      "rarr": "\u{2192}",
-      "uarr": "\u{2191}",
-      "darr": "\u{2193}",
-      "le": "\u{2264}",
-      "ge": "\u{2265}",
-      "ne": "\u{2260}",
-      "euro": "\u{20AC}",
-      "pound": "\u{00A3}",
-      "yen": "\u{00A5}",
-      "sect": "\u{00A7}",
-      "deg": "\u{00B0}",
     ]
 
     static func parse(_ html: String) -> ParsedHTMLTable? {
@@ -604,6 +616,7 @@ enum TableNormalizer {
       var footRows: [[String]] = []
       var alignments: [ColumnAlignment] = []
       var sourceCellCount = 0
+      var activeRowspans: [RowspanState?] = []
 
       var inRow = false
       var currentRowCells: [String] = []
@@ -611,6 +624,7 @@ enum TableNormalizer {
 
       var inCell = false
       var currentCellColspan = 1
+      var currentCellRowspan: RowspanState?
       var inlineFrames: [InlineFrame] = []
       var preDepth = 0
 
@@ -637,6 +651,27 @@ enum TableNormalizer {
         return wrapInlineContent(frame.content, kind: kind)
       }
 
+      func consumeActiveRowspanAtCurrentColumn() -> Bool {
+        guard currentColumnIndex < activeRowspans.count,
+          let state = activeRowspans[currentColumnIndex]
+        else {
+          return false
+        }
+        currentRowCells.append("")
+        switch state {
+        case .remaining(let count):
+          activeRowspans[currentColumnIndex] = count > 1 ? .remaining(count - 1) : nil
+        case .untilGroupEnd:
+          break
+        }
+        currentColumnIndex += 1
+        return true
+      }
+
+      func advancePastOccupiedColumns() {
+        while consumeActiveRowspanAtCurrentColumn() {}
+      }
+
       func flushCell() {
         guard inCell else { return }
         while inlineFrames.count > 1 {
@@ -645,14 +680,25 @@ enum TableNormalizer {
           appendToActiveFrame(rendered)
         }
         let rawCell = inlineFrames.first?.content ?? ""
-        let formattedCell = TableNormalizer.formatCellLines(rawCell)
+        let formattedCell = TableNormalizer.formatPreEscapedCellLines(rawCell)
         currentRowCells.append(formattedCell)
         if currentCellColspan > 1 {
           currentRowCells.append(contentsOf: Array(repeating: "", count: currentCellColspan - 1))
         }
+        if let rowspanState = currentCellRowspan {
+          let needed = currentColumnIndex + currentCellColspan
+          if activeRowspans.count < needed {
+            activeRowspans.append(
+              contentsOf: repeatElement(nil, count: needed - activeRowspans.count))
+          }
+          for offset in 0..<currentCellColspan {
+            activeRowspans[currentColumnIndex + offset] = rowspanState
+          }
+        }
         currentColumnIndex += currentCellColspan
         inCell = false
         currentCellColspan = 1
+        currentCellRowspan = nil
         inlineFrames.removeAll(keepingCapacity: true)
         preDepth = 0
       }
@@ -660,6 +706,20 @@ enum TableNormalizer {
       func flushRow() {
         flushCell()
         guard inRow else { return }
+        while currentColumnIndex < activeRowspans.count {
+          if consumeActiveRowspanAtCurrentColumn() {
+            continue
+          }
+          if activeRowspans[currentColumnIndex...].contains(where: { $0 != nil }) {
+            currentRowCells.append("")
+            currentColumnIndex += 1
+          } else {
+            break
+          }
+        }
+        while let last = activeRowspans.last, last == nil {
+          activeRowspans.removeLast()
+        }
         if !currentRowCells.isEmpty {
           switch section {
           case .head: headRows.append(currentRowCells)
@@ -670,6 +730,11 @@ enum TableNormalizer {
         currentRowCells.removeAll(keepingCapacity: true)
         currentColumnIndex = 0
         inRow = false
+      }
+
+      func resetRowspanGroup() {
+        flushRow()
+        activeRowspans.removeAll(keepingCapacity: true)
       }
 
       func recordAlignment(_ alignment: ColumnAlignment, at column: Int) {
@@ -726,13 +791,13 @@ enum TableNormalizer {
 
           switch name {
           case "thead":
-            flushRow()
+            resetRowspanGroup()
             section = .head
           case "tbody":
-            flushRow()
+            resetRowspanGroup()
             section = .body
           case "tfoot":
-            flushRow()
+            resetRowspanGroup()
             section = .foot
           case "tr":
             flushRow()
@@ -746,9 +811,20 @@ enum TableNormalizer {
               currentColumnIndex = 0
             }
             flushCell()
+            advancePastOccupiedColumns()
             inCell = true
             sourceCellCount += 1
-            currentCellColspan = parseColspan(attributes["colspan"])
+            let requestedColspan = parseColspan(attributes["colspan"])
+            var effectiveColspan = 1
+            while effectiveColspan < requestedColspan {
+              let probe = currentColumnIndex + effectiveColspan
+              if probe < activeRowspans.count, activeRowspans[probe] != nil {
+                break
+              }
+              effectiveColspan += 1
+            }
+            currentCellColspan = effectiveColspan
+            currentCellRowspan = parseRowspan(attributes["rowspan"])
             let alignment = parseAlignment(attributes)
             recordAlignment(alignment, at: currentColumnIndex)
             inlineFrames = [InlineFrame(kind: nil)]
@@ -761,7 +837,12 @@ enum TableNormalizer {
               if let alt = attributes["alt"]?.trimmingCharacters(in: .whitespacesAndNewlines),
                 !alt.isEmpty
               {
-                appendToActiveFrame(alt)
+                let inCodeSpan = inlineFrames.contains {
+                  if case .code = $0.kind { return true }
+                  return false
+                }
+                appendToActiveFrame(
+                  inCodeSpan ? alt : TableNormalizer.escapeLiteralCellText(alt))
               }
             } else if cellBlockTags.contains(name) {
               appendSoftBreakToActiveFrame()
@@ -785,7 +866,7 @@ enum TableNormalizer {
 
           if name == "table" {
             if tableDepth == 1 {
-              flushRow()
+              resetRowspanGroup()
             }
             if tableDepth > 0 {
               tableDepth -= 1
@@ -804,7 +885,7 @@ enum TableNormalizer {
 
           switch name {
           case "thead", "tbody", "tfoot":
-            flushRow()
+            resetRowspanGroup()
             section = .body
           case "tr":
             flushRow()
@@ -840,24 +921,26 @@ enum TableNormalizer {
             continue
           }
           guard inCell else { continue }
-          let inCode =
-            preDepth > 0
-            || inlineFrames.contains {
-              if case .code = $0.kind { return true }
-              return false
-            }
+          let inCodeSpan = inlineFrames.contains {
+            if case .code = $0.kind { return true }
+            return false
+          }
+          let preserveSpaces = preDepth > 0 || inCodeSpan
           appendCellText(
             decoded,
-            preserveSpaces: inCode,
+            preserveSpaces: preserveSpaces,
             preserveAllNewlines: preDepth > 0,
-            appendText: appendToActiveFrame,
+            appendText: { segment in
+              let text = inCodeSpan ? segment : TableNormalizer.escapeLiteralCellText(segment)
+              appendToActiveFrame(text)
+            },
             appendBreak: appendSoftBreakToActiveFrame
           )
         }
       }
 
       if tableDepth >= 1 {
-        flushRow()
+        resetRowspanGroup()
       }
 
       guard topLevelTableCount == 1, !hasProseOutsideTable else { return nil }
@@ -866,6 +949,8 @@ enum TableNormalizer {
       guard !allRows.isEmpty, sourceCellCount >= 2 else { return nil }
       let maxColumns = allRows.map(\.count).max() ?? 0
       guard maxColumns >= 1 else { return nil }
+      guard TableNormalizer.withinCellBudget(rowCount: allRows.count, columnCount: maxColumns)
+      else { return nil }
       guard !(allRows.count == 1 && maxColumns == 1) else { return nil }
       let hasAnyContent = allRows.contains { row in row.contains { !$0.isEmpty } }
       guard hasAnyContent else { return nil }
@@ -1035,7 +1120,8 @@ enum TableNormalizer {
       case .code:
         let codeLines = core.split(separator: "\n", omittingEmptySubsequences: false).map { line in
           let lineText = String(line).trimmingCharacters(in: .whitespaces)
-          return lineText.isEmpty ? "" : wrapCodeSpan(lineText)
+          guard !lineText.isEmpty else { return "" }
+          return wrapCodeSpan(TableNormalizer.escapePipesInCodeSpan(lineText))
         }
         wrapped = codeLines.joined(separator: "\n")
       case .link(let href):
@@ -1079,10 +1165,11 @@ enum TableNormalizer {
       {
         return nil
       }
-      if trimmed.contains(" ") || trimmed.contains("(") || trimmed.contains(")") {
-        return "<\(trimmed)>"
+      let tableSafe = trimmed.replacingOccurrences(of: "|", with: "%7C")
+      if tableSafe.contains(" ") || tableSafe.contains("(") || tableSafe.contains(")") {
+        return "<\(tableSafe)>"
       }
-      return trimmed
+      return tableSafe
     }
 
     private static func parseColspan(_ value: String?) -> Int {
@@ -1090,6 +1177,17 @@ enum TableNormalizer {
         let parsed = Int(raw), parsed >= 1
       else { return 1 }
       return min(parsed, maxColspan)
+    }
+
+    private static func parseRowspan(_ value: String?) -> RowspanState? {
+      guard let raw = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let parsed = Int(raw)
+      else { return nil }
+      if parsed == 0 {
+        return .untilGroupEnd
+      }
+      guard parsed > 1 else { return nil }
+      return .remaining(min(parsed, maxRowspan) - 1)
     }
 
     private static func parseAlignment(_ attributes: [String: String]) -> ColumnAlignment {
@@ -1327,56 +1425,7 @@ enum TableNormalizer {
     }
 
     private static func decodeEntities(_ text: String) -> String {
-      guard text.contains("&") else { return text }
-      var result = ""
-      result.reserveCapacity(text.count)
-      var index = text.startIndex
-
-      while index < text.endIndex {
-        guard text[index] == "&" else {
-          result.append(text[index])
-          index = text.index(after: index)
-          continue
-        }
-
-        let afterAmp = text.index(after: index)
-        if let semi = text[afterAmp...].firstIndex(of: ";") {
-          let distance = text.distance(from: afterAmp, to: semi)
-          if distance >= 1 && distance <= 16 {
-            let entityBody = String(text[afterAmp..<semi])
-            if let decoded = decodeSingleEntity(entityBody) {
-              result.append(decoded)
-              index = text.index(after: semi)
-              continue
-            }
-          }
-        }
-
-        result.append("&")
-        index = afterAmp
-      }
-
-      return result
-    }
-
-    private static func decodeSingleEntity(_ body: String) -> String? {
-      if body.hasPrefix("#") {
-        let digits = body.dropFirst()
-        let codePoint: UInt32?
-        if digits.hasPrefix("x") || digits.hasPrefix("X") {
-          codePoint = UInt32(digits.dropFirst(), radix: 16)
-        } else {
-          codePoint = UInt32(digits, radix: 10)
-        }
-        guard let value = codePoint, value != 0, let scalar = UnicodeScalar(value) else {
-          return nil
-        }
-        if value == 0x00A0 {
-          return " "
-        }
-        return String(scalar)
-      }
-      return namedEntities[body] ?? namedEntities[body.lowercased()]
+      HTMLNamedEntities.decode(text, convertNBSPToSpace: true)
     }
 
     private static func isASCIIAlpha(_ ch: Character) -> Bool {

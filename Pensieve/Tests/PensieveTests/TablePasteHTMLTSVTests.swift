@@ -37,10 +37,12 @@ final class TablePasteHTMLTSVTests: XCTestCase {
     let expected = """
       | Term | Notes | Formula |
       |---|---|---|
-      | R&D <2026> | Line 1<br>Line 2<br>Para 3 | A \\| B & "ok" 'x' \u{2014} end |
+      | R&D \\<2026> | Line 1<br>Line 2<br>Para 3 | A \\| B & "ok" 'x' \u{2014} end |
       """
 
     XCTAssertEqual(TableNormalizer.markdownTable(fromHTML: html), expected)
+    let rendered = MarkdownRenderer().render(expected).body
+    XCTAssertTrue(rendered.contains("R&amp;D &lt;2026&gt;"), rendered)
   }
 
   func testHTMLCellMultilineVariantsAndEscapedPipePreservation() {
@@ -61,7 +63,7 @@ final class TablePasteHTMLTSVTests: XCTestCase {
       | Divs | Alpha<br>Beta |
       | List | One<br>Two |
       | RawNewline | First line<br>Second line |
-      | EscapedPipe | A \\| B and C \\| D |
+      | EscapedPipe | A \\\\\\| B and C \\| D |
       """
 
     XCTAssertEqual(TableNormalizer.markdownTable(fromHTML: html), expected)
@@ -177,6 +179,101 @@ final class TablePasteHTMLTSVTests: XCTestCase {
       <table><tr><th>C</th><th>D</th></tr><tr><td>3</td><td>4</td></tr></table>
       """
     XCTAssertNil(TableNormalizer.markdownTable(fromHTML: twoTables))
+  }
+
+  func testHTMLRowspanReservesOccupiedColumnsAndStopsAtRowGroupBoundary() {
+    let basicRowspan = """
+      <table>
+        <thead><tr><th>Group</th><th>Value</th></tr></thead>
+        <tbody>
+          <tr><td rowspan="2">A</td><td align="right">1</td></tr>
+          <tr><td>2</td></tr>
+        </tbody>
+      </table>
+      """
+    XCTAssertEqual(
+      TableNormalizer.markdownTable(fromHTML: basicRowspan),
+      """
+      | Group | Value |
+      |---|---:|
+      | A | 1 |
+      |  | 2 |
+      """
+    )
+
+    let rowspanZeroScopedToTbody = """
+      <table>
+        <thead><tr><th>Group</th><th>Metric</th></tr></thead>
+        <tbody>
+          <tr><td rowspan="0">G1</td><td>10</td></tr>
+          <tr><td>20</td></tr>
+        </tbody>
+        <tfoot>
+          <tr><td>Total</td><td>30</td></tr>
+        </tfoot>
+      </table>
+      """
+    XCTAssertEqual(
+      TableNormalizer.markdownTable(fromHTML: rowspanZeroScopedToTbody),
+      """
+      | Group | Metric |
+      |---|---|
+      | G1 | 10 |
+      |  | 20 |
+      | Total | 30 |
+      """
+    )
+  }
+
+  func testTSVAndHTMLEscapeLiteralMarkupAndMarkdownWithoutBreakingGeneratedFormatting() throws {
+    let tsv = "Name\tValue\nHTML\t<br>\nStyle\t*literal* _u_ ~~s~~ `c` [x](y)"
+    let tsvMarkdown = try XCTUnwrap(TableNormalizer.markdownTable(fromTSV: tsv))
+    let tsvRendered = MarkdownRenderer().render(tsvMarkdown).body
+    XCTAssertTrue(tsvRendered.contains("&lt;br&gt;"), tsvRendered)
+    XCTAssertFalse(tsvRendered.contains("<br>"), tsvRendered)
+    XCTAssertTrue(tsvRendered.contains("*literal*"), tsvRendered)
+    XCTAssertFalse(tsvRendered.contains("<em>"), tsvRendered)
+
+    let html = """
+      <table>
+        <tr><th>Kind</th><th>Displayed</th></tr>
+        <tr>
+          <td><strong>Bold</strong></td>
+          <td>&lt;em&gt;sample&lt;/em&gt; &amp; *star*<br>next</td>
+        </tr>
+        <tr>
+          <td>Code</td>
+          <td><code>*raw* | &lt;tag&gt;</code></td>
+        </tr>
+      </table>
+      """
+    let htmlMarkdown = try XCTUnwrap(TableNormalizer.markdownTable(fromHTML: html))
+    let htmlRendered = MarkdownRenderer().render(htmlMarkdown).body
+    XCTAssertTrue(htmlRendered.contains("<strong>Bold</strong>"), htmlRendered)
+    XCTAssertTrue(htmlRendered.contains("&lt;em&gt;sample&lt;/em&gt;"), htmlRendered)
+    XCTAssertFalse(htmlRendered.contains("<em>sample</em>"), htmlRendered)
+    XCTAssertTrue(htmlRendered.contains("*star*<br>next"), htmlRendered)
+    XCTAssertTrue(htmlRendered.contains("<code>*raw* | &lt;tag&gt;</code>"), htmlRendered)
+  }
+
+  func testRaggedTSVExceedingCellBudgetFallsBackInsteadOfAllocating() {
+    var lines = Array(repeating: "a\tb", count: 2_000)
+    lines.append(Array(repeating: "x", count: 50).joined(separator: "\t"))
+    let pathological = lines.joined(separator: "\n")
+    XCTAssertNil(TableNormalizer.markdownTable(fromTSV: pathological))
+  }
+
+  func testHTMLManyAmpersandsWithoutSemicolonAndFullNamedEntities() throws {
+    let amps = String(repeating: "&", count: 4_000)
+    let html = """
+      <table>
+        <tr><th>Entities</th><th>Raw</th></tr>
+        <tr><td>&copy; &eacute;</td><td>\(amps)</td></tr>
+      </table>
+      """
+    let markdown = try XCTUnwrap(TableNormalizer.markdownTable(fromHTML: html))
+    XCTAssertTrue(markdown.contains("© é"))
+    XCTAssertTrue(markdown.contains(amps))
   }
 
   // MARK: - TSV -> GFM Markdown
@@ -384,5 +481,49 @@ final class TablePasteHTMLTSVTests: XCTestCase {
     XCTAssertFalse(disabledSurface.textView.pasteTableIfNeeded(from: htmlPasteboard))
     XCTAssertFalse(disabledSurface.textView.pasteTableIfNeeded(from: tsvPasteboard))
     XCTAssertEqual(disabledSurface.textStorage.string, "")
+  }
+
+  @MainActor
+  func testPasteboardDeclinesConversionOnPartialLinesAndSkipsDocumentProbeForPlainText() {
+    let htmlPasteboard = NSPasteboard.withUniqueName()
+    defer { htmlPasteboard.releaseGlobally() }
+    htmlPasteboard.clearContents()
+    htmlPasteboard.setString(
+      "<table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table>",
+      forType: .html
+    )
+
+    let tsvPasteboard = NSPasteboard.withUniqueName()
+    defer { tsvPasteboard.releaseGlobally() }
+    tsvPasteboard.clearContents()
+    tsvPasteboard.setString("A\tB\n1\t2", forType: .string)
+
+    // Caret at end of non-empty line ("Notes|") -> partial first line, must decline.
+    let trailingTextSurface = MarkdownEditorSurface(text: "Notes", fontSize: 14)
+    trailingTextSurface.textView.setSelectedRange(NSRange(location: 5, length: 0))
+    XCTAssertFalse(trailingTextSurface.textView.pasteTableIfNeeded(from: htmlPasteboard))
+    XCTAssertFalse(trailingTextSurface.textView.pasteTableIfNeeded(from: tsvPasteboard))
+    XCTAssertEqual(trailingTextSurface.textStorage.string, "Notes")
+
+    // Caret before existing text on the same line ("Before\n|After") -> partial last line, must decline.
+    let beforeTextSurface = MarkdownEditorSurface(text: "Before\nAfter", fontSize: 14)
+    beforeTextSurface.textView.setSelectedRange(NSRange(location: 7, length: 0))
+    XCTAssertFalse(beforeTextSurface.textView.pasteTableIfNeeded(from: htmlPasteboard))
+    XCTAssertFalse(beforeTextSurface.textView.pasteTableIfNeeded(from: tsvPasteboard))
+    XCTAssertEqual(beforeTextSurface.textStorage.string, "Before\nAfter")
+
+    // Ordinary plain-text paste must exit via the cheap candidate guard without
+    // parsing the document for protected Markdown context.
+    let plainPasteboard = NSPasteboard.withUniqueName()
+    defer { plainPasteboard.releaseGlobally() }
+    plainPasteboard.clearContents()
+    plainPasteboard.setString("Just a regular sentence copied from email.", forType: .string)
+
+    let largeSurface = MarkdownEditorSurface(text: "# Title\n\nBody paragraph.\n", fontSize: 14)
+    largeSurface.textView.setSelectedRange(NSRange(location: 25, length: 0))
+    var contextProbeCount = 0
+    largeSurface.textView.pasteContextProbeObserver = { contextProbeCount += 1 }
+    XCTAssertFalse(largeSurface.textView.pasteTableIfNeeded(from: plainPasteboard))
+    XCTAssertEqual(contextProbeCount, 0)
   }
 }
