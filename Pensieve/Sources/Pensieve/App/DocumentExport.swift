@@ -490,6 +490,7 @@ enum DocumentExport {
       else {
         throw PDFExportError.invalidPDFSlice
       }
+      let pdfKitDocument = PDFDocument(data: sliceData)
 
       for pageNumber in 1...cgDocument.numberOfPages {
         guard let cgPage = cgDocument.page(at: pageNumber) else { continue }
@@ -520,6 +521,27 @@ enum DocumentExport {
         context.translateBy(x: -sliceBox.minX, y: -sliceBox.minY)
         context.drawPDFPage(cgPage)
         context.restoreGState()
+
+        // `CGContext.drawPDFPage` copies page graphics/text but not `/Annots`.
+        // Re-emit link annotations transformed into the fixed A4 sheet space so
+        // hyperlinks remain clickable at their exact visual bounds.
+        if let sourcePage = pdfKitDocument?.page(at: pageNumber - 1) {
+          for annotation in sourcePage.annotations {
+            guard let url = annotation.url ?? (annotation.action as? PDFActionURL)?.url else {
+              continue
+            }
+            let srcBounds = annotation.bounds
+            let destRect = CGRect(
+              x: (srcBounds.minX - sliceBox.minX) * scale,
+              y: originY + (srcBounds.minY - sliceBox.minY) * scale,
+              width: srcBounds.width * scale,
+              height: srcBounds.height * scale
+            )
+            let clipped = destRect.intersection(mediaBox)
+            guard !clipped.isNull, !clipped.isEmpty else { continue }
+            context.setURL(url as CFURL, for: clipped)
+          }
+        }
 
         context.endPDFPage()
         renderedPages += 1

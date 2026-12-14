@@ -157,6 +157,52 @@ final class PDFPaginationExportTests: XCTestCase {
     }
   }
 
+  func testPDFExportPreservesClickableLinkAnnotationsWithinA4Bounds() async throws {
+    let markdown = """
+      # Links Export
+
+      Visit [Pensieve Docs](https://example.com/pensieve-docs) for details.
+
+      | Resource | Link |
+      | --- | --- |
+      | Guide | [Table Guide](https://example.com/table-guide) |
+      """
+
+    let pdf = try await renderAndLoadPDF(markdown: markdown)
+    XCTAssertEqual(pdf.pageCount, 1)
+    let page = try XCTUnwrap(pdf.page(at: 0))
+    let mediaBox = page.bounds(for: .mediaBox)
+    XCTAssertEqual(mediaBox.width, 595.28, accuracy: 1.0)
+    XCTAssertEqual(mediaBox.height, 841.89, accuracy: 1.0)
+
+    let linkAnnotations = page.annotations.compactMap { annotation -> (URL, CGRect)? in
+      guard let url = annotation.url ?? (annotation.action as? PDFActionURL)?.url else {
+        return nil
+      }
+      return (url, annotation.bounds)
+    }
+    let urls = Set(linkAnnotations.map { $0.0.absoluteString })
+    XCTAssertTrue(
+      urls.contains("https://example.com/pensieve-docs"), "Missing paragraph link: \(urls)")
+    XCTAssertTrue(urls.contains("https://example.com/table-guide"), "Missing table link: \(urls)")
+
+    for (url, bounds) in linkAnnotations {
+      XCTAssertFalse(bounds.isEmpty, "Empty link bounds for \(url)")
+      XCTAssertTrue(
+        mediaBox.contains(bounds),
+        "Link bounds \(bounds) for \(url) fall outside A4 mediaBox \(mediaBox)")
+    }
+
+    // Verify link annotation rect aligns with the rendered link text bounds.
+    let docsSelection = try XCTUnwrap(pdf.findString("Pensieve Docs").first)
+    let docsBounds = docsSelection.bounds(for: page)
+    let docsLinkBounds = try XCTUnwrap(
+      linkAnnotations.first { $0.0.absoluteString == "https://example.com/pensieve-docs" }?.1)
+    XCTAssertTrue(
+      docsLinkBounds.intersects(docsBounds),
+      "Transformed link rect \(docsLinkBounds) does not intersect text rect \(docsBounds)")
+  }
+
   func testMultiTableTallDocumentPaginatesIntoMultipleStandardHeightPages() async throws {
     var sections: [String] = ["# Multi-Table Stress Report\n\nSTART-MARKER-ALPHA"]
     for tableIndex in 1...12 {
