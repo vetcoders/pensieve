@@ -254,13 +254,54 @@ final class TablePasteHTMLTSVTests: XCTestCase {
     XCTAssertFalse(htmlRendered.contains("<em>sample</em>"), htmlRendered)
     XCTAssertTrue(htmlRendered.contains("*star*<br>next"), htmlRendered)
     XCTAssertTrue(htmlRendered.contains("<code>*raw* | &lt;tag&gt;</code>"), htmlRendered)
+
+    // Literal HTML entity text must stay visible rather than being decoded by Markdown.
+    let entityTSV = try XCTUnwrap(TableNormalizer.markdownTable(fromTSV: "Name\tValue\nA\t&copy;"))
+    let entityTSVRendered = MarkdownRenderer().render(entityTSV).body
+    XCTAssertTrue(entityTSVRendered.contains("&amp;copy;"), entityTSVRendered)
+    XCTAssertFalse(entityTSVRendered.contains("©"), entityTSVRendered)
+
+    let entityHTML = try XCTUnwrap(
+      TableNormalizer.markdownTable(
+        fromHTML:
+          "<table><tr><th>Name</th><th>Value</th></tr><tr><td>A</td><td>&amp;copy;</td></tr></table>"
+      )
+    )
+    let entityHTMLRendered = MarkdownRenderer().render(entityHTML).body
+    XCTAssertTrue(entityHTMLRendered.contains("&amp;copy;"), entityHTMLRendered)
+    XCTAssertFalse(entityHTMLRendered.contains("©"), entityHTMLRendered)
+
+    // Preformatted code blocks inside HTML cells must retain line indentation.
+    let preCodeHTML = """
+      <table>
+        <tr><th>Kind</th><th>Snippet</th></tr>
+        <tr><td>Code</td><td><pre><code>    first
+              second</code></pre></td></tr>
+      </table>
+      """
+    let preCodeMarkdown = try XCTUnwrap(TableNormalizer.markdownTable(fromHTML: preCodeHTML))
+    XCTAssertTrue(preCodeMarkdown.contains("`    first`<br>`        second`"), preCodeMarkdown)
   }
 
-  func testRaggedTSVExceedingCellBudgetFallsBackInsteadOfAllocating() {
+  func testRaggedTSVExceedingCellBudgetAndHTMLSpanBombFallbackWithoutOverallocating() {
     var lines = Array(repeating: "a\tb", count: 2_000)
     lines.append(Array(repeating: "x", count: 50).joined(separator: "\t"))
     let pathological = lines.joined(separator: "\n")
     XCTAssertNil(TableNormalizer.markdownTable(fromTSV: pathological))
+
+    // Leading blank lines before a small valid TSV must trim cleanly in linear time.
+    let paddedLeadingBlanks = String(repeating: "\n", count: 1_500) + "A\tB\n1\t2"
+    XCTAssertEqual(
+      TableNormalizer.markdownTable(fromTSV: paddedLeadingBlanks),
+      "| A | B |\n|---|---|\n| 1 | 2 |"
+    )
+
+    // HTML span bomb (200 rows x 32 cells x colspan=64 x rowspan=0) must abort
+    // during expansion rather than allocating tens of millions of cells.
+    let row =
+      "<tr>" + String(repeating: "<td colspan=\"64\" rowspan=\"0\">x</td>", count: 32) + "</tr>"
+    let spanBomb = "<table><tbody>" + String(repeating: row, count: 200) + "</tbody></table>"
+    XCTAssertNil(TableNormalizer.markdownTable(fromHTML: spanBomb))
   }
 
   func testHTMLManyAmpersandsWithoutSemicolonAndFullNamedEntities() throws {

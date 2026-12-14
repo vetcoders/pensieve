@@ -364,16 +364,50 @@ enum TableNormalizer {
   private static func escapeLiteralCellText(_ text: String) -> String {
     var result = ""
     result.reserveCapacity(text.count)
-    for character in text {
+    var index = text.startIndex
+    while index < text.endIndex {
+      let character = text[index]
       switch character {
       case "\\", "|", "<", "*", "_", "~", "`", "[", "]":
         result.append("\\")
         result.append(character)
+      case "&":
+        if looksLikeHTMLEntityReference(at: index, in: text) {
+          result.append("\\&")
+        } else {
+          result.append("&")
+        }
       default:
         result.append(character)
       }
+      index = text.index(after: index)
     }
     return result
+  }
+
+  private static func looksLikeHTMLEntityReference(
+    at ampIndex: String.Index,
+    in text: String
+  ) -> Bool {
+    let afterAmp = text.index(after: ampIndex)
+    guard afterAmp < text.endIndex else { return false }
+    let windowEnd =
+      text.index(afterAmp, offsetBy: 33, limitedBy: text.endIndex) ?? text.endIndex
+    guard let semi = text[afterAmp..<windowEnd].firstIndex(of: ";"), semi > afterAmp else {
+      return false
+    }
+    let body = text[afterAmp..<semi]
+    if body.hasPrefix("#") {
+      let digits = body.dropFirst()
+      guard !digits.isEmpty else { return false }
+      if digits.hasPrefix("x") || digits.hasPrefix("X") {
+        let hex = digits.dropFirst()
+        return !hex.isEmpty && hex.allSatisfy(\.isHexDigit)
+      }
+      return digits.allSatisfy(\.isNumber)
+    }
+    guard let first = body.first, first.isASCII && first.isLetter else { return false }
+    return body.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
   }
 
   /// Inside a GFM table cell code span, `\|` is the only sequence unescaped by
@@ -490,10 +524,11 @@ enum TableNormalizer {
       records.append(currentRow)
     }
 
-    while let first = records.first,
-      first.count == 1 && first[0].trimmingCharacters(in: .whitespaces).isEmpty
-    {
-      records.removeFirst()
+    let leadingBlankCount = records.prefix(while: { record in
+      record.count == 1 && record[0].trimmingCharacters(in: .whitespaces).isEmpty
+    }).count
+    if leadingBlankCount > 0 {
+      records.removeFirst(leadingBlankCount)
     }
     while let last = records.last,
       last.count == 1 && last[0].trimmingCharacters(in: .whitespaces).isEmpty
@@ -569,6 +604,7 @@ enum TableNormalizer {
     private struct InlineFrame {
       let kind: InlineKind?
       var content: String = ""
+      var preserveIndentation: Bool = false
     }
 
     private enum TableSection {
@@ -616,6 +652,8 @@ enum TableNormalizer {
       var alignments: [ColumnAlignment] = []
       var sourceCellCount = 0
       var activeRowspans: [RowspanState?] = []
+      var allocatedCellCount = 0
+      var budgetExceeded = false
 
       var inRow = false
       var currentRowCells: [String] = []
@@ -626,6 +664,17 @@ enum TableNormalizer {
       var currentCellRowspan: RowspanState?
       var inlineFrames: [InlineFrame] = []
       var preDepth = 0
+
+      func reserveCellBudget(_ additionalCells: Int) -> Bool {
+        guard !budgetExceeded else { return false }
+        let (nextCount, overflow) = allocatedCellCount.addingReportingOverflow(additionalCells)
+        if overflow || nextCount > TableNormalizer.maxRenderedCells {
+          budgetExceeded = true
+          return false
+        }
+        allocatedCellCount = nextCount
+        return true
+      }
 
       func appendToActiveFrame(_ text: String) {
         guard !text.isEmpty, !inlineFrames.isEmpty else { return }
@@ -647,15 +696,21 @@ enum TableNormalizer {
 
       func collapseInlineFrame(_ frame: InlineFrame) -> String {
         guard let kind = frame.kind else { return frame.content }
-        return wrapInlineContent(frame.content, kind: kind)
+        return wrapInlineContent(
+          frame.content,
+          kind: kind,
+          preserveIndentation: frame.preserveIndentation
+        )
       }
 
       func consumeActiveRowspanAtCurrentColumn() -> Bool {
-        guard currentColumnIndex < activeRowspans.count,
+        guard !budgetExceeded,
+          currentColumnIndex < activeRowspans.count,
           let state = activeRowspans[currentColumnIndex]
         else {
           return false
         }
+        guard reserveCellBudget(1) else { return false }
         currentRowCells.append("")
         switch state {
         case .remaining(let count):
@@ -673,6 +728,14 @@ enum TableNormalizer {
 
       func flushCell() {
         guard inCell else { return }
+        defer {
+          inCell = false
+          currentCellColspan = 1
+          currentCellRowspan = nil
+          inlineFrames.removeAll(keepingCapacity: true)
+          preDepth = 0
+        }
+        guard reserveCellBudget(currentCellColspan) else { return }
         while inlineFrames.count > 1 {
           let popped = inlineFrames.removeLast()
           let rendered = collapseInlineFrame(popped)
@@ -686,6 +749,10 @@ enum TableNormalizer {
         }
         if let rowspanState = currentCellRowspan {
           let needed = currentColumnIndex + currentCellColspan
+          if needed > TableNormalizer.maxRenderedCells {
+            budgetExceeded = true
+            return
+          }
           if activeRowspans.count < needed {
             activeRowspans.append(
               contentsOf: repeatElement(nil, count: needed - activeRowspans.count))
@@ -695,31 +762,30 @@ enum TableNormalizer {
           }
         }
         currentColumnIndex += currentCellColspan
-        inCell = false
-        currentCellColspan = 1
-        currentCellRowspan = nil
-        inlineFrames.removeAll(keepingCapacity: true)
-        preDepth = 0
       }
 
       func flushRow() {
         flushCell()
         guard inRow else { return }
-        while currentColumnIndex < activeRowspans.count {
-          if consumeActiveRowspanAtCurrentColumn() {
-            continue
-          }
-          if activeRowspans[currentColumnIndex...].contains(where: { $0 != nil }) {
-            currentRowCells.append("")
-            currentColumnIndex += 1
-          } else {
-            break
+        if !budgetExceeded {
+          while currentColumnIndex < activeRowspans.count {
+            if consumeActiveRowspanAtCurrentColumn() {
+              continue
+            }
+            guard !budgetExceeded else { break }
+            if activeRowspans[currentColumnIndex...].contains(where: { $0 != nil }) {
+              guard reserveCellBudget(1) else { break }
+              currentRowCells.append("")
+              currentColumnIndex += 1
+            } else {
+              break
+            }
           }
         }
         while let last = activeRowspans.last, last == nil {
           activeRowspans.removeLast()
         }
-        if !currentRowCells.isEmpty {
+        if !budgetExceeded, !currentRowCells.isEmpty {
           switch section {
           case .head: headRows.append(currentRowCells)
           case .body: bodyRows.append(currentRowCells)
@@ -749,6 +815,7 @@ enum TableNormalizer {
       }
 
       for token in tokens {
+        if budgetExceeded { return nil }
         switch token {
         case .openTag(let name, let attributes, let selfClosing):
           if !skipStack.isEmpty {
@@ -850,7 +917,10 @@ enum TableNormalizer {
               }
             } else if !selfClosing {
               if let inlineKind = inlineKind(for: name, attributes: attributes) {
-                inlineFrames.append(InlineFrame(kind: inlineKind))
+                let preserveIndent =
+                  if case .code = inlineKind { preDepth > 0 } else { false }
+                inlineFrames.append(
+                  InlineFrame(kind: inlineKind, preserveIndentation: preserveIndent))
               }
             }
           }
@@ -942,7 +1012,7 @@ enum TableNormalizer {
         resetRowspanGroup()
       }
 
-      guard topLevelTableCount == 1, !hasProseOutsideTable else { return nil }
+      guard !budgetExceeded, topLevelTableCount == 1, !hasProseOutsideTable else { return nil }
 
       let allRows = headRows + bodyRows + footRows
       guard !allRows.isEmpty, sourceCellCount >= 2 else { return nil }
@@ -1089,7 +1159,20 @@ enum TableNormalizer {
       }
     }
 
-    private static func wrapInlineContent(_ raw: String, kind: InlineKind) -> String {
+    private static func wrapInlineContent(
+      _ raw: String,
+      kind: InlineKind,
+      preserveIndentation: Bool = false
+    ) -> String {
+      if case .code = kind, preserveIndentation {
+        let codeLines = raw.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+          let lineText = String(line)
+          guard !lineText.trimmingCharacters(in: .whitespaces).isEmpty else { return "" }
+          return wrapCodeSpan(TableNormalizer.escapePipesInCodeSpan(lineText))
+        }
+        return codeLines.joined(separator: "\n")
+      }
+
       let leadingEnd = raw.firstIndex { !$0.isWhitespace } ?? raw.endIndex
       if leadingEnd == raw.endIndex {
         return raw.contains("\n") ? "\n" : (raw.isEmpty ? "" : " ")
