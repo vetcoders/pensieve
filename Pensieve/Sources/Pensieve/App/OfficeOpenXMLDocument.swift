@@ -154,6 +154,7 @@ private func normalizeTableGrid(rows rawRows: [RawTableRow], indentLevel: Int) -
     var isOrigin: Bool
   }
 
+  let maxGridCells = 200_000
   var activeSpans: [ActiveSpan?] = []
   var builtRows: [WordTableRow] = []
   var maxColumns = 0
@@ -226,6 +227,7 @@ private func normalizeTableGrid(rows rawRows: [RawTableRow], indentLevel: Int) -
 
       if requestedRowspan > 1 {
         let needed = col + effectiveColspan
+        if needed > maxGridCells { return nil }
         if activeSpans.count < needed {
           activeSpans.append(contentsOf: repeatElement(nil, count: needed - activeSpans.count))
         }
@@ -246,15 +248,16 @@ private func normalizeTableGrid(rows rawRows: [RawTableRow], indentLevel: Int) -
       }
 
       col += effectiveColspan
+      let (projectedCells, overflow) = rawRows.count.multipliedReportingOverflow(by: col)
+      if overflow || projectedCells > maxGridCells { return nil }
     }
 
     // Flush any remaining active vertical spans to the right of this row's explicit cells.
-    while col < activeSpans.count {
-      if consumeActiveSpanIfPresent() {
-        continue
-      }
-      let hasLaterActiveSpan = activeSpans[col...].contains { $0 != nil }
-      if hasLaterActiveSpan {
+    if let lastActiveCol = activeSpans.lastIndex(where: { $0 != nil }) {
+      while col <= lastActiveCol {
+        if consumeActiveSpanIfPresent() {
+          continue
+        }
         rowCells.append(
           WordTableCell(
             paragraphs: [],
@@ -265,8 +268,8 @@ private func normalizeTableGrid(rows rawRows: [RawTableRow], indentLevel: Int) -
           )
         )
         col += 1
-      } else {
-        break
+        let (projectedCells, overflow) = rawRows.count.multipliedReportingOverflow(by: col)
+        if overflow || projectedCells > maxGridCells { return nil }
       }
     }
 
@@ -281,6 +284,8 @@ private func normalizeTableGrid(rows rawRows: [RawTableRow], indentLevel: Int) -
   }
 
   guard maxColumns > 0, !builtRows.isEmpty else { return nil }
+  let (totalGridCells, totalOverflow) = builtRows.count.multipliedReportingOverflow(by: maxColumns)
+  guard !totalOverflow, totalGridCells <= maxGridCells else { return nil }
 
   // Pad ragged rows so every <w:tr> covers the exact <w:tblGrid> width.
   for index in builtRows.indices {
@@ -2617,9 +2622,11 @@ private final class WordDocumentParser: NSObject, XMLParserDelegate {
     for run in runs {
       if run.isCode,
         !run.isLineBreak,
+        !run.text.contains("\n"),
         let last = merged.last,
         last.isCode,
         !last.isLineBreak,
+        !last.text.contains("\n"),
         last.hyperlink == run.hyperlink
       {
         merged[merged.count - 1].text += run.text
