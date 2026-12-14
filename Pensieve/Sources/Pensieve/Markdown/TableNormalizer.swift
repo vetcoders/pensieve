@@ -611,7 +611,42 @@ enum TableNormalizer {
 
     private enum InlineSegment {
       case text(String)
+      case bold(String)
+      case italic(String)
+      case strike(String)
       case code(content: String, preserveIndentation: Bool)
+
+      var isBold: Bool {
+        if case .bold = self { return true }
+        return false
+      }
+
+      var endsWithNewline: Bool {
+        switch self {
+        case .text(let value): return value.isEmpty || value.hasSuffix("\n")
+        case .bold(let value), .italic(let value), .strike(let value):
+          return value.hasSuffix("\n")
+        case .code(let content, _): return content.hasSuffix("\n")
+        }
+      }
+
+      var endsWithAlphanumeric: Bool {
+        switch self {
+        case .text(let value):
+          return value.last.map { $0.isLetter || $0.isNumber } ?? false
+        default:
+          return false
+        }
+      }
+
+      var startsWithAlphanumeric: Bool {
+        switch self {
+        case .text(let value):
+          return value.first.map { $0.isLetter || $0.isNumber } ?? false
+        default:
+          return false
+        }
+      }
     }
 
     private struct InlineFrame {
@@ -704,31 +739,67 @@ enum TableNormalizer {
         guard !text.isEmpty, !inlineFrames.isEmpty else { return }
         let lastIndex = inlineFrames.count - 1
         if case .text(var existing) = inlineFrames[lastIndex].segments.last {
+          _ = inlineFrames[lastIndex].segments.removeLast()
           if text.hasPrefix(" "), existing.hasSuffix(" "), preDepth == 0 {
             existing.append(contentsOf: text.dropFirst())
           } else {
             existing.append(text)
           }
-          inlineFrames[lastIndex].segments[inlineFrames[lastIndex].segments.count - 1] = .text(
-            existing)
+          inlineFrames[lastIndex].segments.append(.text(existing))
         } else {
           inlineFrames[lastIndex].segments.append(.text(text))
         }
       }
 
-      func appendCodeToActiveFrame(_ content: String, preserveIndentation: Bool) {
-        guard !content.isEmpty, !inlineFrames.isEmpty else { return }
+      func appendSegmentToActiveFrame(_ segment: InlineSegment) {
+        guard !inlineFrames.isEmpty else { return }
         let lastIndex = inlineFrames.count - 1
-        if case .code(let previousContent, let previousPreserve) = inlineFrames[lastIndex]
-          .segments.last
-        {
-          inlineFrames[lastIndex].segments[inlineFrames[lastIndex].segments.count - 1] = .code(
-            content: previousContent + content,
-            preserveIndentation: previousPreserve || preserveIndentation
-          )
-        } else {
-          inlineFrames[lastIndex].segments.append(
-            .code(content: content, preserveIndentation: preserveIndentation))
+        switch segment {
+        case .text(let text):
+          appendToActiveFrame(text)
+        case .bold(let content):
+          guard !content.isEmpty else { return }
+          if case .bold(var previous) = inlineFrames[lastIndex].segments.last {
+            _ = inlineFrames[lastIndex].segments.removeLast()
+            previous.append(content)
+            inlineFrames[lastIndex].segments.append(.bold(previous))
+          } else {
+            inlineFrames[lastIndex].segments.append(.bold(content))
+          }
+        case .italic(let content):
+          guard !content.isEmpty else { return }
+          if case .italic(var previous) = inlineFrames[lastIndex].segments.last {
+            _ = inlineFrames[lastIndex].segments.removeLast()
+            previous.append(content)
+            inlineFrames[lastIndex].segments.append(.italic(previous))
+          } else {
+            inlineFrames[lastIndex].segments.append(.italic(content))
+          }
+        case .strike(let content):
+          guard !content.isEmpty else { return }
+          if case .strike(var previous) = inlineFrames[lastIndex].segments.last {
+            _ = inlineFrames[lastIndex].segments.removeLast()
+            previous.append(content)
+            inlineFrames[lastIndex].segments.append(.strike(previous))
+          } else {
+            inlineFrames[lastIndex].segments.append(.strike(content))
+          }
+        case .code(let content, let preserveIndentation):
+          guard !content.isEmpty else { return }
+          if case .code(var previousContent, let previousPreserve) = inlineFrames[lastIndex]
+            .segments.last
+          {
+            _ = inlineFrames[lastIndex].segments.removeLast()
+            previousContent.append(content)
+            inlineFrames[lastIndex].segments.append(
+              .code(
+                content: previousContent,
+                preserveIndentation: previousPreserve || preserveIndentation
+              ))
+          } else {
+            inlineFrames[lastIndex].segments.append(
+              .code(content: content, preserveIndentation: preserveIndentation))
+          }
         }
       }
 
@@ -736,29 +807,44 @@ enum TableNormalizer {
         guard !inlineFrames.isEmpty else { return }
         let lastIndex = inlineFrames.count - 1
         guard let lastSegment = inlineFrames[lastIndex].segments.last else { return }
-        let endsWithNewline: Bool
-        switch lastSegment {
-        case .text(let value): endsWithNewline = value.isEmpty || value.hasSuffix("\n")
-        case .code(let content, _): endsWithNewline = content.hasSuffix("\n")
-        }
-        guard !endsWithNewline else { return }
+        guard !lastSegment.endsWithNewline else { return }
         appendToActiveFrame("\n")
       }
 
       func rawText(of frame: InlineFrame) -> String {
         frame.segments.map { segment in
           switch segment {
-          case .text(let value): return value
-          case .code(let content, _): return content
+          case .text(let value), .bold(let value), .italic(let value), .strike(let value):
+            return value
+          case .code(let content, _):
+            return content
           }
         }.joined()
       }
 
       func renderSegments(of frame: InlineFrame) -> String {
-        frame.segments.map { segment in
-          switch segment {
+        let segments = frame.segments
+        return segments.indices.map { index in
+          switch segments[index] {
           case .text(let value):
             return value
+          case .bold(let content):
+            return wrapInlineContent(content, kind: .bold)
+          case .italic(let content):
+            let adjacentToBold =
+              (index > 0 && segments[index - 1].isBold)
+              || (index + 1 < segments.count && segments[index + 1].isBold)
+            let leftIsAlnum = index > 0 && segments[index - 1].endsWithAlphanumeric
+            let rightIsAlnum =
+              index + 1 < segments.count && segments[index + 1].startsWithAlphanumeric
+            let useUnderscore = adjacentToBold && !leftIsAlnum && !rightIsAlnum
+            return wrapInlineContent(
+              content,
+              kind: .italic,
+              italicDelimiter: useUnderscore ? "_" : "*"
+            )
+          case .strike(let content):
+            return wrapInlineContent(content, kind: .strike)
           case .code(let content, let preserveIndentation):
             return wrapInlineContent(
               content,
@@ -774,12 +860,17 @@ enum TableNormalizer {
           appendToActiveFrame(renderSegments(of: popped))
           return
         }
-        if case .code = kind {
-          appendCodeToActiveFrame(
-            rawText(of: popped),
-            preserveIndentation: popped.preserveIndentation
-          )
-        } else {
+        switch kind {
+        case .code:
+          appendSegmentToActiveFrame(
+            .code(content: rawText(of: popped), preserveIndentation: popped.preserveIndentation))
+        case .bold:
+          appendSegmentToActiveFrame(.bold(renderSegments(of: popped)))
+        case .italic:
+          appendSegmentToActiveFrame(.italic(renderSegments(of: popped)))
+        case .strike:
+          appendSegmentToActiveFrame(.strike(renderSegments(of: popped)))
+        case .link:
           let rendered = wrapInlineContent(
             renderSegments(of: popped),
             kind: kind,
@@ -852,19 +943,15 @@ enum TableNormalizer {
       func flushRow() {
         flushCell()
         guard inRow else { return }
-        if !budgetExceeded {
-          while currentColumnIndex < activeRowspans.count {
+        if !budgetExceeded, let lastActiveColumn = activeRowspans.lastIndex(where: { $0 != nil }) {
+          while currentColumnIndex <= lastActiveColumn {
             if consumeActiveRowspanAtCurrentColumn() {
               continue
             }
             guard !budgetExceeded else { break }
-            if activeRowspans[currentColumnIndex...].contains(where: { $0 != nil }) {
-              guard reserveCellBudget(1) else { break }
-              currentRowCells.append("")
-              currentColumnIndex += 1
-            } else {
-              break
-            }
+            guard reserveCellBudget(1) else { break }
+            currentRowCells.append("")
+            currentColumnIndex += 1
           }
         }
         while let last = activeRowspans.last, last == nil {
@@ -1277,7 +1364,8 @@ enum TableNormalizer {
     private static func wrapInlineContent(
       _ raw: String,
       kind: InlineKind,
-      preserveIndentation: Bool = false
+      preserveIndentation: Bool = false,
+      italicDelimiter: String = "*"
     ) -> String {
       if case .code = kind, preserveIndentation {
         let codeLines = raw.split(separator: "\n", omittingEmptySubsequences: false).map { line in
@@ -1311,7 +1399,7 @@ enum TableNormalizer {
       case .bold:
         wrapped = "**\(core)**"
       case .italic:
-        wrapped = "*\(core)*"
+        wrapped = "\(italicDelimiter)\(core)\(italicDelimiter)"
       case .strike:
         wrapped = "~~\(core)~~"
       case .code:

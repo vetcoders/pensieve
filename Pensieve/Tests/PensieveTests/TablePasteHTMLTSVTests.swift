@@ -282,20 +282,41 @@ final class TablePasteHTMLTSVTests: XCTestCase {
     let preCodeMarkdown = try XCTUnwrap(TableNormalizer.markdownTable(fromHTML: preCodeHTML))
     XCTAssertTrue(preCodeMarkdown.contains("`    first`<br>`        second`"), preCodeMarkdown)
 
-    // Adjacent <code> elements without intervening whitespace must coalesce
-    // instead of emitting colliding backtick fences (`a``b`).
-    let adjacentCodeHTML = """
+    // Adjacent inline formatting elements without intervening whitespace must
+    // coalesce (or choose non-colliding delimiters) so rendered Markdown never
+    // leaks literal delimiter characters into cell text.
+    let adjacentInlineHTML = """
       <table>
         <tr><th>Case</th><th>Output</th></tr>
-        <tr><td>Adjacent</td><td><code>a</code><code>b</code></td></tr>
+        <tr><td>Code</td><td><code>a</code><code>b</code></td></tr>
         <tr><td>Separated</td><td><code>a</code> <code>b</code></td></tr>
+        <tr><td>Italic</td><td><em>a</em><em>b</em></td></tr>
+        <tr><td>Bold</td><td><strong>a</strong><strong>b</strong></td></tr>
+        <tr><td>Strike</td><td><s>a</s><s>b</s></td></tr>
+        <tr><td>Mixed1</td><td><em>a</em><strong>b</strong></td></tr>
+        <tr><td>Mixed2</td><td><strong>a</strong><em>b</em></td></tr>
       </table>
       """
-    let adjacentCodeMarkdown = try XCTUnwrap(
-      TableNormalizer.markdownTable(fromHTML: adjacentCodeHTML))
-    XCTAssertTrue(adjacentCodeMarkdown.contains("| Adjacent | `ab` |"), adjacentCodeMarkdown)
-    XCTAssertFalse(adjacentCodeMarkdown.contains("`a``b`"), adjacentCodeMarkdown)
-    XCTAssertTrue(adjacentCodeMarkdown.contains("| Separated | `a` `b` |"), adjacentCodeMarkdown)
+    let adjacentInlineMarkdown = try XCTUnwrap(
+      TableNormalizer.markdownTable(fromHTML: adjacentInlineHTML))
+    XCTAssertTrue(adjacentInlineMarkdown.contains("| Code | `ab` |"), adjacentInlineMarkdown)
+    XCTAssertFalse(adjacentInlineMarkdown.contains("`a``b`"), adjacentInlineMarkdown)
+    XCTAssertTrue(
+      adjacentInlineMarkdown.contains("| Separated | `a` `b` |"), adjacentInlineMarkdown)
+    XCTAssertTrue(adjacentInlineMarkdown.contains("| Italic | *ab* |"), adjacentInlineMarkdown)
+    XCTAssertTrue(adjacentInlineMarkdown.contains("| Bold | **ab** |"), adjacentInlineMarkdown)
+    XCTAssertTrue(adjacentInlineMarkdown.contains("| Strike | ~~ab~~ |"), adjacentInlineMarkdown)
+    XCTAssertTrue(
+      adjacentInlineMarkdown.contains("| Mixed1 | _a_**b** |"), adjacentInlineMarkdown)
+    XCTAssertTrue(
+      adjacentInlineMarkdown.contains("| Mixed2 | **a**_b_ |"), adjacentInlineMarkdown)
+
+    let adjacentRendered = MarkdownRenderer().render(adjacentInlineMarkdown).body
+    XCTAssertTrue(adjacentRendered.contains("<em>ab</em>"), adjacentRendered)
+    XCTAssertTrue(adjacentRendered.contains("<strong>ab</strong>"), adjacentRendered)
+    XCTAssertTrue(adjacentRendered.contains("<del>ab</del>"), adjacentRendered)
+    XCTAssertTrue(adjacentRendered.contains("<em>a</em><strong>b</strong>"), adjacentRendered)
+    XCTAssertTrue(adjacentRendered.contains("<strong>a</strong><em>b</em>"), adjacentRendered)
 
     // Non-empty <caption> text must be preserved above the generated Markdown table.
     let captionedHTML = """
