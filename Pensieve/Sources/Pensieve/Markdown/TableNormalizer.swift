@@ -403,7 +403,6 @@ enum TableNormalizer {
       normalized
       .split(separator: "\n", omittingEmptySubsequences: false)
       .map { $0.trimmingCharacters(in: .whitespaces) }
-      .filter { !$0.isEmpty }
       .map(escapeLiteralCellText)
     return lines.joined(separator: "<br>")
   }

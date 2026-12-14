@@ -300,6 +300,18 @@ final class TablePasteHTMLTSVTests: XCTestCase {
       | X | Y |  |
       """
     )
+
+    let blankLinesInQuotedCell = "Name\tValue\nA\t\"first\n\nthird\"\nB\t\"\nlead\"\nC\t\"trail\n\""
+    XCTAssertEqual(
+      TableNormalizer.markdownTable(fromTSV: blankLinesInQuotedCell),
+      """
+      | Name | Value |
+      |---|---|
+      | A | first<br><br>third |
+      | B | <br>lead |
+      | C | trail<br> |
+      """
+    )
   }
 
   func testTSVRespectsASCIISafeOption() {
