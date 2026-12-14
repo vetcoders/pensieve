@@ -33,18 +33,51 @@ final class PDFPaginationExportTests: XCTestCase {
   func testPageGeometrySwitchesToLandscapeOnlyWhenWideTableExceedsPortraitColumn() {
     let narrow = DocumentExport.resolvePageGeometry(maxTableWidth: 680, horizontalPadding: 56)
     XCTAssertFalse(narrow.isLandscape)
-    XCTAssertEqual(narrow.pageWidth, Double(DocumentExport.pdfPortraitPageSize.width))
-    XCTAssertEqual(narrow.pageHeight, Double(DocumentExport.pdfPortraitPageSize.height))
+    XCTAssertEqual(
+      narrow.pageWidth, Double(DocumentExport.pdfPortraitPageSize.width), accuracy: 0.01)
+    XCTAssertEqual(
+      narrow.pageHeight, Double(DocumentExport.pdfPortraitPageSize.height), accuracy: 0.01)
+    XCTAssertEqual(narrow.pageWidth, 595.28, accuracy: 0.01)
+    XCTAssertEqual(narrow.pageHeight, 841.89, accuracy: 0.01)
+    XCTAssertEqual(narrow.layoutWidth, Double(DocumentExport.pdfPortraitLayoutSize.width))
+    XCTAssertEqual(narrow.layoutHeight, Double(DocumentExport.pdfPortraitLayoutSize.height))
 
-    // Exact portrait column width + subpixel rounding stays in portrait.
+    // Exact portrait CSS column width + subpixel rounding stays in portrait.
     let exactFit = DocumentExport.resolvePageGeometry(maxTableWidth: 740, horizontalPadding: 56)
     XCTAssertFalse(exactFit.isLandscape)
 
     // A wide 16-column table switches the document to A4 landscape.
     let wide = DocumentExport.resolvePageGeometry(maxTableWidth: 1480, horizontalPadding: 56)
     XCTAssertTrue(wide.isLandscape)
-    XCTAssertEqual(wide.pageWidth, Double(DocumentExport.pdfLandscapePageSize.width))
-    XCTAssertEqual(wide.pageHeight, Double(DocumentExport.pdfLandscapePageSize.height))
+    XCTAssertEqual(
+      wide.pageWidth, Double(DocumentExport.pdfLandscapePageSize.width), accuracy: 0.01)
+    XCTAssertEqual(
+      wide.pageHeight, Double(DocumentExport.pdfLandscapePageSize.height), accuracy: 0.01)
+    XCTAssertEqual(wide.pageWidth, 841.89, accuracy: 0.01)
+    XCTAssertEqual(wide.pageHeight, 595.28, accuracy: 0.01)
+    XCTAssertEqual(wide.layoutWidth, Double(DocumentExport.pdfLandscapeLayoutSize.width))
+    XCTAssertEqual(wide.layoutHeight, Double(DocumentExport.pdfLandscapeLayoutSize.height))
+  }
+
+  func testComposeFixedPagesPDFKeepsUniformA4MediaBoxForShortIntermediateSlices() throws {
+    let shortSlice = try makeSyntheticPDFPage(size: CGSize(width: 794, height: 930))
+    let fullSlice = try makeSyntheticPDFPage(size: CGSize(width: 794, height: 1123))
+
+    let combinedData = try DocumentExport.composeFixedPagesPDF(
+      slicePDFDatas: [shortSlice, fullSlice],
+      pageSize: DocumentExport.pdfPortraitPageSize,
+      layoutWidth: Double(DocumentExport.pdfPortraitLayoutSize.width),
+      layoutHeight: Double(DocumentExport.pdfPortraitLayoutSize.height)
+    )
+    let combinedPDF = try XCTUnwrap(PDFDocument(data: combinedData))
+    XCTAssertEqual(combinedPDF.pageCount, 2)
+
+    for pageIndex in 0..<combinedPDF.pageCount {
+      let page = try XCTUnwrap(combinedPDF.page(at: pageIndex))
+      let mediaBox = page.bounds(for: .mediaBox)
+      XCTAssertEqual(mediaBox.width, 595.28, accuracy: 0.5)
+      XCTAssertEqual(mediaBox.height, 841.89, accuracy: 0.5)
+    }
   }
 
   func testComputePageSlicesAvoidsCuttingTableRowsAndOrphanedHeadings() throws {
@@ -111,7 +144,12 @@ final class PDFPaginationExportTests: XCTestCase {
     XCTAssertEqual(pdf.pageCount, 1, "Short document must produce exactly 1 PDF page")
     let page = try XCTUnwrap(pdf.page(at: 0))
     let mediaBox = page.bounds(for: .mediaBox)
-    XCTAssertLessThanOrEqual(mediaBox.height, 1200, "Page height must stay within standard bounds")
+    XCTAssertEqual(
+      mediaBox.width, Double(DocumentExport.pdfPortraitPageSize.width), accuracy: 1.0,
+      "Portrait page width must match physical A4 in PDF points (595.28 pt)")
+    XCTAssertEqual(
+      mediaBox.height, Double(DocumentExport.pdfPortraitPageSize.height), accuracy: 1.0,
+      "Portrait page height must match physical A4 in PDF points (841.89 pt)")
     XCTAssertGreaterThan(mediaBox.height, mediaBox.width, "Narrow document should stay portrait")
 
     for marker in ["Short Export Note", "Single-Page", "Verified"] {
@@ -149,11 +187,13 @@ final class PDFPaginationExportTests: XCTestCase {
     for pageIndex in 0..<pdf.pageCount {
       let page = try XCTUnwrap(pdf.page(at: pageIndex))
       let mediaBox = page.bounds(for: .mediaBox)
-      XCTAssertGreaterThan(mediaBox.width, 0)
-      XCTAssertGreaterThan(mediaBox.height, 0)
-      XCTAssertLessThanOrEqual(
-        mediaBox.height, 1200,
-        "Page \(pageIndex + 1) height \(mediaBox.height) exceeds standard page bound"
+      XCTAssertEqual(
+        mediaBox.width, Double(DocumentExport.pdfPortraitPageSize.width), accuracy: 1.0,
+        "Page \(pageIndex + 1) width \(mediaBox.width) must match A4 portrait (595.28 pt)"
+      )
+      XCTAssertEqual(
+        mediaBox.height, Double(DocumentExport.pdfPortraitPageSize.height), accuracy: 1.0,
+        "Page \(pageIndex + 1) height \(mediaBox.height) must stay uniform A4 portrait (841.89 pt)"
       )
     }
 
@@ -203,8 +243,14 @@ final class PDFPaginationExportTests: XCTestCase {
       mediaBox.width, mediaBox.height,
       "16-column wide table should switch PDF orientation to landscape"
     )
-    XCTAssertLessThanOrEqual(mediaBox.width, 1200, "Landscape page width should stay A4-bounded")
-    XCTAssertLessThanOrEqual(mediaBox.height, 1200, "Landscape page height should stay A4-bounded")
+    XCTAssertEqual(
+      mediaBox.width, Double(DocumentExport.pdfLandscapePageSize.width), accuracy: 1.0,
+      "Landscape page width must match physical A4 landscape (841.89 pt)"
+    )
+    XCTAssertEqual(
+      mediaBox.height, Double(DocumentExport.pdfLandscapePageSize.height), accuracy: 1.0,
+      "Landscape page height must match physical A4 landscape (595.28 pt)"
+    )
 
     for marker in [
       "R01", "R02", "R03", "C08", "END-01", "END-02", "END-03",
@@ -215,6 +261,19 @@ final class PDFPaginationExportTests: XCTestCase {
   }
 
   // MARK: - Helpers
+
+  private func makeSyntheticPDFPage(size: CGSize) throws -> Data {
+    let data = NSMutableData()
+    var mediaBox = CGRect(origin: .zero, size: size)
+    let consumer = try XCTUnwrap(CGDataConsumer(data: data as CFMutableData))
+    let context = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &mediaBox, nil))
+    context.beginPDFPage(nil)
+    context.setFillColor(CGColor(srgbRed: 0.95, green: 0.95, blue: 0.95, alpha: 1))
+    context.fill(mediaBox)
+    context.endPDFPage()
+    context.closePDF()
+    return data as Data
+  }
 
   private func renderAndLoadPDF(
     markdown: String,

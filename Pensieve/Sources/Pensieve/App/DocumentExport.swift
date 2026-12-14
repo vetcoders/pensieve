@@ -151,11 +151,16 @@ enum DocumentExport {
     return "\(sanitized).\(fileExtension)"
   }
 
-  /// Standard A4 portrait page dimensions in CSS pixels / PDF points (96 DPI).
-  nonisolated static let pdfPortraitPageSize = CGSize(width: 794, height: 1123)
-  /// Standard A4 landscape page dimensions used automatically when a wide table
-  /// exceeds portrait content width.
-  nonisolated static let pdfLandscapePageSize = CGSize(width: 1123, height: 794)
+  /// Standard A4 portrait page dimensions in PDF points (210 × 297 mm at 72 pt/in).
+  nonisolated static let pdfPortraitPageSize = CGSize(width: 595.28, height: 841.89)
+  /// Standard A4 landscape page dimensions in PDF points used automatically
+  /// when a wide table exceeds portrait content width.
+  nonisolated static let pdfLandscapePageSize = CGSize(width: 841.89, height: 595.28)
+  /// CSS layout viewport dimensions matching A4 at 96 DPI (scaled uniformly
+  /// onto physical A4 PDF-point sheets during page assembly).
+  nonisolated static let pdfPortraitLayoutSize = CGSize(width: 794, height: 1123)
+  /// CSS layout viewport dimensions matching A4 landscape at 96 DPI.
+  nonisolated static let pdfLandscapeLayoutSize = CGSize(width: 1123, height: 794)
   /// Floor for per-table CSS zoom when fitting extreme-column tables onto a
   /// landscape page; beyond this floor the page widens as a safety net so right
   /// columns are never clipped.
@@ -164,6 +169,8 @@ enum DocumentExport {
   struct PDFPageGeometry: Equatable, Sendable {
     let pageWidth: Double
     let pageHeight: Double
+    let layoutWidth: Double
+    let layoutHeight: Double
     let isLandscape: Bool
   }
 
@@ -303,28 +310,32 @@ enum DocumentExport {
   }
 
   /// Picks A4 portrait for ordinary documents and switches to A4 landscape when
-  /// the widest table exceeds the portrait content column (with a 2 pt
-  /// subpixel-rounding tolerance).
+  /// the widest table exceeds the portrait CSS layout content column (with a
+  /// 2 px subpixel-rounding tolerance).
   nonisolated static func resolvePageGeometry(
     maxTableWidth: Double,
     horizontalPadding: Double
   ) -> PDFPageGeometry {
-    let portraitWidth = Double(pdfPortraitPageSize.width)
-    let portraitHeight = Double(pdfPortraitPageSize.height)
+    let portraitLayoutWidth = Double(pdfPortraitLayoutSize.width)
+    let portraitLayoutHeight = Double(pdfPortraitLayoutSize.height)
     let clampedPadding = max(0, horizontalPadding)
-    let portraitContentWidth = max(1, portraitWidth - clampedPadding)
+    let portraitContentWidth = max(1, portraitLayoutWidth - clampedPadding)
 
     if maxTableWidth > portraitContentWidth + 2.0 {
       return PDFPageGeometry(
         pageWidth: Double(pdfLandscapePageSize.width),
         pageHeight: Double(pdfLandscapePageSize.height),
+        layoutWidth: Double(pdfLandscapeLayoutSize.width),
+        layoutHeight: Double(pdfLandscapeLayoutSize.height),
         isLandscape: true
       )
     }
 
     return PDFPageGeometry(
-      pageWidth: portraitWidth,
-      pageHeight: portraitHeight,
+      pageWidth: Double(pdfPortraitPageSize.width),
+      pageHeight: Double(pdfPortraitPageSize.height),
+      layoutWidth: portraitLayoutWidth,
+      layoutHeight: portraitLayoutHeight,
       isLandscape: false
     )
   }
@@ -440,6 +451,121 @@ enum DocumentExport {
     return slices
   }
 
+  /// Places each captured WebKit PDF slice (in CSS-pixel coordinates) onto a
+  /// fixed physical PDF-point page (`pageSize`, e.g. A4 `595.28 × 841.89 pt`)
+  /// using one uniform, non-stretching scale derived from the layout sheet
+  /// dimensions. Shorter slices (such as pages pulled back above a table row or
+  /// the final page) stay top-aligned with the remaining lower area filled by
+  /// `backgroundColor`, so every page keeps identical MediaBox dimensions and
+  /// consistent typography without duplicating content from the next page.
+  nonisolated static func composeFixedPagesPDF(
+    slicePDFDatas: [Data],
+    pageSize: CGSize,
+    layoutWidth: Double,
+    layoutHeight: Double,
+    backgroundColor: CGColor = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+  ) throws -> Data {
+    guard !slicePDFDatas.isEmpty, pageSize.width > 0, pageSize.height > 0 else {
+      throw PDFExportError.invalidPDFSlice
+    }
+
+    let outputData = NSMutableData()
+    var mediaBox = CGRect(origin: .zero, size: pageSize)
+    guard
+      let consumer = CGDataConsumer(data: outputData as CFMutableData),
+      let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil)
+    else {
+      throw PDFExportError.failedToEncodePDF
+    }
+
+    let safeLayoutWidth = max(1.0, layoutWidth)
+    let safeLayoutHeight = max(1.0, layoutHeight)
+    var renderedPages = 0
+
+    for sliceData in slicePDFDatas {
+      guard
+        let provider = CGDataProvider(data: sliceData as CFData),
+        let cgDocument = CGPDFDocument(provider),
+        cgDocument.numberOfPages > 0
+      else {
+        throw PDFExportError.invalidPDFSlice
+      }
+
+      for pageNumber in 1...cgDocument.numberOfPages {
+        guard let cgPage = cgDocument.page(at: pageNumber) else { continue }
+        let sliceBox = cgPage.getBoxRect(.mediaBox)
+        guard sliceBox.width > 0, sliceBox.height > 0 else {
+          throw PDFExportError.invalidPDFSlice
+        }
+
+        context.beginPDFPage(nil)
+
+        context.saveGState()
+        context.setFillColor(backgroundColor)
+        context.fill(mediaBox)
+        context.restoreGState()
+
+        let referenceWidth = max(safeLayoutWidth, Double(sliceBox.width))
+        let referenceHeight = max(safeLayoutHeight, Double(sliceBox.height))
+        let scale = min(
+          Double(pageSize.width) / referenceWidth,
+          Double(pageSize.height) / referenceHeight
+        )
+        let drawnHeight = Double(sliceBox.height) * scale
+        let originY = max(0.0, Double(pageSize.height) - drawnHeight)
+
+        context.saveGState()
+        context.translateBy(x: 0, y: originY)
+        context.scaleBy(x: scale, y: scale)
+        context.translateBy(x: -sliceBox.minX, y: -sliceBox.minY)
+        context.drawPDFPage(cgPage)
+        context.restoreGState()
+
+        context.endPDFPage()
+        renderedPages += 1
+      }
+    }
+
+    context.closePDF()
+
+    guard renderedPages > 0, outputData.length > 0 else {
+      throw PDFExportError.failedToEncodePDF
+    }
+    return outputData as Data
+  }
+
+  /// Parses a computed CSS `rgb(...)` / `rgba(...)` string into an sRGB
+  /// `CGColor`, falling back to opaque white for transparent or unrecognized
+  /// values.
+  nonisolated static func parseCSSBackgroundColor(_ cssColor: String?) -> CGColor {
+    let white = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
+    guard let raw = cssColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+      return white
+    }
+    guard let open = raw.firstIndex(of: "("), let close = raw.lastIndex(of: ")"), open < close
+    else {
+      return white
+    }
+    let prefix = raw[..<open].trimmingCharacters(in: .whitespaces)
+    guard prefix == "rgb" || prefix == "rgba" else { return white }
+
+    let inner = raw[raw.index(after: open)..<close]
+    let parts =
+      inner
+      .replacingOccurrences(of: "/", with: " ")
+      .split(whereSeparator: { $0 == "," || $0.isWhitespace })
+      .compactMap { Double($0) }
+    guard parts.count >= 3 else { return white }
+
+    let alpha = parts.count >= 4 ? max(0.0, min(1.0, parts[3])) : 1.0
+    guard alpha > 0.001 else { return white }
+
+    let red = max(0.0, min(1.0, parts[0] / 255.0))
+    let green = max(0.0, min(1.0, parts[1] / 255.0))
+    let blue = max(0.0, min(1.0, parts[2] / 255.0))
+    return CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+  }
+
   /// Renders `document` into a paginated PDF at `outputURL` using an offscreen
   /// `WKWebView` and `PDFKit.PDFDocument`.
   ///
@@ -493,7 +619,8 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
   init(document: PreviewDocument, outputURL: URL) {
     self.document = document
     self.outputURL = outputURL
-    self.webView = WKWebView(frame: NSRect(origin: .zero, size: DocumentExport.pdfPortraitPageSize))
+    self.webView = WKWebView(
+      frame: NSRect(origin: .zero, size: DocumentExport.pdfPortraitLayoutSize))
     super.init()
     // An export is a sheet of paper, not a window. Left unpinned this offscreen
     // WebView follows the exporting MACHINE's setting, so the same document
@@ -536,7 +663,7 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
     // Step 2: Resize the offscreen WebView when switching to landscape and wait
     // for WebContent to complete its layout pass at the new width.
     if geometry.isLandscape {
-      try await resizeWebView(width: geometry.pageWidth, height: geometry.pageHeight)
+      try await resizeWebView(width: geometry.layoutWidth, height: geometry.layoutHeight)
     }
 
     // Step 3: Scale any top-level table wider than the page content column so
@@ -545,68 +672,55 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
     let layout = try await fitWideTablesAndMeasureLayout(geometry: geometry)
 
     // Step 4: Safety net for extreme tables that hit `pdfMinimumTableScale`
-    // and still exceed the landscape page width — lock body width to the
+    // and still exceed the landscape layout width — lock body width to the
     // measured column so block heights stay valid, then widen the canvas so no
     // right column is ever clipped.
     if layout.effectivePageWidth > webView.frame.width + 0.5 {
-      try await lockBodyWidth(geometry.pageWidth)
-      try await resizeWebView(width: layout.effectivePageWidth, height: geometry.pageHeight)
+      try await lockBodyWidth(geometry.layoutWidth)
+      try await resizeWebView(width: layout.effectivePageWidth, height: geometry.layoutHeight)
     }
 
-    // Step 5: Compute safe page slices that never bisect table rows or leave
-    // headings orphaned at page bottoms.
+    // Step 5: Compute safe page slices in CSS layout space that never bisect
+    // table rows or leave headings orphaned at page bottoms.
     let slices = DocumentExport.computePageSlices(
       contentHeight: layout.contentHeight,
-      pageHeight: geometry.pageHeight,
+      pageHeight: geometry.layoutHeight,
       blocks: layout.blocks
     )
 
-    // Extend `body` min-height so the single page or final page renders a full
-    // sheet height with consistent skin background color.
-    let requiredDocumentHeight =
-      (slices.last?.top ?? 0) + geometry.pageHeight
+    // Extend `body` min-height so the final slice capture never falls short of
+    // its requested bounds.
+    let requiredDocumentHeight = max(
+      layout.contentHeight,
+      (slices.last?.bottom ?? geometry.layoutHeight)
+    )
     try await applyMinimumDocumentHeight(requiredDocumentHeight)
 
-    // Step 6: Render each page slice through WKWebView.createPDF and combine
-    // multi-page slices into one PDFDocument.
-    if slices.count == 1 {
-      let rect = CGRect(
-        x: 0,
-        y: 0,
-        width: layout.effectivePageWidth,
-        height: geometry.pageHeight
-      )
-      let data = try await createPDFData(rect: rect)
-      guard PDFDocument(data: data) != nil else {
-        throw DocumentExport.PDFExportError.invalidPDFSlice
-      }
-      try data.write(to: outputURL, options: .atomic)
-      return
-    }
-
-    let combined = PDFDocument()
-    for (index, slice) in slices.enumerated() {
-      let isLastPage = index == slices.count - 1
-      let captureHeight = isLastPage ? geometry.pageHeight : slice.height
+    // Step 6: Capture only each safe content slice from WebKit, then assemble
+    // every slice (including single-page exports) onto fixed physical A4
+    // PDF-point sheets without stretching or duplicating overflow content.
+    var slicePDFDatas: [Data] = []
+    slicePDFDatas.reserveCapacity(slices.count)
+    for slice in slices {
       let rect = CGRect(
         x: 0,
         y: slice.top,
         width: layout.effectivePageWidth,
-        height: captureHeight
+        height: slice.height
       )
       let sliceData = try await createPDFData(rect: rect)
-      guard let sliceDocument = PDFDocument(data: sliceData), sliceDocument.pageCount > 0 else {
-        throw DocumentExport.PDFExportError.invalidPDFSlice
-      }
-      for pageIndex in 0..<sliceDocument.pageCount {
-        if let page = sliceDocument.page(at: pageIndex) {
-          let copiedPage = (page.copy() as? PDFPage) ?? page
-          combined.insert(copiedPage, at: combined.pageCount)
-        }
-      }
+      slicePDFDatas.append(sliceData)
     }
 
-    guard let outputData = combined.dataRepresentation() else {
+    let pageSize = CGSize(width: geometry.pageWidth, height: geometry.pageHeight)
+    let outputData = try DocumentExport.composeFixedPagesPDF(
+      slicePDFDatas: slicePDFDatas,
+      pageSize: pageSize,
+      layoutWidth: layout.effectivePageWidth,
+      layoutHeight: geometry.layoutHeight,
+      backgroundColor: layout.backgroundColor
+    )
+    guard PDFDocument(data: outputData) != nil else {
       throw DocumentExport.PDFExportError.failedToEncodePDF
     }
     try outputData.write(to: outputURL, options: .atomic)
@@ -621,6 +735,7 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
     let effectivePageWidth: Double
     let contentHeight: Double
     let blocks: [DocumentExport.PDFPageBlock]
+    let backgroundColor: CGColor
   }
 
   private func measureInitialTableMetrics() async throws -> InitialTableMetrics {
@@ -862,30 +977,35 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
       return {
         effectivePageWidth,
         contentHeight,
-        blocks
+        blocks,
+        backgroundColor: bodyStyle.backgroundColor || ""
       };
       """,
       arguments: [
-        "targetPageWidth": geometry.pageWidth,
-        "targetPageHeight": geometry.pageHeight,
+        "targetPageWidth": geometry.layoutWidth,
+        "targetPageHeight": geometry.layoutHeight,
         "minTableScale": DocumentExport.pdfMinimumTableScale,
       ],
       in: nil,
       contentWorld: .defaultClient
     )
 
+    let defaultBackground = DocumentExport.parseCSSBackgroundColor(nil)
     guard let dictionary = result as? [String: Any] else {
       return MeasuredLayout(
-        effectivePageWidth: geometry.pageWidth,
-        contentHeight: geometry.pageHeight,
-        blocks: []
+        effectivePageWidth: geometry.layoutWidth,
+        contentHeight: geometry.layoutHeight,
+        blocks: [],
+        backgroundColor: defaultBackground
       )
     }
 
     let effectivePageWidth =
-      (dictionary["effectivePageWidth"] as? NSNumber)?.doubleValue ?? geometry.pageWidth
+      (dictionary["effectivePageWidth"] as? NSNumber)?.doubleValue ?? geometry.layoutWidth
     let contentHeight =
-      (dictionary["contentHeight"] as? NSNumber)?.doubleValue ?? geometry.pageHeight
+      (dictionary["contentHeight"] as? NSNumber)?.doubleValue ?? geometry.layoutHeight
+    let backgroundColor = DocumentExport.parseCSSBackgroundColor(
+      dictionary["backgroundColor"] as? String)
     let rawBlocks = dictionary["blocks"] as? [[String: Any]] ?? []
     let blocks = rawBlocks.compactMap { item -> DocumentExport.PDFPageBlock? in
       guard
@@ -899,9 +1019,10 @@ private final class PDFExportJob: NSObject, WKNavigationDelegate {
     }
 
     return MeasuredLayout(
-      effectivePageWidth: max(geometry.pageWidth, effectivePageWidth),
+      effectivePageWidth: max(geometry.layoutWidth, effectivePageWidth),
       contentHeight: max(1, contentHeight),
-      blocks: blocks
+      blocks: blocks,
+      backgroundColor: backgroundColor
     )
   }
 
