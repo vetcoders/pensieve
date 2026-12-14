@@ -2532,7 +2532,7 @@ private final class WordDocumentParser: NSObject, XMLParserDelegate {
           isList = true
         }
 
-        let content = paragraph.runs.map { run in
+        let content = coalesceAdjacentCodeRuns(paragraph.runs).map { run in
           markdown(run: run, suppressEmphasis: isHeading)
         }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -2570,7 +2570,7 @@ private final class WordDocumentParser: NSObject, XMLParserDelegate {
     func renderCell(_ cell: ParsedCell, isHeader: Bool) -> String {
       guard !cell.isVerticalContinuation else { return "" }
       let renderedParagraphs = cell.paragraphs.compactMap { paragraph -> String? in
-        let text = paragraph.runs.map { run in
+        let text = coalesceAdjacentCodeRuns(paragraph.runs).map { run in
           markdown(run: run, suppressEmphasis: isHeader)
         }.joined().trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -2611,24 +2611,47 @@ private final class WordDocumentParser: NSObject, XMLParserDelegate {
     return output
   }
 
+  private func coalesceAdjacentCodeRuns(_ runs: [WordRun]) -> [WordRun] {
+    var merged: [WordRun] = []
+    merged.reserveCapacity(runs.count)
+    for run in runs {
+      if run.isCode,
+        !run.isLineBreak,
+        let last = merged.last,
+        last.isCode,
+        !last.isLineBreak,
+        last.hyperlink == run.hyperlink
+      {
+        merged[merged.count - 1].text += run.text
+      } else {
+        merged.append(run)
+      }
+    }
+    return merged
+  }
+
   private func markdown(run: WordRun, suppressEmphasis: Bool) -> String {
+    if run.isCode {
+      guard !run.text.isEmpty else { return "" }
+      var rendered = wrapMarkdownCodeSpan(run.text)
+      if let target = run.hyperlink {
+        rendered = "[\(rendered)](\(target))"
+      }
+      return rendered
+    }
+
     let leading = run.text.prefix(while: \.isWhitespace)
     let afterLeading = run.text.dropFirst(leading.count)
     let trailing = afterLeading.reversed().prefix(while: \.isWhitespace).reversed()
     let core = afterLeading.dropLast(trailing.count)
     guard !core.isEmpty else { return run.text }
 
-    var rendered: String
-    if run.isCode {
-      rendered = wrapMarkdownCodeSpan(String(core))
-    } else {
-      rendered = markdownEscaped(String(core))
-    }
+    var rendered = markdownEscaped(String(core))
 
     if let target = run.hyperlink {
       rendered = "[\(rendered)](\(target))"
     }
-    if !suppressEmphasis && !run.isCode {
+    if !suppressEmphasis {
       if run.isStrikethrough {
         rendered = "~~\(rendered)~~"
       }

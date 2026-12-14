@@ -450,6 +450,22 @@ final class DOCXTableExportTests: XCTestCase {
               <w:t xml:space="preserve">`edge`</w:t>
             </w:r>
           </w:p>
+          <w:p>
+            <w:r>
+              <w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/></w:rPr>
+              <w:t xml:space="preserve">a</w:t>
+            </w:r>
+            <w:r>
+              <w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/><w:b/></w:rPr>
+              <w:t xml:space="preserve">b</w:t>
+            </w:r>
+          </w:p>
+          <w:p>
+            <w:r>
+              <w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/></w:rPr>
+              <w:t xml:space="preserve"> spaced </w:t>
+            </w:r>
+          </w:p>
         </w:body>
       </w:document>
       """
@@ -458,6 +474,9 @@ final class DOCXTableExportTests: XCTestCase {
     XCTAssertTrue(imported.contains("|  | 42 |"), imported)
     XCTAssertTrue(imported.contains("``a`b``"), imported)
     XCTAssertTrue(imported.contains("`` `edge` ``"), imported)
+    XCTAssertTrue(imported.contains("`ab`"), imported)
+    XCTAssertFalse(imported.contains("`a``b`"), imported)
+    XCTAssertTrue(imported.contains("`  spaced  `"), imported)
   }
 
   // MARK: - Stress Fixture & XML Assertions
