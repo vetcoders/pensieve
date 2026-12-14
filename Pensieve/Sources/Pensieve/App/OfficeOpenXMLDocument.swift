@@ -46,10 +46,22 @@ enum OfficeOpenXMLDocument {
     let numbering =
       try archive.data(for: "word/numbering.xml")
       .map(NumberingParser.parse) ?? [:]
-    return try WordDocumentParser.parse(
-      documentXML,
+    return try readMarkdown(
+      documentXML: documentXML,
       relationships: relationships,
       numberingFormats: numbering
+    )
+  }
+
+  static func readMarkdown(
+    documentXML: Data,
+    relationships: [String: String] = [:],
+    numberingFormats: [String: String] = [:]
+  ) throws -> String {
+    try WordDocumentParser.parse(
+      documentXML,
+      relationships: relationships,
+      numberingFormats: numberingFormats
     )
   }
 }
@@ -583,9 +595,9 @@ private struct WordMarkdownBuilder {
           rowspan: rowspan
         )
       }
-      if !rowCells.isEmpty {
-        rawRows.append(RawTableRow(cells: rowCells, isHeader: false))
-      }
+      // Retain empty logical rows so earlier rowspans emit their vMerge
+      // continuations on the right row instead of shifting subsequent data.
+      rawRows.append(RawTableRow(cells: rowCells, isHeader: false))
     }
 
     return normalizeTableGrid(rows: rawRows, indentLevel: indentLevel)
@@ -1360,60 +1372,70 @@ private enum WordHTMLParser {
     quoteDepth: Int,
     indentLevel: Int
   ) {
-    enum TableSection {
-      case thead
-      case tbody
-      case tfoot
-    }
-
-    var theadRows: [RawTableRow] = []
-    var bodyRows: [RawTableRow] = []
-    var tfootRows: [RawTableRow] = []
+    var theadGroups: [[RawTableRow]] = []
+    var tbodyGroups: [[RawTableRow]] = []
+    var tfootGroups: [[RawTableRow]] = []
+    var implicitBodyGroup: [RawTableRow] = []
     var captionParagraphs: [WordParagraph] = []
 
-    func collectRows(from nodes: [Node], into section: TableSection, inThead: Bool) {
-      for node in nodes {
-        guard case .element(let tag, _, let subChildren) = node else { continue }
-        switch tag {
-        case "tr":
-          if let row = parseTableRow(subChildren, inThead: inThead, baseURL: baseURL) {
-            switch section {
-            case .thead:
-              theadRows.append(row)
-            case .tbody:
-              bodyRows.append(row)
-            case .tfoot:
-              tfootRows.append(row)
-            }
-          }
-        case "thead":
-          collectRows(from: subChildren, into: .thead, inThead: true)
-        case "tbody":
-          collectRows(from: subChildren, into: .tbody, inThead: false)
-        case "tfoot":
-          collectRows(from: subChildren, into: .tfoot, inThead: false)
-        case "caption":
-          let runs = collectInlineRuns(from: subChildren, baseURL: baseURL, initialBold: false)
-          if !runs.isEmpty {
-            captionParagraphs.append(
-              WordParagraph(kind: .body, runs: runs, alignment: nil, quoteDepth: quoteDepth)
-            )
-          }
-        default:
-          break
-        }
-      }
+    func flushImplicitBodyGroup() {
+      guard !implicitBodyGroup.isEmpty else { return }
+      tbodyGroups.append(implicitBodyGroup)
+      implicitBodyGroup.removeAll(keepingCapacity: true)
     }
 
-    collectRows(from: children, into: .tbody, inThead: false)
+    func collectGroupRows(from nodes: [Node], inThead: Bool) -> [RawTableRow] {
+      var rows: [RawTableRow] = []
+      for node in nodes {
+        guard case .element(let tag, _, let subChildren) = node, tag == "tr" else { continue }
+        rows.append(parseTableRow(subChildren, inThead: inThead, baseURL: baseURL))
+      }
+      return rows
+    }
+
+    for node in children {
+      guard case .element(let tag, _, let subChildren) = node else { continue }
+      switch tag {
+      case "tr":
+        implicitBodyGroup.append(parseTableRow(subChildren, inThead: false, baseURL: baseURL))
+      case "thead":
+        flushImplicitBodyGroup()
+        let rows = collectGroupRows(from: subChildren, inThead: true)
+        if !rows.isEmpty { theadGroups.append(rows) }
+      case "tbody":
+        flushImplicitBodyGroup()
+        let rows = collectGroupRows(from: subChildren, inThead: false)
+        if !rows.isEmpty { tbodyGroups.append(rows) }
+      case "tfoot":
+        flushImplicitBodyGroup()
+        let rows = collectGroupRows(from: subChildren, inThead: false)
+        if !rows.isEmpty { tfootGroups.append(rows) }
+      case "caption":
+        let runs = collectInlineRuns(from: subChildren, baseURL: baseURL, initialBold: false)
+        if !runs.isEmpty {
+          captionParagraphs.append(
+            WordParagraph(kind: .body, runs: runs, alignment: nil, quoteDepth: quoteDepth)
+          )
+        }
+      default:
+        break
+      }
+    }
+    flushImplicitBodyGroup()
 
     for caption in captionParagraphs {
       blocks.append(.paragraph(caption))
     }
 
-    var allRows = theadRows + bodyRows + tfootRows
+    // Resolve `rowspan="0"` and cap positive rowspans within each row group
+    // (`thead`, each distinct `tbody`, and `tfoot`) before concatenating groups.
+    let resolvedThead = theadGroups.flatMap(resolveRowspans(in:))
+    let resolvedTbody = tbodyGroups.flatMap(resolveRowspans(in:))
+    let resolvedTfoot = tfootGroups.flatMap(resolveRowspans(in:))
+
+    var allRows = resolvedThead + resolvedTbody + resolvedTfoot
     // If there was no <thead>, mark a leading all-<th> row as a repeating header row.
-    if theadRows.isEmpty,
+    if resolvedThead.isEmpty,
       let first = allRows.first,
       !first.cells.isEmpty,
       first.cells.allSatisfy(\.isHeader)
@@ -1426,11 +1448,27 @@ private enum WordHTMLParser {
     }
   }
 
+  private static func resolveRowspans(in group: [RawTableRow]) -> [RawTableRow] {
+    group.enumerated().map { rowIndex, row in
+      let remainingInGroup = max(1, group.count - rowIndex)
+      let resolvedCells = row.cells.map { cell -> RawTableCell in
+        var copy = cell
+        if copy.rowspan == 0 {
+          copy.rowspan = remainingInGroup
+        } else {
+          copy.rowspan = min(max(1, copy.rowspan), remainingInGroup)
+        }
+        return copy
+      }
+      return RawTableRow(cells: resolvedCells, isHeader: row.isHeader)
+    }
+  }
+
   private static func parseTableRow(
     _ children: [Node],
     inThead: Bool,
     baseURL: URL?
-  ) -> RawTableRow? {
+  ) -> RawTableRow {
     var cells: [RawTableCell] = []
     for child in children {
       guard case .element(let tag, let attrs, let cellChildren) = child,
@@ -1440,8 +1478,13 @@ private enum WordHTMLParser {
       let alignment = parseAlignment(attrs)
       let colspan = max(
         1, min(256, Int(attrs["colspan"]?.trimmingCharacters(in: .whitespaces) ?? "") ?? 1))
-      let rowspan = max(
-        1, min(1000, Int(attrs["rowspan"]?.trimmingCharacters(in: .whitespaces) ?? "") ?? 1))
+      let rawRowspan = Int(attrs["rowspan"]?.trimmingCharacters(in: .whitespaces) ?? "")
+      let rowspan: Int
+      if let rawRowspan {
+        rowspan = rawRowspan == 0 ? 0 : max(1, min(1000, rawRowspan))
+      } else {
+        rowspan = 1
+      }
       let paragraphs = parseCellParagraphs(
         from: cellChildren,
         isHeader: isHeader,
@@ -1458,7 +1501,6 @@ private enum WordHTMLParser {
         )
       )
     }
-    guard !cells.isEmpty else { return nil }
     return RawTableRow(cells: cells, isHeader: inThead)
   }
 
@@ -1539,12 +1581,19 @@ private enum WordHTMLParser {
     for node in nodes {
       switch node {
       case .text(let text):
-        let collapsed = collapseHTMLWhitespace(text, dropLeadingSpace: state.lastEndedWithSpace)
-        guard !collapsed.isEmpty else { continue }
-        state.lastEndedWithSpace = collapsed.hasSuffix(" ")
+        let content: String
+        if state.isCode {
+          content = text
+          guard !content.isEmpty else { continue }
+          state.lastEndedWithSpace = false
+        } else {
+          content = collapseHTMLWhitespace(text, dropLeadingSpace: state.lastEndedWithSpace)
+          guard !content.isEmpty else { continue }
+          state.lastEndedWithSpace = content.hasSuffix(" ")
+        }
         runs.append(
           WordRun(
-            text: collapsed,
+            text: content,
             isBold: state.isBold,
             isItalic: state.isItalic,
             isStrikethrough: state.isStrikethrough,
@@ -1697,7 +1746,7 @@ private enum WordHTMLParser {
   }
 
   private static func trimTrailingWhitespace(from runs: inout [WordRun]) {
-    while let last = runs.last, !last.isLineBreak {
+    while let last = runs.last, !last.isLineBreak, !last.isCode {
       let trimmed = String(last.text.reversed().drop(while: { $0 == " " }).reversed())
       if trimmed.isEmpty {
         runs.removeLast()
@@ -1709,58 +1758,7 @@ private enum WordHTMLParser {
   }
 
   static func decodeEntities(_ text: String) -> String {
-    guard text.contains("&") else { return text }
-    var result = ""
-    result.reserveCapacity(text.count)
-    var cursor = text.startIndex
-    while cursor < text.endIndex {
-      guard let amp = text[cursor...].firstIndex(of: "&") else {
-        result += text[cursor...]
-        break
-      }
-      result += text[cursor..<amp]
-      let afterAmp = text.index(after: amp)
-      if let semi = text[afterAmp...].firstIndex(of: ";"),
-        text.distance(from: afterAmp, to: semi) <= 12
-      {
-        let entity = String(text[afterAmp..<semi])
-        if let decoded = decodeSingleEntity(entity) {
-          result += decoded
-          cursor = text.index(after: semi)
-          continue
-        }
-      }
-      result.append("&")
-      cursor = afterAmp
-    }
-    return result
-  }
-
-  private static func decodeSingleEntity(_ entity: String) -> String? {
-    switch entity {
-    case "amp": return "&"
-    case "lt": return "<"
-    case "gt": return ">"
-    case "quot": return "\""
-    case "apos": return "'"
-    case "nbsp": return "\u{00A0}"
-    case "ndash": return "\u{2013}"
-    case "mdash": return "\u{2014}"
-    case "hellip": return "\u{2026}"
-    default:
-      if entity.hasPrefix("#x") || entity.hasPrefix("#X") {
-        let hex = entity.dropFirst(2)
-        if let codePoint = UInt32(hex, radix: 16), let scalar = UnicodeScalar(codePoint) {
-          return String(scalar)
-        }
-      } else if entity.hasPrefix("#") {
-        let dec = entity.dropFirst(1)
-        if let codePoint = UInt32(dec, radix: 10), let scalar = UnicodeScalar(codePoint) {
-          return String(scalar)
-        }
-      }
-      return nil
-    }
+    HTMLNamedEntities.decode(text, convertNBSPToSpace: false)
   }
 }
 
@@ -2308,6 +2306,8 @@ private final class WordDocumentParser: NSObject, XMLParserDelegate {
   private var tableDepth = 0
   private var currentTableRows: [[ParsedCell]] = []
   private var currentRowCells: [ParsedCell] = []
+  private var currentRowGridBefore = 0
+  private var currentRowConsumedGridBefore = false
   private var currentCell: ParsedCell?
 
   init(relationships: [String: String], numberingFormats: [String: String]) {
@@ -2347,9 +2347,26 @@ private final class WordDocumentParser: NSObject, XMLParserDelegate {
     case "tr":
       if tableDepth == 1 {
         currentRowCells = []
+        currentRowGridBefore = 0
+        currentRowConsumedGridBefore = false
+      }
+    case "gridBefore":
+      if tableDepth == 1,
+        currentRowCells.isEmpty,
+        let value = namespacedValue("val", in: attributeDict),
+        let skipped = Int(value)
+      {
+        currentRowGridBefore = max(0, min(256, skipped))
       }
     case "tc":
       if tableDepth == 1 {
+        if !currentRowConsumedGridBefore {
+          currentRowConsumedGridBefore = true
+          if currentRowGridBefore > 0 {
+            currentRowCells.append(
+              contentsOf: repeatElement(ParsedCell(), count: currentRowGridBefore))
+          }
+        }
         currentCell = ParsedCell()
       }
     case "gridSpan":
@@ -2603,7 +2620,7 @@ private final class WordDocumentParser: NSObject, XMLParserDelegate {
 
     var rendered: String
     if run.isCode {
-      rendered = "`\(core)`"
+      rendered = wrapMarkdownCodeSpan(String(core))
     } else {
       rendered = markdownEscaped(String(core))
     }
@@ -2973,6 +2990,27 @@ private func markdownEscaped(_ string: String) -> String {
     escaped = escaped.replacingOccurrences(of: character, with: "\\\(character)")
   }
   return escaped
+}
+
+private func wrapMarkdownCodeSpan(_ content: String) -> String {
+  var longestRun = 0
+  var currentRun = 0
+  for character in content {
+    if character == "`" {
+      currentRun += 1
+      longestRun = max(longestRun, currentRun)
+    } else {
+      currentRun = 0
+    }
+  }
+  let delimiter = String(repeating: "`", count: longestRun + 1)
+  let needsPadding =
+    content.hasPrefix("`") || content.hasSuffix("`")
+    || (content.hasPrefix(" ") && content.hasSuffix(" ") && !content.allSatisfy { $0 == " " })
+  if needsPadding {
+    return "\(delimiter) \(content) \(delimiter)"
+  }
+  return "\(delimiter)\(content)\(delimiter)"
 }
 
 private func safeXMLParser(_ data: Data) throws -> XMLParser {

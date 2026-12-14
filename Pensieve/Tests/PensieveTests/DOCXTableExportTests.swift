@@ -327,6 +327,139 @@ final class DOCXTableExportTests: XCTestCase {
     try assertEveryCellHasParagraph(in: root)
   }
 
+  func testRowspanCoveredEmptyRowAndEmptyTableBehavior() throws {
+    let html = """
+      <table>
+        <tr><td rowspan="2">A</td></tr>
+        <tr></tr>
+        <tr><td>B</td></tr>
+      </table>
+      """
+    let root = try parsedDocumentRoot(
+      from: try DocumentTransfer.docxData(fromHTML: html, baseURL: nil))
+    let tables = descendants(of: root, localName: "tbl")
+    XCTAssertEqual(tables.count, 1)
+
+    let table = try XCTUnwrap(tables.first)
+    XCTAssertEqual(descendants(of: table, localName: "gridCol").count, 1)
+
+    let rows = directChildren(of: table, localName: "tr")
+    XCTAssertEqual(rows.count, 3)
+
+    let row0Cells = directChildren(of: rows[0], localName: "tc")
+    XCTAssertEqual(row0Cells.count, 1)
+    XCTAssertEqual(row0Cells[0].stringValue, "A")
+    XCTAssertEqual(
+      firstAttributeValue(in: row0Cells[0], element: "vMerge", attribute: "val"), "restart")
+
+    let row1Cells = directChildren(of: rows[1], localName: "tc")
+    XCTAssertEqual(row1Cells.count, 1)
+    let row1Merge = descendants(of: row1Cells[0], localName: "vMerge")
+    XCTAssertEqual(row1Merge.count, 1)
+    XCTAssertNil(attributeValue(named: "val", on: row1Merge[0]))
+
+    let row2Cells = directChildren(of: rows[2], localName: "tc")
+    XCTAssertEqual(row2Cells.count, 1)
+    XCTAssertEqual(row2Cells[0].stringValue, "B")
+    try assertEveryCellHasParagraph(in: root)
+
+    // A table with only empty <tr></tr> and no columns must still emit no table.
+    let emptyRoot = try parsedDocumentRoot(
+      from: try DocumentTransfer.docxData(fromHTML: "<table><tr></tr></table>", baseURL: nil))
+    XCTAssertTrue(descendants(of: emptyRoot, localName: "tbl").isEmpty)
+  }
+
+  func testHTMLRowspanZeroAndPositiveSpansStayWithinOwnRowGroup() throws {
+    let html = """
+      <table>
+        <tbody>
+          <tr><td rowspan="0">A</td><td>B</td></tr>
+          <tr><td>C</td></tr>
+        </tbody>
+        <tbody>
+          <tr><td>D</td><td>E</td></tr>
+        </tbody>
+      </table>
+      """
+    let root = try parsedDocumentRoot(
+      from: try DocumentTransfer.docxData(fromHTML: html, baseURL: nil))
+    let table = try XCTUnwrap(descendants(of: root, localName: "tbl").first)
+    XCTAssertEqual(descendants(of: table, localName: "gridCol").count, 2)
+
+    let rows = directChildren(of: table, localName: "tr")
+    XCTAssertEqual(rows.count, 3)
+
+    let row1Cells = directChildren(of: rows[1], localName: "tc")
+    XCTAssertEqual(row1Cells.count, 2)
+    XCTAssertEqual(descendants(of: row1Cells[0], localName: "vMerge").count, 1)
+    XCTAssertEqual(row1Cells[1].stringValue, "C")
+
+    let row2Cells = directChildren(of: rows[2], localName: "tc")
+    XCTAssertEqual(row2Cells.count, 2)
+    XCTAssertTrue(descendants(of: row2Cells[0], localName: "vMerge").isEmpty)
+    XCTAssertEqual(row2Cells[0].stringValue, "D")
+    XCTAssertEqual(row2Cells[1].stringValue, "E")
+    try assertEveryCellHasParagraph(in: root)
+  }
+
+  func testHTMLInlineCodePreservesMultipleSpacesAndFullNamedEntitiesDecode() throws {
+    let html = """
+      <table>
+        <tr><th>Code</th><th>Entities</th><th>Image</th></tr>
+        <tr>
+          <td><code>a  b</code></td>
+          <td>&copy; &eacute; &Eacute;</td>
+          <td><img alt="&copy; caf&eacute;" src="x.png"></td>
+        </tr>
+      </table>
+      """
+    let root = try parsedDocumentRoot(
+      from: try DocumentTransfer.docxData(fromHTML: html, baseURL: nil))
+    let table = try XCTUnwrap(descendants(of: root, localName: "tbl").first)
+    let bodyRow = directChildren(of: table, localName: "tr")[1]
+    let cells = directChildren(of: bodyRow, localName: "tc")
+    XCTAssertEqual(cells.count, 3)
+    XCTAssertEqual(cells[0].stringValue, "a  b")
+    XCTAssertEqual(cells[1].stringValue, "© é É")
+    XCTAssertEqual(cells[2].stringValue, "© café")
+  }
+
+  func testDOCXImportHandlesGridBeforeAndCodeRunsContainingBackticks() throws {
+    let xml = """
+      <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:tbl>
+            <w:tr>
+              <w:tc><w:p><w:r><w:t>Name</w:t></w:r></w:p></w:tc>
+              <w:tc><w:p><w:r><w:t>Amount</w:t></w:r></w:p></w:tc>
+            </w:tr>
+            <w:tr>
+              <w:trPr><w:gridBefore w:val="1"/></w:trPr>
+              <w:tc><w:p><w:r><w:t>42</w:t></w:r></w:p></w:tc>
+            </w:tr>
+          </w:tbl>
+          <w:p>
+            <w:r>
+              <w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/></w:rPr>
+              <w:t xml:space="preserve">a`b</w:t>
+            </w:r>
+            <w:r><w:t xml:space="preserve"> and </w:t></w:r>
+            <w:r>
+              <w:rPr><w:rFonts w:ascii="Menlo" w:hAnsi="Menlo"/></w:rPr>
+              <w:t xml:space="preserve">`edge`</w:t>
+            </w:r>
+          </w:p>
+        </w:body>
+      </w:document>
+      """
+    let imported = try OfficeOpenXMLDocument.readMarkdown(documentXML: Data(xml.utf8))
+    XCTAssertTrue(imported.contains("| Name | Amount |"), imported)
+    XCTAssertTrue(imported.contains("|  | 42 |"), imported)
+    XCTAssertTrue(imported.contains("``a`b``"), imported)
+    XCTAssertTrue(imported.contains("`` `edge` ``"), imported)
+  }
+
   // MARK: - Stress Fixture & XML Assertions
 
   private func makeStressFixture() -> String {
