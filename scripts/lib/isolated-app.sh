@@ -972,8 +972,20 @@ isolated_app_remove_exact_path() {
     # snapshots. Plain `rm -R` then fails, or prompts when the harness owns a
     # TTY. This exact directory is already bounded by the caller; walk it
     # physically and unlock only non-symlink entries before removing it.
-    /usr/bin/find -P "$path" ! -type l -exec /bin/chmod u+w {} + || return 1
-    /bin/rm -R -- "$path" || return 1
+    # A late background daemon write racing mid-traversal can yield transient
+    # ENOTEMPTY/ENOENT; retry boundedly while never following symlinks.
+    local rm_attempt=0
+    while [[ -d "$path" && ! -L "$path" && "$rm_attempt" -lt 6 ]]; do
+      /usr/bin/find -P "$path" ! -type l -exec /bin/chmod u+w {} + 2>/dev/null || true
+      if /bin/rm -Rf -- "$path" 2>/dev/null && [[ ! -e "$path" && ! -L "$path" ]]; then
+        break
+      fi
+      rm_attempt=$((rm_attempt + 1))
+      /bin/sleep 0.02
+    done
+    if [[ -L "$path" ]]; then
+      /bin/rm -f -- "$path" || return 1
+    fi
   elif [[ -e "$path" ]]; then
     /bin/rm -f -- "$path" || return 1
   fi

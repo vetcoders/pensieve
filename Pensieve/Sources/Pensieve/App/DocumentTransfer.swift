@@ -35,25 +35,15 @@ enum DocumentTransfer {
     importableExtensions.contains(url.pathExtension.lowercased())
   }
 
+  static func docxData(fromMarkdown markdown: String) throws -> Data {
+    try OfficeOpenXMLDocument.write(markdown: markdown)
+  }
+
   static func docxData(fromHTML html: String, baseURL: URL?) throws -> Data {
-    guard let htmlData = html.data(using: .utf8) else {
+    guard html.data(using: .utf8) != nil else {
       throw DocumentTransferError.unreadableWordDocument
     }
-
-    var options: [NSAttributedString.DocumentReadingOptionKey: Any] = [
-      .documentType: NSAttributedString.DocumentType.html,
-      .characterEncoding: String.Encoding.utf8.rawValue,
-    ]
-    if let baseURL {
-      options[.baseURL] = baseURL
-    }
-
-    let attributed = try NSAttributedString(
-      data: htmlData,
-      options: options,
-      documentAttributes: nil
-    )
-    return try OfficeOpenXMLDocument.write(attributed)
+    return try OfficeOpenXMLDocument.write(html: html, baseURL: baseURL)
   }
 
   static func importMarkdown(from url: URL) throws -> ImportedMarkdownDocument {

@@ -42,8 +42,22 @@ struct ContentView: View {
       wrappedValue: ProviderOnboardingSettingsTransition())
   }
 
+  /// `View ▸ Show/Hide Sidebar` writes `appState.sidebarVisible`. The split
+  /// view ignores that flag unless the column binding is the same value.
+  private var sidebarColumnVisibility: Binding<NavigationSplitViewVisibility> {
+    Binding(
+      get: { appState.sidebarVisible ? .all : .detailOnly },
+      set: { newValue in
+        let visible = newValue != .detailOnly
+        if appState.sidebarVisible != visible {
+          appState.sidebarVisible = visible
+        }
+      }
+    )
+  }
+
   var body: some View {
-    NavigationSplitView {
+    NavigationSplitView(columnVisibility: sidebarColumnVisibility) {
       SidebarView()
         .navigationSplitViewColumnWidth(min: 180, ideal: 220, max: 320)
     } detail: {
@@ -61,6 +75,11 @@ struct ContentView: View {
                 saveToOriginal: { controller.saveActiveDocument() },
                 saveAs: { saveRecoveredFileAs() }
               )
+            }
+            if appState.documentHasEditableBuffer {
+              Rectangle()
+                .fill(Color(themeManager.skin.tokens.border.nsColor).opacity(0.45))
+                .frame(height: 1)
             }
             EditorPreviewSplit()
             // Deliberately OUTSIDE the buffer gate below: the errors that most need
@@ -125,6 +144,14 @@ struct ContentView: View {
           }
         }
       }
+      // Single unified titlebar backing across the entire detail column so
+      // Editor | Preview split panes start cleanly below the toolbar with no
+      // vertical divider slicing through toolbar icons and no left/right
+      // colour or blur split.
+      .background(
+        Color(WindowChromeRecipe.titlebarGlassBackingColor(for: themeManager.skin))
+          .ignoresSafeArea(.container, edges: .top)
+      )
     }
     .onDisappear { dictation.cancel() }
     .task(id: ownsAsk && askPanelController.isVisible) {
@@ -351,6 +378,7 @@ private struct RecoveredFileBanner: View {
 struct EditorPreviewSplit: View {
   @Environment(AppState.self) private var appState
   @State private var scrollSyncCoordinator = ScrollSyncCoordinator()
+  @State private var previewContinuity = PreviewContinuityStore()
 
   /// Minimum pane width below which `.split` collapses to a single pane.
   /// Two panes × 260 + ~40 chrome = 560; below that, side-by-side stops
@@ -364,7 +392,11 @@ struct EditorPreviewSplit: View {
     }
     .frame(
       minWidth: Self.paneMinWidth, maxWidth: .infinity,
-      minHeight: 0, maxHeight: .infinity)
+      minHeight: 0, maxHeight: .infinity
+    )
+    .onDisappear {
+      previewContinuity.invalidateLiveSession()
+    }
   }
 
   @ViewBuilder
@@ -372,10 +404,18 @@ struct EditorPreviewSplit: View {
     // The launcher-vs-editor split lives in `DocumentWindowSurface` so the
     // new-tab lifecycle can pin it without building a view tree — a staged open
     // is bufferless too, and must not look like the idle empty state.
-    switch DocumentWindowSurface.resolve(
+    let surface = DocumentWindowSurface.resolve(
       isLoading: appState.documentIsLoading,
       hasEditableBuffer: appState.documentHasEditableBuffer)
-    {
+    let keepsLivePreview =
+      surface == .editor
+      && (appState.mode == .preview
+        || (appState.mode == .split && width >= Self.narrowSplitThreshold))
+    let _ = previewContinuity.configureForLayout(
+      keepsLiveSession: keepsLivePreview,
+      resetScroll: surface != .editor)
+
+    switch surface {
     case .opening:
       DocumentOpeningView(title: appState.documentTitle)
     case .launcher:
@@ -387,7 +427,7 @@ struct EditorPreviewSplit: View {
       case .focus:
         FocusedEditorView()
       case .preview:
-        PreviewView()
+        PreviewView(continuityStore: previewContinuity)
       case .split:
         if width < Self.narrowSplitThreshold {
           // Window is too narrow for a real two-pane view; honor the
@@ -402,8 +442,11 @@ struct EditorPreviewSplit: View {
           HSplitView {
             EditorView(scrollSyncCoordinator: scrollSyncCoordinator)
               .frame(minWidth: Self.paneMinWidth, idealWidth: width / 2, maxWidth: .infinity)
-            PreviewView(scrollSyncCoordinator: scrollSyncCoordinator)
-              .frame(minWidth: Self.paneMinWidth, idealWidth: width / 2, maxWidth: .infinity)
+            PreviewView(
+              scrollSyncCoordinator: scrollSyncCoordinator,
+              continuityStore: previewContinuity
+            )
+            .frame(minWidth: Self.paneMinWidth, idealWidth: width / 2, maxWidth: .infinity)
           }
         }
       }
@@ -460,33 +503,39 @@ struct DocumentEmptyStateView: View {
     // that ignored the theme (parchment: cream titlebar, grey body) and stayed
     // put on a skin switch.
     let palette = EmptyStatePalette(theme: themeManager.skin)
-    VStack(spacing: 26) {
-      EmptyStateWordmark(size: 40, palette: palette)
+    GeometryReader { proxy in
+      ScrollView(.vertical) {
+        VStack(spacing: 26) {
+          EmptyStateWordmark(size: 40, palette: palette)
 
-      EmptyStateShortcuts(palette: palette)
+          EmptyStateShortcuts(palette: palette)
 
-      EmptyStateRecents(store: controller.recentDocuments)
+          EmptyStateRecents(store: controller.recentDocuments)
 
-      Text(BuildIdentity.current.conciseLabel)
-        .font(.caption)
-        .foregroundStyle(.tertiary)
-        .accessibilityIdentifier("pensieve.emptyState.buildIdentity")
+          Text(BuildIdentity.current.conciseLabel)
+            .font(.caption)
+            .foregroundStyle(.tertiary)
+            .accessibilityIdentifier("pensieve.emptyState.buildIdentity")
 
-      RecoveredDraftsSection(palette: palette)
+          RecoveredDraftsSection(palette: palette)
+        }
+        // The hierarchical levels the shared chrome asks for (`.secondary` labels,
+        // the `.tertiary` build line) resolve against these, so every glyph on the
+        // pane comes from the skin instead of the system label colours — which, on a
+        // skin whose surface disagrees with its pinned appearance, land unreadable.
+        .foregroundStyle(
+          Color(palette.primaryText),
+          Color(palette.secondaryText),
+          Color(palette.tertiaryText)
+        )
+        .padding(.horizontal, 32)
+        .padding(.vertical, 28)
+        .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+      }
+      .scrollIndicators(.automatic)
     }
-    // The hierarchical levels the shared chrome asks for (`.secondary` labels,
-    // the `.tertiary` build line) resolve against these, so every glyph on the
-    // pane comes from the skin instead of the system label colours — which, on a
-    // skin whose surface disagrees with its pinned appearance, land unreadable.
-    .foregroundStyle(
-      Color(palette.primaryText),
-      Color(palette.secondaryText),
-      Color(palette.tertiaryText)
-    )
-    .padding(32)
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(Color(palette.background).ignoresSafeArea(.container, edges: .top))
-    .ignoresSafeArea(.container, edges: .top)
     // The launcher is the only place a crash draft can be reached, so it reads
     // the recovery directory every time it comes back on screen — including
     // after a Close, which is exactly when a draft may have just been retired.

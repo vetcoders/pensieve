@@ -497,10 +497,89 @@ class MarkdownTextView: NSTextView {
     formattingAccessory = nil
   }
 
+  private static let tabSeparatedValuesPasteboardType = NSPasteboard.PasteboardType(
+    "public.tab-separated-values-text")
+
+  /// Test seam: invoked only when `pasteTableIfNeeded(from:)` reaches the
+  /// full-document Markdown context probe (after cheap clipboard-candidate and
+  /// line-boundary guards).
+  var pasteContextProbeObserver: (() -> Void)?
+
   @discardableResult
   func pasteTableIfNeeded(from pasteboard: NSPasteboard) -> Bool {
-    guard let raw = pasteboard.string(forType: .string) else { return false }
-    return pasteTableIfNeeded(raw)
+    guard isEditable, tableTidyOnPaste else { return false }
+
+    let rawString = pasteboard.string(forType: .string)
+
+    // 1) Keep the existing Markdown / box-drawing / ASCII path authoritative.
+    //    If the plain-text payload is already a Markdown table (including escaped
+    //    pipes like `A \| B`) or terminal box-drawn table, never fall through to
+    //    HTML or TSV re-conversion.
+    if let rawString,
+      TableNormalizer.containsTableSmell(rawString)
+        || TableNormalizer.containsMarkdownTable(rawString)
+    {
+      return pasteTableIfNeeded(rawString)
+    }
+
+    // Cheap clipboard-candidate guard before probing the document context so
+    // ordinary plain-text pastes never reparse large documents on the main actor.
+    let htmlCandidate = pasteboard.string(forType: .html).flatMap {
+      TableNormalizer.hasHTMLTableCandidate($0) ? $0 : nil
+    }
+    let tsvCandidates = [
+      pasteboard.string(forType: .tabularText),
+      pasteboard.string(forType: Self.tabSeparatedValuesPasteboardType),
+      rawString,
+    ].compactMap { candidate -> String? in
+      guard let candidate, TableNormalizer.hasTSVCandidate(candidate) else { return nil }
+      return candidate
+    }
+    guard htmlCandidate != nil || !tsvCandidates.isEmpty else { return false }
+
+    let insertionRange = selectedRange()
+    let source = string
+    guard let selection = Range(insertionRange, in: source) else { return false }
+    let prefix = source[..<selection.lowerBound]
+    let suffix = source[selection.upperBound...]
+
+    // Match the existing normalization path: decline conversion on partial lines
+    // so surrounding text is never glued onto the table header or final row.
+    guard !TableNormalizer.isPartialLinePasteContext(prefix: prefix, suffix: suffix) else {
+      return false
+    }
+
+    // Protect fenced/indented code blocks and existing Markdown tables at the caret.
+    pasteContextProbeObserver?()
+    guard !TableNormalizer.isProtectedPasteContext(prefix: prefix, suffix: suffix) else {
+      return false
+    }
+
+    // 2) HTML `<table>` payloads (browsers, spreadsheets, Notion, ChatGPT, etc.).
+    if let html = htmlCandidate,
+      let markdown = TableNormalizer.markdownTable(fromHTML: html, asciiSafe: asciiSafeTables)
+    {
+      return insertSmartPasteTable(
+        markdown,
+        rawFallback: rawString,
+        selection: selection,
+        insertionRange: insertionRange
+      )
+    }
+
+    // 3) TSV payloads (`tabularText`, `public.tab-separated-values-text`, or plain text).
+    for tsv in tsvCandidates {
+      if let markdown = TableNormalizer.markdownTable(fromTSV: tsv, asciiSafe: asciiSafeTables) {
+        return insertSmartPasteTable(
+          markdown,
+          rawFallback: rawString ?? tsv,
+          selection: selection,
+          insertionRange: insertionRange
+        )
+      }
+    }
+
+    return false
   }
 
   @discardableResult
@@ -515,10 +594,24 @@ class MarkdownTextView: NSTextView {
       raw, asciiSafe: asciiSafeTables, source: .paste, prefix: source[..<selection.lowerBound],
       suffix: source[selection.upperBound...])
     guard normalized != raw else { return false }
-    if !selection.isEmpty {
-      // AppKit undo restores the actual text replaced by this paste.
-      _ = insertTextAtSelection(normalized)
-      return true
+    return insertSmartPasteTable(
+      normalized,
+      rawFallback: raw,
+      selection: selection,
+      insertionRange: insertionRange
+    )
+  }
+
+  @discardableResult
+  private func insertSmartPasteTable(
+    _ normalized: String,
+    rawFallback: String?,
+    selection: Range<String.Index>,
+    insertionRange: NSRange
+  ) -> Bool {
+    if !selection.isEmpty || rawFallback == nil || rawFallback == normalized {
+      // AppKit undo restores the actual text replaced by this paste (or clears an HTML-only paste).
+      return insertTextAtSelection(normalized)
     }
 
     // With no selection the existing first Undo restores the raw clipboard
@@ -528,11 +621,11 @@ class MarkdownTextView: NSTextView {
     manager?.disableUndoRegistration()
     let accepted = insertTextAtSelection(normalized)
     manager?.enableUndoRegistration()
-    if accepted {
+    if accepted, let rawFallback {
       registerSmartPasteUndo(
-        location: insertionRange.location, current: normalized, replacement: raw)
+        location: insertionRange.location, current: normalized, replacement: rawFallback)
     }
-    return true
+    return accepted
   }
 
   @discardableResult

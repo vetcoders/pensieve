@@ -60,6 +60,11 @@
     <string>Pensieve uses the microphone to transcribe dictation on this Mac.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <!-- Opt out of macOS 26/27 automatic toolbar glass capsules and floating inset
+         sidebar cards so Pensieve preserves its compact flat titlebar controls
+         (zero overflow at 1300pt) and full-height edge-to-edge sidebar chrome. -->
+    <key>UIDesignRequiresCompatibility</key>
+    <true/>
     <key>NSSupportsAutomaticTermination</key>
     <true/>
     <!-- Sudden termination is a promise to the OS that this process can be killed with

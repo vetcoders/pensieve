@@ -395,4 +395,115 @@ final class HTMLEmitterTests: XCTestCase {
       "expected ≥4 anchors, got \(emitter.nextBlockIndex)")
     XCTAssertTrue(emitter.visit(document).contains("data-vc-block=\""))
   }
+
+  // MARK: - Table spans, empty cells, and alignments
+
+  func testTableColspanEmitsColspanAttributeAndSkipsAbsorbedCells() {
+    let bodySpan = """
+      | one | two |
+      | --- | --- |
+      | hello ||
+      """
+    let html = render(bodySpan)
+    XCTAssertTrue(html.contains("<td colspan=\"2\">hello</td>"), html)
+    XCTAssertEqual(html.components(separatedBy: "<td").count - 1, 1, html)
+
+    let headerSpan = """
+      | A || C |
+      | --- | --- | --- |
+      | 1 | 2 | 3 |
+      """
+    let headerHTML = render(headerSpan)
+    XCTAssertTrue(headerHTML.contains("<th colspan=\"2\">A</th><th>C</th>"), headerHTML)
+    XCTAssertEqual(headerHTML.components(separatedBy: "</th>").count - 1, 2, headerHTML)
+  }
+
+  func testTableRowspanEmitsRowspanAttributeAndSkipsAbsorbedCells() {
+    let markdown = """
+      | one | two |
+      | --- | --- |
+      | big | small |
+      | ^ | tail |
+      """
+    let html = render(markdown)
+    XCTAssertTrue(html.contains("<tr><td rowspan=\"2\">big</td><td>small</td></tr>"), html)
+    XCTAssertTrue(html.contains("<tr><td>tail</td></tr>"), html)
+    XCTAssertEqual(html.components(separatedBy: "<td").count - 1, 3, html)
+  }
+
+  func testTableCombinedColspanRowspanPreservesLogicalColumnAlignment() {
+    let markdown = """
+      | A | B | C |
+      | :--- | :---: | ---: |
+      | big || right |
+      | ^ || right2 |
+      """
+    let html = render(markdown)
+    XCTAssertTrue(
+      html.contains("<td colspan=\"2\" rowspan=\"2\" style=\"text-align:left\">big</td>"), html)
+    XCTAssertTrue(html.contains("<td style=\"text-align:right\">right</td>"), html)
+    XCTAssertTrue(html.contains("<td style=\"text-align:right\">right2</td>"), html)
+    XCTAssertEqual(html.components(separatedBy: "<td").count - 1, 3, html)
+  }
+
+  func testTableExplicitEmptyCellsRemainDistinctFromSpans() {
+    let markdown = """
+      | A | B | C |
+      | --- | --- | --- |
+      | | | |
+      """
+    let html = render(markdown)
+    XCTAssertTrue(html.contains("<tr><td></td><td></td><td></td></tr>"), html)
+    XCTAssertFalse(html.contains("colspan="), html)
+    XCTAssertFalse(html.contains("rowspan="), html)
+  }
+
+  func testTableAlignmentsEmitInlineStylesForLeftCenterRightAndDefault() {
+    let markdown = """
+      | Default | Left | Center | Right |
+      | --- | :--- | :---: | ---: |
+      | d | l | c | r |
+      """
+    let html = render(markdown)
+    XCTAssertTrue(html.contains("<th>Default</th>"), html)
+    XCTAssertTrue(html.contains("<th style=\"text-align:left\">Left</th>"), html)
+    XCTAssertTrue(html.contains("<th style=\"text-align:center\">Center</th>"), html)
+    XCTAssertTrue(html.contains("<th style=\"text-align:right\">Right</th>"), html)
+    XCTAssertTrue(html.contains("<td>d</td>"), html)
+    XCTAssertTrue(html.contains("<td style=\"text-align:left\">l</td>"), html)
+    XCTAssertTrue(html.contains("<td style=\"text-align:center\">c</td>"), html)
+    XCTAssertTrue(html.contains("<td style=\"text-align:right\">r</td>"), html)
+  }
+
+  func testHeaderOnlyAndNestedTablesWrapInTableScrollContainer() {
+    let headerOnly = """
+      | H1 | H2 |
+      | --- | --- |
+      """
+    let headerOnlyHTML = render(headerOnly)
+    XCTAssertTrue(headerOnlyHTML.contains("<div class=\"vc-table-scroll\""), headerOnlyHTML)
+    XCTAssertTrue(
+      headerOnlyHTML.contains("<thead><tr><th>H1</th><th>H2</th></tr></thead><tbody></tbody>"),
+      headerOnlyHTML)
+
+    let quoted = """
+      > | A | B |
+      > | --- | --- |
+      > | 1 | 2 |
+      """
+    let quotedHTML = render(quoted)
+    XCTAssertTrue(quotedHTML.contains("<blockquote"), quotedHTML)
+    XCTAssertTrue(quotedHTML.contains("<div class=\"vc-table-scroll\""), quotedHTML)
+
+    let inList = """
+      - item
+
+        | A | B |
+        | --- | --- |
+        | 1 | 2 |
+      """
+    let inListHTML = render(inList)
+    XCTAssertTrue(inListHTML.contains("<ul"), inListHTML)
+    XCTAssertTrue(inListHTML.contains("<div class=\"vc-table-scroll\""), inListHTML)
+  }
 }

@@ -27,6 +27,13 @@
       "max_count": 1,
       "decision": "Use App Transport Security and system TLS trust for model downloads.",
       "rationale": "The service keeps ATS defaults and downloads from Hugging Face and its rotating CDN hosts. Pinning static CDN certificate keys would break valid downloads."
+    },
+    {
+      "rule_id": "swift.biometrics-and-auth.missing-user-auth.keychain-without-user-auth",
+      "path": "Pensieve/Sources/Pensieve/Editor/OAuthAccountRuntime.swift",
+      "max_count": 1,
+      "decision": "Store OAuth provider tokens in the file-based login keychain without SecAccessControl user-auth gating.",
+      "rationale": "Same macOS Developer ID signing boundary as ProviderSettings.swift: SecAccessControl(.biometryCurrentSet) requires provisioning-profile data-protection keychain entitlements absent from Developer ID builds (errSecMissingEntitlement -34018) and blocks Macs without Touch ID as well as silent OAuth refresh. Access remains scoped to the app's code signature in the user's login keychain."
     }
   ]
 }

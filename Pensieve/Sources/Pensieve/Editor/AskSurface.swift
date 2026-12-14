@@ -246,7 +246,10 @@ struct AskSurface<Transcript: View, Composer: View, HeaderControls: View>: View 
     case .solidTheme, .plain:
       shape.fill(Color(nsColor: palette.background))
     case .systemMaterial, .liquidGlass:
-      TaflaSurfaceBackground(theme: themeManager.skin)
+      TaflaSurfaceBackground(
+        theme: themeManager.skin,
+        cornerRadius: presentation.mode == .floating ? 14 : 0
+      )
 
     }
   }

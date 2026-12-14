@@ -63,6 +63,7 @@ struct SidebarView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .pensieveSidebarChromeInset()
     .onAppear {
       reconcileWorkspaceRootExpansion()
       scheduleTreeSnapshot()
@@ -104,18 +105,20 @@ struct SidebarView: View {
 
         Spacer(minLength: 8)
 
-        Button("New File", systemImage: "square.and.pencil") {
+        Button {
           createRootDocument()
+        } label: {
+          Image(systemName: "square.and.pencil")
         }
-        .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
         .help("New File")
         .accessibilityIdentifier("pensieve.sidebar.newFile")
 
-        Button("New Folder", systemImage: "folder.badge.plus") {
+        Button {
           createRootFolder()
+        } label: {
+          Image(systemName: "folder.badge.plus")
         }
-        .labelStyle(.iconOnly)
         .buttonStyle(.borderless)
         .help("New Folder")
         .disabled(rootCreationURL == nil)
@@ -133,7 +136,7 @@ struct SidebarView: View {
       if !appState.excludedWorkspacePaths.isEmpty {
         Text("\(appState.excludedWorkspacePaths.count) excluded")
           .font(.caption2)
-          .foregroundStyle(.secondary)
+          .foregroundColor(.secondary)
       }
 
       if let activity = appState.workspaceActivity {
@@ -163,18 +166,20 @@ struct SidebarView: View {
 
   private var explorer: some View {
     VStack(spacing: 0) {
-      sidebarTabPicker
+      sidebarTabStrip
 
       HStack {
         if sidebarTab == .openFiles, !windowRegistry.openDocuments.isEmpty,
           renamingURL == nil
         {
-          Button("Close All Open Files", systemImage: "xmark.circle") {
+          Button {
             controller.clearOpenFiles()
+          } label: {
+            Image(systemName: "xmark.circle")
           }
-          .labelStyle(.iconOnly)
           .buttonStyle(.borderless)
           .help("Close All Open Files")
+          .accessibilityLabel("Close All Open Files")
           .accessibilityIdentifier("pensieve.sidebar.clearOpenFiles")
         }
 
@@ -193,23 +198,40 @@ struct SidebarView: View {
     }
   }
 
-  /// Open Files / Workspace switch. The system segmented control, not a
-  /// hand-built strip: on macOS 26 it draws its own glass-aware track and
-  /// selection over the sidebar material, where a custom opaque fill would sit
-  /// on top of the glass instead of in it. Bound straight to the persisted
-  /// `sidebarTab`, so the stored choice and the control cannot disagree.
-  private var sidebarTabPicker: some View {
-    Picker("Sidebar", selection: $sidebarTab) {
+  private var sidebarTabStrip: some View {
+    HStack(spacing: 4) {
       ForEach(SidebarTab.allCases) { tab in
-        Text(tab.label).tag(tab)
+        sidebarTabButton(tab)
       }
     }
-    .pickerStyle(.segmented)
-    .labelsHidden()
-    .controlSize(.small)
-    .accessibilityIdentifier("pensieve.sidebar.tabStrip")
+    .padding(4)
+    // 5.1: no outline — just a subtle theme-derived panel wash so light skins
+    // like Parchment never paint a stark #FFFFFF control box on cream chrome.
+    .background(
+      RoundedRectangle(cornerRadius: 7, style: .continuous)
+        .fill(themeText.opacity(0.06))
+    )
     .padding(.horizontal, 10)
     .padding(.vertical, 6)
+    .accessibilityIdentifier("pensieve.sidebar.tabStrip")
+  }
+
+  private func sidebarTabButton(_ tab: SidebarTab) -> some View {
+    let isSelected = sidebarTab == tab
+    return Button {
+      sidebarTab = tab
+    } label: {
+      Text(tab.label)
+        .font(.caption.weight(isSelected ? .semibold : .regular))
+        .lineLimit(1)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+        .padding(.horizontal, 6)
+        .foregroundColor(isSelected ? .primary : .secondary)
+        .background(selectionBackground(isSelected))
+    }
+    .buttonStyle(.plain)
+    .accessibilityIdentifier("pensieve.sidebar.tab.\(tab.rawValue)")
   }
 
   private var openFilesList: some View {
@@ -289,13 +311,13 @@ struct SidebarView: View {
       Spacer()
       Image(systemName: icon)
         .font(.system(size: 28))
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
       Text(message)
         .font(.subheadline)
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
       Text(hint)
         .font(.caption2)
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
       Spacer()
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -308,10 +330,10 @@ struct SidebarView: View {
       Spacer()
       Image(systemName: "folder")
         .font(.system(size: 28))
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
       Text(appState.workspaceActivity?.title ?? "Opening Workspace")
         .font(.subheadline)
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
       Spacer()
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -323,10 +345,10 @@ struct SidebarView: View {
       Spacer()
       Image(systemName: "folder")
         .font(.system(size: 28))
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
       Text("Empty workspace")
         .font(.subheadline)
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
       HStack(spacing: 8) {
         Button("New File") {
           createRootDocument()
@@ -369,7 +391,7 @@ struct SidebarView: View {
 
       if appState.workspaceSearchResults.isEmpty {
         Text("No results")
-          .foregroundStyle(.secondary)
+          .foregroundColor(.secondary)
       }
 
       if !workspaceResults.isEmpty {
@@ -495,7 +517,7 @@ struct SidebarView: View {
       } label: {
         Image(systemName: "xmark")
           .font(.caption2.weight(.semibold))
-          .foregroundStyle(.secondary)
+          .foregroundColor(.secondary)
           .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
@@ -666,11 +688,11 @@ struct SidebarView: View {
       Color.clear.frame(width: Self.disclosureWidth)
 
       Image(systemName: "doc.text")
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
       Text(node.name)
         .lineLimit(1)
         .truncationMode(.middle)
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
     }
     .padding(.vertical, 4)
     .padding(.horizontal, 6)
@@ -697,7 +719,7 @@ struct SidebarView: View {
     VStack(alignment: .leading, spacing: 3) {
       HStack(spacing: 6) {
         Image(systemName: "doc.text")
-          .foregroundStyle(.secondary)
+          .foregroundColor(.secondary)
         Text(result.title)
           .lineLimit(1)
           .truncationMode(.middle)
@@ -708,14 +730,14 @@ struct SidebarView: View {
       // prose reads from the head.
       Text(result.displayPath)
         .font(.caption)
-        .foregroundStyle(.secondary)
+        .foregroundColor(.secondary)
         .lineLimit(1)
         .truncationMode(.middle)
 
       if let snippet = result.snippet {
         Text(snippet)
           .font(.caption2)
-          .foregroundStyle(.secondary)
+          .foregroundColor(.secondary)
           .lineLimit(2)
       }
     }
@@ -822,12 +844,14 @@ struct SidebarView: View {
           )
           .frame(maxWidth: .infinity)
 
-          Button("Cancel Rename", systemImage: "xmark.circle.fill") {
+          Button {
             cancelRename()
+          } label: {
+            Image(systemName: "xmark.circle.fill")
           }
-          .labelStyle(.iconOnly)
           .buttonStyle(.borderless)
           .help("Cancel Rename")
+          .accessibilityLabel("Cancel Rename")
           .accessibilityIdentifier("pensieve.sidebar.cancelRename")
         }
 
@@ -836,7 +860,7 @@ struct SidebarView: View {
         {
           Text("Will be shown as non-markdown")
             .font(.caption2)
-            .foregroundStyle(.secondary)
+            .foregroundColor(.secondary)
         }
       }
     } else {

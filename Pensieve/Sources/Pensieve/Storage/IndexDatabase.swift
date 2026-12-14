@@ -508,6 +508,24 @@ final class IndexDatabase {
     migrator.registerMigration("b2_v3_document_chunk_embeddings") { db in
       try db.execute(
         sql: """
+          -- GRDB checks every FK before committing this migration, including legacy rows.
+          DELETE FROM document_revisions
+           WHERE document_id NOT IN (SELECT id FROM documents);
+          DELETE FROM document_chunks
+           WHERE document_id NOT IN (SELECT id FROM documents);
+          DELETE FROM documents
+           WHERE workspace_id NOT IN (SELECT workspace_id FROM workspaces);
+          DELETE FROM scan_sessions
+           WHERE workspace_id NOT IN (SELECT workspace_id FROM workspaces);
+          DELETE FROM workspace_stats
+           WHERE workspace_id NOT IN (SELECT workspace_id FROM workspaces);
+
+          -- A removed orphan document can itself have had children before this trigger existed.
+          DELETE FROM document_revisions
+           WHERE document_id NOT IN (SELECT id FROM documents);
+          DELETE FROM document_chunks
+           WHERE document_id NOT IN (SELECT id FROM documents);
+
           ALTER TABLE document_chunks ADD COLUMN embedding BLOB;
           ALTER TABLE document_chunks ADD COLUMN embedding_model TEXT;
           ALTER TABLE document_chunks ADD COLUMN updated_at INTEGER;
@@ -524,6 +542,7 @@ final class IndexDatabase {
           ON document_chunks(document_id, chunk_index);
 
           CREATE TRIGGER documents_bd_chunks BEFORE DELETE ON documents BEGIN
+              DELETE FROM document_revisions WHERE document_id = OLD.id;
               DELETE FROM document_chunks WHERE document_id = OLD.id;
               DELETE FROM document_embedding_state WHERE document_id = OLD.id;
           END;
@@ -2282,19 +2301,20 @@ final class IndexDatabase {
     }
   }
 
+  @discardableResult
   func upsertWorkspace(
     identity: WorkspaceIdentity,
     roots: [URL],
     lastSeenAt: Date = Date(),
     documents: [DocumentRef],
     appState: AppState? = nil
-  ) async {
-    guard !isRefusedAfterTermination("upsertWorkspace") else { return }
+  ) async -> Bool {
+    guard !isRefusedAfterTermination("upsertWorkspace") else { return false }
     // Same seam, same position, same reason as in the reindex/delta twins: the workspace-metadata
     // write is an index write like any other, and a test proving it is genuinely still owed at close
     // time needs to hold it here, before it touches the pool.
     await awaitBackgroundWriteGate()
-    guard let pool = await ensureOpenInBackground(into: appState) else { return }
+    guard let pool = await ensureOpenInBackground(into: appState) else { return false }
     let didInsertBatch = didInsertSearchIndexBatch
     let batchSize = searchIndexBatchSize
     // The third write path that builds document/FTS rows in a loop, and the entry guard above is
@@ -2321,7 +2341,7 @@ final class IndexDatabase {
       guard
         databaseURL.map({ FileManager.default.fileExists(atPath: $0.path) }) ?? true
       else {
-        return
+        return false
       }
       try await Task.detached(priority: .utility) {
         // A mounted root the scan returned NO documents for never enters the plan, so the
@@ -2389,11 +2409,13 @@ final class IndexDatabase {
         malloc_zone_pressure_relief(nil, 0)
       }.value
       startSemanticBackfill(documents: documents, pool: pool)
+      return true
     } catch is IndexWriteAbandonedAfterTermination {
       Self.logAbandonedWriteAfterTermination("upsertWorkspace")
     } catch {
       report(error, appState: appState, action: "update Pensieve workspace index")
     }
+    return false
   }
 
   nonisolated static func applicationSupportDirectory(
@@ -3629,6 +3651,11 @@ final class IndexDatabase {
       try await Task.detached(priority: .utility) {
         try pool.write { db in
           try Self.abandonIfClosedForTermination(latch)
+          guard
+            try Bool.fetchOne(
+              db, sql: "SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?)",
+              arguments: [workspaceID]) == true
+          else { return }
           try db.execute(
             sql: """
               INSERT INTO scan_sessions (
@@ -3673,6 +3700,11 @@ final class IndexDatabase {
       try await Task.detached(priority: .utility) {
         try pool.write { db in
           try Self.abandonIfClosedForTermination(latch)
+          guard
+            try Bool.fetchOne(
+              db, sql: "SELECT EXISTS(SELECT 1 FROM workspaces WHERE workspace_id = ?)",
+              arguments: [workspaceID]) == true
+          else { return }
           let indexHealth = fileCount == 0 ? "empty" : (fingerprintMatches ? "green" : "stale")
           try db.execute(
             sql: """

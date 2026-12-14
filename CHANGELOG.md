@@ -5,6 +5,26 @@ All notable changes to Pensieve will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] - 2026-12-12
+
+### Fixed
+
+- Preserve compact flat titlebar controls (zero toolbar pill overflow at 1300pt)
+  and full-height edge-to-edge sidebar chrome on macOS 26/27 via
+  `UIDesignRequiresCompatibility` while keeping the `LC_BUILD_VERSION` host SDK
+  stamp and `minos 15.0`.
+- Tint `SidebarView.sidebarTabStrip` from `themeText.opacity(0.06)` instead of
+  `NSColor.controlBackgroundColor` so light themes such as `Parchment` no longer
+  paint a stark white box behind `Open Files | Workspace`.
+- Keep docked `Ask` corners flush (`0 pt`) against `EditorStatusBar`, widen
+  status-bar horizontal padding, and align sidebar top insets across native tabs.
+- Purge legacy orphan `workspace_stats`, `scan_sessions`, `documents`,
+  `document_revisions`, and `document_chunks` rows during `b2_v3` migration and
+  guard stats/session writers against missing workspace parents so existing
+  production databases migrate with zero foreign-key violations.
+- Isolate `CodexAccountTests` and `GrokAccountTests` preferences with
+  `makeEphemeralDefaults` (ported from PR #75).
+
 ## [0.7.0] - 2026-10-04
 
 ### Added
