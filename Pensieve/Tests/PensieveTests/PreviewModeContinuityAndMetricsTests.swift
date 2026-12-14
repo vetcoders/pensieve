@@ -450,6 +450,167 @@ final class PreviewModeContinuityAndMetricsTests: XCTestCase {
       "switching to .source must keep saved scroll state for returning to preview")
   }
 
+  @MainActor
+  func testHandoffWhileInFlightUpdateHasQueuedSuccessorReplaysLatestEditOnNewView() throws {
+    let store = PreviewContinuityStore()
+    store.configureForLayout(keepsLiveSession: true)
+    let themeManager = ThemeManager()
+    let docID = UUID()
+    let docURL = URL(fileURLWithPath: "/tmp/in-flight-handoff.md")
+
+    let requestA = PreviewRenderRequest(
+      markdown: "edit-A",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+    let requestB = PreviewRenderRequest(
+      markdown: "edit-B",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+    let requestC = PreviewRenderRequest(
+      markdown: "edit-C",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+
+    // 1. Mount splitView, settle initial full load, start in-flight update B,
+    // then queue edit C before B completes.
+    let splitView = PreviewWebView(
+      frame: NSRect(x: 0, y: 0, width: 500, height: 400), continuityStore: store)
+    let splitCoordinator = PreviewRepresentable.Coordinator(themeManager: themeManager)
+    splitCoordinator.attach(view: splitView)
+    let docA = splitCoordinator.pipeline.makeDocument(for: requestA)
+    let docB = splitCoordinator.pipeline.makeDocument(for: requestB)
+    let docC = splitCoordinator.pipeline.makeDocument(for: requestC)
+
+    splitView.load(document: docA)
+    splitView.finishActiveNavigationForTesting()
+
+    var pendingBCompletion: ((Any?, Error?) -> Void)?
+    splitView.updateScriptEvaluator = { _, completion in
+      pendingBCompletion = completion
+    }
+    splitView.load(document: docB)
+    let finishB = try XCTUnwrap(pendingBCompletion, "edit B must start an in-flight JS update")
+
+    // Simulate pipeline already recording requestC while B is still in flight.
+    splitCoordinator.pipeline.seedAppliedState(request: requestC, document: docC)
+    splitView.load(document: docC)
+
+    // 2. Switch `.split` -> `.preview` BEFORE B completes.
+    store.configureForLayout(keepsLiveSession: true)
+    let previewView = PreviewWebView(
+      frame: NSRect(x: 0, y: 0, width: 1000, height: 400), continuityStore: store)
+    var previewScripts: [String] = []
+    previewView.updateScriptEvaluator = { script, completion in
+      previewScripts.append(script)
+      completion(true, nil)
+    }
+    let previewCoordinator = PreviewRepresentable.Coordinator(themeManager: themeManager)
+    previewCoordinator.attach(view: previewView)
+    XCTAssertNil(
+      previewView.adoptedAppliedRequest,
+      "unsettled in-flight edit must not be seeded as already displayed")
+    previewCoordinator.submit(request: requestC, autoReload: true, initial: true)
+
+    // Dismantle old view BEFORE B's completion arrives.
+    PreviewRepresentable.dismantleNSView(splitView, coordinator: splitCoordinator)
+
+    // 3. Now B completes: completion must route to previewView and replay C.
+    finishB(true, nil)
+    XCTAssertEqual(previewScripts.count, 1)
+    let replayedScript = try XCTUnwrap(previewScripts.first)
+    XCTAssertTrue(replayedScript.contains("edit-C"), replayedScript)
+  }
+
+  @MainActor
+  func testHandoffDismantleFirstReplaysQueuedEditWhenInFlightCompletesWhileParked() throws {
+    let store = PreviewContinuityStore()
+    store.configureForLayout(keepsLiveSession: true)
+    let themeManager = ThemeManager()
+    let docID = UUID()
+    let docURL = URL(fileURLWithPath: "/tmp/parked-handoff.md")
+
+    let requestA = PreviewRenderRequest(
+      markdown: "base-A",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+    let requestB = PreviewRenderRequest(
+      markdown: "inflight-B",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+    let requestC = PreviewRenderRequest(
+      markdown: "queued-C",
+      fontSize: 15,
+      theme: .gfm,
+      skin: .default,
+      documentURL: docURL,
+      refreshToken: 0,
+      documentID: docID)
+
+    let splitView = PreviewWebView(
+      frame: NSRect(x: 0, y: 0, width: 500, height: 400), continuityStore: store)
+    let splitCoordinator = PreviewRepresentable.Coordinator(themeManager: themeManager)
+    splitCoordinator.attach(view: splitView)
+    let docA = splitCoordinator.pipeline.makeDocument(for: requestA)
+    let docB = splitCoordinator.pipeline.makeDocument(for: requestB)
+    let docC = splitCoordinator.pipeline.makeDocument(for: requestC)
+
+    splitView.load(document: docA)
+    splitView.finishActiveNavigationForTesting()
+
+    var pendingBCompletion: ((Any?, Error?) -> Void)?
+    splitView.updateScriptEvaluator = { _, completion in
+      pendingBCompletion = completion
+    }
+    splitView.load(document: docB)
+    let finishB = try XCTUnwrap(pendingBCompletion, "edit B must start an in-flight JS update")
+    splitCoordinator.pipeline.seedAppliedState(request: requestC, document: docC)
+    splitView.load(document: docC)
+
+    // Dismantle BEFORE mounting the new view (SwiftUI Order B).
+    store.configureForLayout(keepsLiveSession: true)
+    PreviewRepresentable.dismantleNSView(splitView, coordinator: splitCoordinator)
+    XCTAssertNil(store.liveSession?.lastAppliedRequest)
+
+    // Complete B while the session has no owner (parked).
+    finishB(true, nil)
+
+    // Mount the new view and submit C -> must NOT deduplicate and must render C.
+    let previewView = PreviewWebView(
+      frame: NSRect(x: 0, y: 0, width: 1000, height: 400), continuityStore: store)
+    var previewScripts: [String] = []
+    previewView.updateScriptEvaluator = { script, completion in
+      previewScripts.append(script)
+      completion(true, nil)
+    }
+    let previewCoordinator = PreviewRepresentable.Coordinator(themeManager: themeManager)
+    previewCoordinator.attach(view: previewView)
+    previewCoordinator.submit(request: requestC, autoReload: true, initial: true)
+
+    XCTAssertEqual(previewScripts.count, 1)
+    let replayedScript = try XCTUnwrap(previewScripts.first)
+    XCTAssertTrue(replayedScript.contains("queued-C"), replayedScript)
+  }
+
   // MARK: - Helpers
 
   private static func makeLargeTableMarkdown(approximateBytes: Int) -> String {

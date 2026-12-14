@@ -98,6 +98,9 @@ final class PreviewWebSession {
   var automaticRecoveryCount = 0
   var isRecoveryPaused = false
   var hasDeferredLoadWhileUnselected = false
+  var updateInFlight = false
+  var updateGeneration: UInt64 = 0
+  var needsRecoveryOnAdopt = false
   private(set) var isInvalidated = false
 
   init() {
@@ -483,6 +486,8 @@ final class PreviewWebView: NSView {
       automaticRecoveryCount = session.automaticRecoveryCount
       isRecoveryPaused = session.isRecoveryPaused
       hasDeferredLoadWhileUnselected = session.hasDeferredLoadWhileUnselected
+      updateInFlight = session.updateInFlight
+      loadGeneration = session.updateGeneration
       session.owner = self
       session.taskMessageRelay.view = self
       session.scrollMessageRelay.view = self
@@ -520,6 +525,10 @@ final class PreviewWebView: NSView {
     titlebarGlassController.scriptEvaluator = { [weak self] script in
       guard let self, !isInvalidated, !isRecoveryPaused, !isUnselectedTabWindow else { return }
       webView?.evaluateJavaScript(script, completionHandler: nil)
+    }
+    if let session, session.needsRecoveryOnAdopt {
+      session.needsRecoveryOnAdopt = false
+      recoverPreview()
     }
   }
 
@@ -884,14 +893,31 @@ final class PreviewWebView: NSView {
     loadFullPage(document, identity: PreviewLoadIdentity(document: document))
   }
 
+  /// Test seam: simulates `WKNavigationDelegate.webView(_:didFinish:)` for the
+  /// currently active navigation so handoff tests can settle an initial load
+  /// synchronously before starting an in-flight in-place update.
+  func finishActiveNavigationForTesting() {
+    guard let webView, let activeNavigation else { return }
+    self.webView(webView, didFinish: activeNavigation)
+  }
+
   /// Transfers ownership of the shared `PreviewWebSession` without stopping or
   /// destroying `WKWebView`, preserving its DOM and scroll state for the next
   /// `PreviewWebView` mounting across `.split` ↔ `.preview`.
   func relinquishSessionForHandoff() {
     guard let session = adoptedSession else { return }
+    // Only mark the pipeline's latest request as already displayed when the live
+    // page has no unsettled edit in flight, deferred unselected load, or pending
+    // post-navigation update. Otherwise the adopting coordinator must reconcile
+    // the latest edit instead of deduplicating it away.
+    let isPageSettledForHandoff =
+      !updateInFlight
+      && !hasDeferredLoadWhileUnselected
+      && (activeNavigation == nil || navigationDocument == lastDocument)
     session.loadedIdentity = loadedIdentity
     session.lastDocument = lastDocument
-    session.lastAppliedRequest = appliedRequestProvider?() ?? adoptedAppliedRequest
+    session.lastAppliedRequest =
+      isPageSettledForHandoff ? (appliedRequestProvider?() ?? adoptedAppliedRequest) : nil
     session.appliedStyleHTML = appliedStyleHTML
     session.hasInjectedKaTeX = hasInjectedKaTeX
     session.activeNavigation = activeNavigation
@@ -899,6 +925,8 @@ final class PreviewWebView: NSView {
     session.automaticRecoveryCount = automaticRecoveryCount
     session.isRecoveryPaused = isRecoveryPaused
     session.hasDeferredLoadWhileUnselected = hasDeferredLoadWhileUnselected
+    session.updateInFlight = updateInFlight
+    session.updateGeneration = loadGeneration
     NSLayoutConstraint.deactivate(webViewConstraints)
     webViewConstraints.removeAll()
     if session.webView.superview === self {
@@ -922,8 +950,6 @@ final class PreviewWebView: NSView {
     guard !isInvalidated else { return }
     isInvalidated = true
     stopObservingTabVisibility()
-    loadGeneration &+= 1
-    updateInFlight = false
     if adoptedSession != nil {
       if continuityStore?.keepsLiveSession == true {
         relinquishSessionForHandoff()
@@ -943,6 +969,8 @@ final class PreviewWebView: NSView {
       standaloneWebView.stopLoading()
       webView = nil
     }
+    loadGeneration &+= 1
+    updateInFlight = false
     activeNavigation = nil
     navigationDocument = nil
     lastDocument = nil
@@ -1118,19 +1146,45 @@ final class PreviewWebView: NSView {
       })();
       """
     inPlaceUpdateObserver?(script)
-    // The recovery tests store this closure and invoke it on the main actor.
-    // WebKit's completion is a different type (`@MainActor @Sendable`); passing
-    // the plain closure there warned about a data race. Keep the two handlers
-    // separate so the seam stays synchronously callable.
-    let completion: (Any?, Error?) -> Void = { [weak self, document] result, error in
-      self?.handleUpdateScriptResult(result, error: error, for: document, generation: generation)
+    // Route completion through the live `PreviewWebSession` when present so an
+    // in-flight update whose view hands off across `.split` ↔ `.preview` still
+    // delivers its completion (and replays any queued edit) to the adopting view.
+    let session = adoptedSession
+    let routeCompletion: (Any?, Error?) -> Void = {
+      [weak self, weak session, document] result, error in
+      if let session {
+        if let owner = session.owner {
+          owner.handleUpdateScriptResult(
+            result, error: error, for: document, generation: generation)
+        } else if !session.isInvalidated, session.updateGeneration == generation {
+          session.updateInFlight = false
+          if error != nil || (result as? Bool) != true {
+            session.needsRecoveryOnAdopt = true
+          }
+        }
+      } else {
+        self?.handleUpdateScriptResult(result, error: error, for: document, generation: generation)
+      }
     }
     if let updateScriptEvaluator {
-      updateScriptEvaluator(script, completion)
+      updateScriptEvaluator(script, routeCompletion)
     } else {
       let webKitCompletion: @MainActor @Sendable (Any?, (any Error)?) -> Void = {
-        [weak self, document] result, error in
-        self?.handleUpdateScriptResult(result, error: error, for: document, generation: generation)
+        [weak self, weak session, document] result, error in
+        if let session {
+          if let owner = session.owner {
+            owner.handleUpdateScriptResult(
+              result, error: error, for: document, generation: generation)
+          } else if !session.isInvalidated, session.updateGeneration == generation {
+            session.updateInFlight = false
+            if error != nil || (result as? Bool) != true {
+              session.needsRecoveryOnAdopt = true
+            }
+          }
+        } else {
+          self?.handleUpdateScriptResult(
+            result, error: error, for: document, generation: generation)
+        }
       }
       webView?.evaluateJavaScript(script, completionHandler: webKitCompletion)
     }
