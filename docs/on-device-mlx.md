@@ -25,10 +25,12 @@ messages over a private bundled NSXPC connection. The app does not open model fi
   Transcription takes at most 28 seconds of 16 kHz mono Float32 samples. Its request requires
   `pl-PL` or `en-US`, mapped to Whisper's `pl` or `en`. Whisper word timestamps are carried through
   when alignment exists. The synthesis request carries text, voice, and language.
-- Before a cold model load the service runs `memory_pressure -Q`. It refuses the load when
-  the probe fails or reports under 15% system-wide memory free.
+- Before a cold model load the service checks system-wide available memory via `host_statistics64`
+  (`MLXServiceRuntime.MLXMemoryGate`). It refuses the load when the probe fails or reports under
+  15% memory free.
 
-The process and cancellation terminology follows the shared runtime direction in x9bus PR 145.
+The service delegates model loading, Metal cache limits, memory gating, and inference runners to
+the shared `MLXServiceRuntime` / `MLXServiceContract` targets in `LibraxisAI/mlx-swift-lm`.
 Pensieve resolves and downloads models inside XPC. x9bus passes a resolved model directory to
 its worker. Pensieve also uses a single resident model rather than independent audio and text
 Metal streams.

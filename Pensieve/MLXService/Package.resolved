@@ -1,5 +1,5 @@
 {
-  "originHash" : "f7180e94f0417bcfe7c845ace8b6dfed2d47d9f37762ed341e870c86f31ecef1",
+  "originHash" : "19929a9970f9076433c463c1b4ef422cdcc5c821eac19ef00a643e3eef2ca8b7",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -33,7 +33,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/LibraxisAI/mlx-audio-swift.git",
       "state" : {
-        "revision" : "09ff3feeac7830d7b822a10fc7c1f30a891da4d7"
+        "revision" : "949f72020ba97ecba3fe28d1139f9e34c0699cca"
       }
     },
     {
@@ -49,7 +49,7 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/LibraxisAI/mlx-swift-lm.git",
       "state" : {
-        "revision" : "6d55f2967ce1317cad6bb4072dd188eaa0eddb2a"
+        "revision" : "b6b7bc15ceff824aa8cc158a87274a90364219ec"
       }
     },
     {
