@@ -11,16 +11,18 @@ messages over a private bundled NSXPC connection. The app does not open model fi
   previous connection was interrupted.
 - `priority_class` is derived from the operation. Transcription and speech detection are audio.
   Generation, embeddings and speech synthesis currently enter the text queue. An audio request
-  moves ahead of queued text and cancels an active generation. A job retains its GPU slot until
-  its producer drains, so audio can still wait for an in-flight Metal prefill or kernel.
+  moves ahead of queued text and cancels an active generation or embedding (`.generate` /
+  `.embed`). A job retains its GPU slot until its producer drains, so audio can still wait for an
+  in-flight Metal prefill or kernel.
 - `cancel` is scoped to the connection's request. Closing the connection also cancels it. After
   preemption the generation consumer sees a terminal error, and the next inference starts after
   the cancelled producer has drained. No generation events arrive after the terminal event.
 - `residency_hint` is `keep-warm` or `evict-after`. The process holds one model. Model switches drop
   the previous model before opening new weights. A 300-second idle interval exits the process.
 - The service caps its reusable Metal cache at 64 MiB on hosts with up to 24 GiB and 256 MiB above
-  that. A warning clears the cache. Critical pressure cancels generation, rejects waiting text
-  and preserves audio until the queued and active audio work settles, then exits the process.
+  that. A warning clears the cache. Critical pressure cancels active generation or embedding,
+  rejects waiting text and preserves audio until the queued and active audio work settles, then
+  exits the process.
 - The service checks that the model's config and cached weight files can be read inside XPC.
   Transcription takes at most 28 seconds of 16 kHz mono Float32 samples. Its request requires
   `pl-PL` or `en-US`, mapped to Whisper's `pl` or `en`. Whisper word timestamps are carried through
@@ -34,6 +36,28 @@ the shared `MLXServiceRuntime` / `MLXServiceContract` targets in `LibraxisAI/mlx
 Pensieve resolves and downloads models inside XPC. x9bus passes a resolved model directory to
 its worker. Pensieve also uses a single resident model rather than independent audio and text
 Metal streams.
+
+## Semantic Search (Apple NaturalLanguage on ANE)
+
+Workspace search and `workspace_search` do **not** run automatic background MLX embeddings through
+`PensieveMLXService.xpc`. Keeping `PensieveMLXService.xpc` free of background `BAAI/bge-small-en-v1.5`
+embedding jobs preserves its single GPU residency slot for Whisper dictation, Kokoro synthesis, and
+explicit on-device Ask.
+
+Instead, Pensieve uses a two-stage search pipeline:
+
+1. **Instant GRDB FTS5 (`document_fts`) + wikilink backlinks** — always executes in milliseconds
+   with Unicode diacritic folding and Polish `ł`/`l` expansion.
+2. **Multilingual Apple `NaturalLanguage` (`AppleNLEmbeddingProvider`) on ANE** — uses
+   `NLContextualEmbedding` for `.latin` (Polish, English, and 18 other Latin-script languages in
+   one 512-dimensional vector space) with Int8 scalar-quantized vector caching (`PNQ8`, ~4x smaller
+   than Float32) under a hard 64 MiB `document_chunks` budget, oldest-inactive-workspace pruning,
+   workspace GC, and bounded on-demand reranking of top lexical candidates when cache is cold.
+   When contextual assets are not yet available locally, the provider falls back gracefully to
+   `NLEmbedding.sentenceEmbedding(for: .english)` or pure FTS5 without blocking on asset downloads.
+
+`DefaultMLXEmbeddingProvider` remains only as an explicit, opt-in adapter for manual callers and
+tests; migration `b2_v5_purge_legacy_mlx_embeddings` purges legacy `BAAI/bge-small-en-v1.5` rows.
 
 ## Dictation Tafla
 

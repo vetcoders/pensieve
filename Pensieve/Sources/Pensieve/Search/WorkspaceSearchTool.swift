@@ -43,10 +43,20 @@ enum WorkspaceSearchTool {
     return try encode(query: trimmed, results: results)
   }
 
+  /// Default semantic provider for `workspace_search`: native multilingual Apple NL on ANE.
+  /// Never wires `DefaultMLXEmbeddingProvider` automatically so MLX XPC stays dedicated to audio
+  /// and explicit on-device Ask.
+  nonisolated static func defaultEmbeddingProvider(allowInTests: Bool = false)
+    -> (any DocumentEmbeddingProviding)?
+  {
+    AppleNLEmbeddingProvider.ifAvailable(allowInTests: allowInTests)
+  }
+
   /// Production callbacks keep GRDB and full-file snippet work off the UI actor.
   static func workspaceSearchInBackground(
     query: String, limit: Int? = nil, documents: [DocumentRef], database: IndexDatabase,
-    embeddingProvider: (any DocumentEmbeddingProviding)? = DefaultMLXEmbeddingProvider.ifAvailable()
+    embeddingProvider: (any DocumentEmbeddingProviding)? =
+      WorkspaceSearchTool.defaultEmbeddingProvider()
   ) async throws -> String {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { throw Failure.missingQuery }
@@ -175,8 +185,14 @@ enum WorkspaceSearchTool {
     if let range = text.range(of: query, options: options) {
       return range.lowerBound
     }
+    for variant in IndexDatabase.polishLVariants(of: query) where variant != query {
+      if let range = text.range(of: variant, options: options) {
+        return range.lowerBound
+      }
+    }
     return
       searchTerms(in: query)
+      .flatMap { IndexDatabase.polishLVariants(of: $0) }
       .compactMap { text.range(of: $0, options: options)?.lowerBound }
       .min()
   }

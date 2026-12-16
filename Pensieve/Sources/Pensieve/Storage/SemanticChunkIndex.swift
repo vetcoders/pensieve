@@ -7,6 +7,9 @@ import Synchronization
 
 enum SemanticChunkIndex {
   struct BackfillBudget: Sendable, Equatable {
+    static let defaultMaxChunkTableBytes: Int64 = 64 * 1024 * 1024
+    static let defaultMaxWorkspaceDocuments = 5_000
+
     var maxDocumentsPerPass: Int
     var maxChunksPerPass: Int
     var maxDocumentBytes: Int
@@ -18,6 +21,38 @@ enum SemanticChunkIndex {
     var thermalPauseDuration: Duration
     var maxThermalRetries: Int
     var lowPowerDelayMultiplier: Int
+    var maxChunkTableBytes: Int64
+    var maxWorkspaceDocuments: Int
+
+    init(
+      maxDocumentsPerPass: Int,
+      maxChunksPerPass: Int,
+      maxDocumentBytes: Int,
+      maxChunksPerDocument: Int,
+      maxQueueFetchCount: Int,
+      batchDocumentSize: Int,
+      interBatchDelay: Duration,
+      interChunkDelay: Duration,
+      thermalPauseDuration: Duration,
+      maxThermalRetries: Int,
+      lowPowerDelayMultiplier: Int,
+      maxChunkTableBytes: Int64 = BackfillBudget.defaultMaxChunkTableBytes,
+      maxWorkspaceDocuments: Int = BackfillBudget.defaultMaxWorkspaceDocuments
+    ) {
+      self.maxDocumentsPerPass = maxDocumentsPerPass
+      self.maxChunksPerPass = maxChunksPerPass
+      self.maxDocumentBytes = maxDocumentBytes
+      self.maxChunksPerDocument = maxChunksPerDocument
+      self.maxQueueFetchCount = maxQueueFetchCount
+      self.batchDocumentSize = batchDocumentSize
+      self.interBatchDelay = interBatchDelay
+      self.interChunkDelay = interChunkDelay
+      self.thermalPauseDuration = thermalPauseDuration
+      self.maxThermalRetries = maxThermalRetries
+      self.lowPowerDelayMultiplier = lowPowerDelayMultiplier
+      self.maxChunkTableBytes = maxChunkTableBytes
+      self.maxWorkspaceDocuments = maxWorkspaceDocuments
+    }
 
     static let `default` = BackfillBudget(
       maxDocumentsPerPass: 24,
@@ -30,7 +65,9 @@ enum SemanticChunkIndex {
       interChunkDelay: .milliseconds(25),
       thermalPauseDuration: .seconds(5),
       maxThermalRetries: 1,
-      lowPowerDelayMultiplier: 4
+      lowPowerDelayMultiplier: 4,
+      maxChunkTableBytes: defaultMaxChunkTableBytes,
+      maxWorkspaceDocuments: defaultMaxWorkspaceDocuments
     )
   }
 
@@ -51,9 +88,20 @@ enum SemanticChunkIndex {
     var skippedEmpty: Int = 0
     var skippedUnchanged: Int = 0
     var failedDocuments: Int = 0
+    var evictedChunksForBudget: Int = 0
     var stoppedForThermalState: Bool = false
     var stoppedForBudget: Bool = false
+    var stoppedForStorageBudget: Bool = false
+    var stoppedForWorkspaceSizeLimit: Bool = false
     var stoppedForConcurrency: Bool = false
+  }
+
+  struct StorageBudgetReport: Sendable, Equatable {
+    var bytesBefore: Int64 = 0
+    var bytesAfter: Int64 = 0
+    var evictedChunkRows: Int = 0
+    var prunedInactiveWorkspaces: Int = 0
+    var prunedActiveDocuments: Int = 0
   }
 
   /// Process-wide single-flight guard keyed by `DatabasePool` identity so overlapping
@@ -151,11 +199,56 @@ enum SemanticChunkIndex {
     return chunks
   }
 
+  private static let quantizedInt8Magic: [UInt8] = [0x50, 0x4E, 0x51, 0x38]  // "PNQ8"
+  private static let quantizedInt8HeaderBytes = 12  // 4B magic + 4B dim + 4B scale
+
+  static func isQuantizedInt8(_ data: Data) -> Bool {
+    guard data.count >= quantizedInt8HeaderBytes else { return false }
+    return data.withUnsafeBytes { bytes in
+      bytes[0] == quantizedInt8Magic[0]
+        && bytes[1] == quantizedInt8Magic[1]
+        && bytes[2] == quantizedInt8Magic[2]
+        && bytes[3] == quantizedInt8Magic[3]
+    }
+  }
+
   static func encode(_ values: [Float]) -> Data {
     values.map { $0.bitPattern.littleEndian }.withUnsafeBytes { Data($0) }
   }
 
+  /// Symmetric Int8 scalar quantization (`"PNQ8"` + dim + Float32 scale + Int8 payload).
+  /// Shrinks embedding blobs ~4x vs Float32 while keeping >99.9% cosine similarity accuracy.
+  static func encodeQuantizedInt8(_ values: [Float]) -> Data {
+    guard !values.isEmpty, values.allSatisfy(\.isFinite) else { return Data() }
+    var maxAbs: Float = 0
+    vDSP_maxmgv(values, 1, &maxAbs, vDSP_Length(values.count))
+    let scale: Float = maxAbs > 0 ? maxAbs / 127.0 : 0
+    let invScale: Float = scale > 0 ? 127.0 / maxAbs : 0
+
+    var data = Data()
+    data.reserveCapacity(quantizedInt8HeaderBytes + values.count)
+    data.append(contentsOf: quantizedInt8Magic)
+    var dimLE = UInt32(values.count).littleEndian
+    withUnsafeBytes(of: &dimLE) { data.append(contentsOf: $0) }
+    var scaleLE = scale.bitPattern.littleEndian
+    withUnsafeBytes(of: &scaleLE) { data.append(contentsOf: $0) }
+
+    for value in values {
+      if invScale == 0 {
+        data.append(0)
+      } else {
+        let rounded = Int((value * invScale).rounded())
+        let clamped = Int8(clamping: max(-127, min(127, rounded)))
+        data.append(UInt8(bitPattern: clamped))
+      }
+    }
+    return data
+  }
+
   static func decode(_ data: Data) -> [Float]? {
+    if isQuantizedInt8(data) {
+      return decodeQuantizedInt8(data)
+    }
     let stride = MemoryLayout<UInt32>.stride
     guard !data.isEmpty, data.count.isMultiple(of: stride) else { return nil }
     return data.withUnsafeBytes { bytes in
@@ -163,6 +256,27 @@ enum SemanticChunkIndex {
         let word = bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
         return Float(bitPattern: UInt32(littleEndian: word))
       }
+    }
+  }
+
+  private static func decodeQuantizedInt8(_ data: Data) -> [Float]? {
+    guard data.count >= quantizedInt8HeaderBytes else { return nil }
+    return data.withUnsafeBytes { bytes -> [Float]? in
+      let dimWord = bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self)
+      let dimension = Int(UInt32(littleEndian: dimWord))
+      guard dimension > 0, data.count == quantizedInt8HeaderBytes + dimension else { return nil }
+      let scaleWord = bytes.loadUnaligned(fromByteOffset: 8, as: UInt32.self)
+      let scale = Float(bitPattern: UInt32(littleEndian: scaleWord))
+      guard scale.isFinite, scale >= 0 else { return nil }
+      if scale == 0 {
+        return [Float](repeating: 0, count: dimension)
+      }
+      var result = [Float](repeating: 0, count: dimension)
+      for index in 0..<dimension {
+        let quantized = Int8(bitPattern: bytes[quantizedInt8HeaderBytes + index])
+        result[index] = Float(quantized) * scale
+      }
+      return result
     }
   }
 
@@ -343,7 +457,8 @@ enum SemanticChunkIndex {
       if let stored = existing[index], stored.hash == chunk.hash,
         let embedding = stored.embedding, let decoded = decode(embedding), Vector(decoded) != nil
       {
-        rows.append((index, chunk, embedding))
+        let storedPayload = isQuantizedInt8(embedding) ? embedding : encodeQuantizedInt8(decoded)
+        rows.append((index, chunk, storedPayload))
         continue
       }
       if let remainingChunkBudget, embeddedCount >= remainingChunkBudget {
@@ -357,7 +472,7 @@ enum SemanticChunkIndex {
       }
       let vector = try await provider.embed(chunk.text)
       guard Vector(vector) != nil else { throw Failure.invalidEmbedding }
-      rows.append((index, chunk, encode(vector)))
+      rows.append((index, chunk, encodeQuantizedInt8(vector)))
       embeddedCount += 1
     }
     if hitChunkBudget && rows.isEmpty {
@@ -509,6 +624,14 @@ enum SemanticChunkIndex {
 
   private static func isTransientEmbeddingError(_ error: Error) -> Bool {
     if error is CancellationError { return true }
+    if let nlError = error as? AppleNLEmbeddingError {
+      switch nlError {
+      case .unavailable, .assetsUnavailable:
+        return true
+      case .emptyInput, .emptyEmbedding:
+        return false
+      }
+    }
     if let mlxError = error as? MLXServiceError {
       switch mlxError {
       case .modelUnavailable, .interrupted, .memoryPressure, .preempted:
@@ -518,6 +641,128 @@ enum SemanticChunkIndex {
       }
     }
     return false
+  }
+
+  private static let chunkRowBytesSQL = """
+    LENGTH(CAST(chunk_text AS BLOB))
+    + LENGTH(CAST(chunk_hash AS BLOB))
+    + COALESCE(LENGTH(embedding), 0)
+    + COALESCE(LENGTH(embedding_model), 0)
+    + 64
+    """
+
+  static func estimatedChunkTableBytes(in db: Database) throws -> Int64 {
+    try Int64.fetchOne(
+      db,
+      sql: "SELECT COALESCE(SUM(\(chunkRowBytesSQL)), 0) FROM document_chunks"
+    ) ?? 0
+  }
+
+  /// Bounds `document_chunks` to `maxBytes` by pruning oldest inactive workspaces first
+  /// (`last_seen_at ASC`), then oldest documents inside active workspaces if still over budget.
+  @discardableResult
+  static func enforceStorageBudget(
+    maxBytes: Int64,
+    activeWorkspaceIDs: Set<String>,
+    in db: Database
+  ) throws -> StorageBudgetReport {
+    let limit = max(0, maxBytes)
+    let before = try estimatedChunkTableBytes(in: db)
+    var report = StorageBudgetReport(bytesBefore: before, bytesAfter: before)
+    guard before > limit else { return report }
+
+    var remaining = before
+
+    let workspaceUsage = try Row.fetchAll(
+      db,
+      sql: """
+        SELECT d.workspace_id,
+               COALESCE(w.last_seen_at, 0) AS last_seen_at,
+               COUNT(c.id) AS chunk_count,
+               COALESCE(SUM(\(chunkRowBytesSQL)), 0) AS chunk_bytes
+        FROM document_chunks c
+        JOIN documents d ON d.id = c.document_id
+        LEFT JOIN workspaces w ON w.workspace_id = d.workspace_id
+        GROUP BY d.workspace_id
+        ORDER BY last_seen_at ASC, d.workspace_id ASC
+        """)
+
+    for row in workspaceUsage {
+      guard remaining > limit else { break }
+      let workspaceID: String = row["workspace_id"]
+      if activeWorkspaceIDs.contains(workspaceID) { continue }
+      let chunkCount: Int = row["chunk_count"]
+      let chunkBytes: Int64 = row["chunk_bytes"]
+      try db.execute(
+        sql: """
+          DELETE FROM document_chunks
+          WHERE document_id IN (SELECT id FROM documents WHERE workspace_id = ?)
+          """,
+        arguments: [workspaceID])
+      try db.execute(
+        sql: """
+          DELETE FROM document_embedding_state
+          WHERE document_id IN (SELECT id FROM documents WHERE workspace_id = ?)
+          """,
+        arguments: [workspaceID])
+      report.evictedChunkRows += chunkCount
+      report.prunedInactiveWorkspaces += 1
+      remaining = max(0, remaining - chunkBytes)
+    }
+
+    if remaining > limit {
+      let documentUsage = try Row.fetchAll(
+        db,
+        sql: """
+          SELECT c.document_id,
+                 COALESCE(MIN(c.updated_at), 0) AS oldest_chunk_at,
+                 d.mtime AS doc_mtime,
+                 COUNT(c.id) AS chunk_count,
+                 COALESCE(SUM(\(chunkRowBytesSQL)), 0) AS chunk_bytes
+          FROM document_chunks c
+          JOIN documents d ON d.id = c.document_id
+          GROUP BY c.document_id
+          ORDER BY d.mtime ASC, oldest_chunk_at ASC, c.document_id ASC
+          """)
+      for row in documentUsage {
+        guard remaining > limit else { break }
+        let documentID: Int64 = row["document_id"]
+        let chunkCount: Int = row["chunk_count"]
+        let chunkBytes: Int64 = row["chunk_bytes"]
+        try db.execute(
+          sql: "DELETE FROM document_chunks WHERE document_id = ?",
+          arguments: [documentID])
+        try db.execute(
+          sql: "DELETE FROM document_embedding_state WHERE document_id = ?",
+          arguments: [documentID])
+        report.evictedChunkRows += chunkCount
+        report.prunedActiveDocuments += 1
+        remaining = max(0, remaining - chunkBytes)
+      }
+    }
+
+    report.bytesAfter = try estimatedChunkTableBytes(in: db)
+    return report
+  }
+
+  private static func workspaceIDs(for documents: [DocumentRef]) -> Set<String> {
+    var ids = Set<String>()
+    var rootCache: [URL: String] = [:]
+    for document in documents {
+      if !document.isAdHoc, let rootURL = document.rootURL {
+        let stdRoot = rootURL.standardizedFileURL
+        if let cached = rootCache[stdRoot] {
+          ids.insert(cached)
+        } else {
+          let wsID = WorkspaceIdentity.make(rootURL: stdRoot, bookmarkData: nil).workspaceID
+          rootCache[stdRoot] = wsID
+          ids.insert(wsID)
+        }
+      } else {
+        ids.insert(IndexDatabase.adHocWorkspaceID)
+      }
+    }
+    return ids
   }
 
   @discardableResult
@@ -530,6 +775,10 @@ enum SemanticChunkIndex {
   ) async throws -> BackfillReport {
     var report = BackfillReport()
     guard !documents.isEmpty else { return report }
+    if documents.count > max(1, budget.maxWorkspaceDocuments) {
+      report.stoppedForWorkspaceSizeLimit = true
+      return report
+    }
     let poolKey = ObjectIdentifier(pool)
     guard activeBackfillPools.withLock({ $0.insert(poolKey).inserted }) else {
       report.stoppedForConcurrency = true
@@ -543,6 +792,26 @@ enum SemanticChunkIndex {
     {
       report.stoppedForThermalState = true
       return report
+    }
+
+    let activeWorkspaceIDs = workspaceIDs(for: documents)
+    let maxChunkTableBytes = max(0, budget.maxChunkTableBytes)
+    let initialBytes = try await pool.read { db in
+      try estimatedChunkTableBytes(in: db)
+    }
+    if initialBytes >= maxChunkTableBytes {
+      let budgetReport = try await pool.write { db -> StorageBudgetReport in
+        try checkWrite()
+        return try enforceStorageBudget(
+          maxBytes: maxChunkTableBytes,
+          activeWorkspaceIDs: activeWorkspaceIDs,
+          in: db)
+      }
+      report.evictedChunksForBudget += budgetReport.evictedChunkRows
+      if budgetReport.prunedActiveDocuments > 0 || budgetReport.bytesAfter >= maxChunkTableBytes {
+        report.stoppedForStorageBudget = true
+        return report
+      }
     }
 
     let lowPower = thermalEnvironment.isLowPowerModeEnabled()
@@ -704,6 +973,24 @@ enum SemanticChunkIndex {
         break
       }
 
+      let currentBytes = try await pool.read { db in
+        try estimatedChunkTableBytes(in: db)
+      }
+      if currentBytes >= maxChunkTableBytes {
+        let budgetReport = try await pool.write { db -> StorageBudgetReport in
+          try checkWrite()
+          return try enforceStorageBudget(
+            maxBytes: maxChunkTableBytes,
+            activeWorkspaceIDs: activeWorkspaceIDs,
+            in: db)
+        }
+        report.evictedChunksForBudget += budgetReport.evictedChunkRows
+        if budgetReport.prunedActiveDocuments > 0 || budgetReport.bytesAfter >= maxChunkTableBytes {
+          report.stoppedForStorageBudget = true
+          break
+        }
+      }
+
       if docsInBatch >= batchSize, index + 1 < pending.count, batchDelay > .zero {
         docsInBatch = 0
         try await Task.sleep(for: batchDelay)
@@ -765,6 +1052,73 @@ enum SemanticChunkIndex {
         return $0.result.document.url.path < $1.result.document.url.path
       }.prefix(limit).map(\.result)
     }
+  }
+
+  /// Lightweight stage-2 reranking of top lexical candidates on ANE without writing to SQLite.
+  /// Keeps massive or cold-cache workspaces responsive even when background backfill is skipped.
+  static func rerankLexicalCandidates(
+    query: Vector,
+    lexical: [WorkspaceSearchResult],
+    provider: any DocumentEmbeddingProviding,
+    minimumSimilarity: Float,
+    maxCandidates: Int = 8,
+    pool: DatabasePool
+  ) async -> [WorkspaceSearchResult] {
+    guard lexical.count > 1, maxCandidates > 0, minimumSimilarity.isFinite else { return [] }
+    let candidates = Array(lexical.prefix(maxCandidates))
+    let candidatePaths = Set(candidates.map { $0.document.url.standardizedFileURL.path })
+
+    let bodiesByPath: [String: String] =
+      (try? await pool.read { db in
+        var map: [String: String] = [:]
+        let rows = try Row.fetchAll(
+          db,
+          sql: """
+            SELECT \(fullPathSQL) AS full_path, d.body
+            FROM documents d
+            JOIN workspaces w ON w.workspace_id = d.workspace_id
+            WHERE \(fullPathSQL) IN (\(Array(repeating: "?", count: candidatePaths.count).joined(separator: ", ")))
+            """,
+          arguments: StatementArguments(Array(candidatePaths)))
+        for row in rows {
+          let path: String = row["full_path"]
+          let body: String = row["body"]
+          if map[path] == nil {
+            map[path] = body
+          }
+        }
+        return map
+      }) ?? [:]
+
+    var scored: [(result: WorkspaceSearchResult, similarity: Float)] = []
+    for candidate in candidates {
+      guard !Task.isCancelled else { break }
+      let path = candidate.document.url.standardizedFileURL.path
+      let sourceText: String
+      if let body = bodiesByPath[path], let firstChunk = chunks(in: body).first?.text {
+        sourceText = firstChunk
+      } else if let snippet = candidate.snippet, !snippet.isEmpty {
+        sourceText = "\(candidate.title)\n\(snippet)"
+      } else {
+        sourceText = candidate.title
+      }
+      guard let raw = try? await provider.embed(sourceText),
+        let vector = Vector(raw),
+        let similarity = query.cosine(with: vector),
+        similarity >= minimumSimilarity
+      else { continue }
+      var reranked = candidate
+      reranked.semanticSnippet = sourceText
+      scored.append((reranked, similarity))
+    }
+
+    return scored.sorted { lhs, rhs in
+      if lhs.similarity != rhs.similarity { return lhs.similarity > rhs.similarity }
+      if lhs.result.updatedAt != rhs.result.updatedAt {
+        return lhs.result.updatedAt > rhs.result.updatedAt
+      }
+      return lhs.result.document.url.path < rhs.result.document.url.path
+    }.map(\.result)
   }
 
   static func fuse(

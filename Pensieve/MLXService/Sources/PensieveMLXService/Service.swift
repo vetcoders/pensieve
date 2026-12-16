@@ -36,7 +36,7 @@ actor ServiceScheduler {
     if job.request.operation.priority == .audio {
       let position = pending.firstIndex { $0.request.operation.priority == .text }
       pending.insert(job, at: position ?? pending.endIndex)
-      if let running, case .generate = running.job.request.operation {
+      if let running, Self.isPreemptibleTextOperation(running.job.request.operation) {
         running.job.peer.finish(.preempted)
         running.task.cancel()
       }
@@ -58,10 +58,10 @@ actor ServiceScheduler {
       Task { await runtime.clearCache() }
       return
     }
-    // Never terminate the process with active or queued audio. Stop the
-    // generation first and exit after the final audio job has drained.
+    // Never terminate the process with active or queued audio. Stop any
+    // active text generation or embedding first and exit after audio drains.
     reapWhenIdle = true
-    if let running, case .generate = running.job.request.operation {
+    if let running, Self.isPreemptibleTextOperation(running.job.request.operation) {
       running.job.peer.finish(.memoryPressure)
       running.task.cancel()
     }
@@ -70,6 +70,17 @@ actor ServiceScheduler {
     for job in rejected { job.peer.finish(.memoryPressure) }
     Task { await runtime.evict() }
     if running == nil { startNext() }
+  }
+
+  private static func isPreemptibleTextOperation(
+    _ operation: PensieveMLXContract.MLXOperation
+  ) -> Bool {
+    switch operation {
+    case .generate, .embed:
+      true
+    case .transcribe, .detectSpeech, .synthesize, .ping:
+      false
+    }
   }
 
   private func startNext() {
@@ -156,7 +167,9 @@ actor ServiceScheduler {
       return .transcription(
         text: text,
         language: mappedLanguage,
-        words: words.map { PensieveMLXContract.MLXWord(text: $0.text, start: $0.start, end: $0.end) }
+        words: words.map {
+          PensieveMLXContract.MLXWord(text: $0.text, start: $0.start, end: $0.end)
+        }
       )
     case .embedding(let vector):
       return .embedding(vector)

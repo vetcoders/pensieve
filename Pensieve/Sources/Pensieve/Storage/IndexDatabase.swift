@@ -7,12 +7,29 @@ import os
 final class IndexDatabase {
   static let shared = IndexDatabase()
 
+  struct StorageGarbageCollectionReport: Sendable, Equatable {
+    var purgedLegacyChunks: Int = 0
+    var purgedLegacyStates: Int = 0
+    var removedOrphanChunks: Int = 0
+    var removedMissingWorkspaces: Int = 0
+    var removedTemporaryWorkspaces: Int = 0
+    var removedDuplicateWorkspaces: Int = 0
+    var evictedChunksForBudget: Int = 0
+    var reclaimedFreePages: Bool = false
+    var performedFullVacuum: Bool = false
+  }
+
   private var databasePool: DatabasePool?
   private var semanticBackfillTask: Task<Void, Never>?
+  private var semanticBackfillTaskToken: UUID?
   private var lastSemanticBackfillCompletedAt: Date?
   private let semanticBackfillCooldown: TimeInterval
   private let backfillBudget: SemanticChunkIndex.BackfillBudget
   private let thermalEnvironment: SemanticChunkIndex.ThermalEnvironment
+  private let defaultEmbeddingProviderFactory: @Sendable () -> (any DocumentEmbeddingProviding)?
+  private let automaticWorkspaceGCOnMaintenance: Bool
+  private var didRunStartupGarbageCollection = false
+  private var activeWorkspaceRootURLs: [URL] = []
   private(set) var databaseURL: URL?
   private let configuredDatabaseURL: URL?
   private let searchIndexBatchSize: Int
@@ -238,7 +255,9 @@ final class IndexDatabase {
     didOpenBacklinkRead: (@Sendable () -> Void)? = nil,
     backfillBudget: SemanticChunkIndex.BackfillBudget = .default,
     thermalEnvironment: SemanticChunkIndex.ThermalEnvironment = .system,
-    semanticBackfillCooldown: TimeInterval = 30
+    semanticBackfillCooldown: TimeInterval = 30,
+    defaultEmbeddingProvider: (@Sendable () -> (any DocumentEmbeddingProviding)?)? = nil,
+    automaticWorkspaceGCOnMaintenance: Bool? = nil
   ) {
     self.configuredDatabaseURL = databaseURL
     self.searchIndexBatchSize = max(1, searchIndexBatchSize)
@@ -247,6 +266,18 @@ final class IndexDatabase {
     self.backfillBudget = backfillBudget
     self.thermalEnvironment = thermalEnvironment
     self.semanticBackfillCooldown = max(0, semanticBackfillCooldown)
+    self.defaultEmbeddingProviderFactory =
+      defaultEmbeddingProvider ?? { Self.defaultSemanticEmbeddingProvider() }
+    self.automaticWorkspaceGCOnMaintenance =
+      automaticWorkspaceGCOnMaintenance ?? !AppSupportLocation.isRunningTests()
+  }
+
+  /// Default semantic embedding engine for Pensieve: native multilingual Apple NL on ANE.
+  /// Never returns `DefaultMLXEmbeddingProvider` so background indexing cannot touch MLX XPC.
+  nonisolated static func defaultSemanticEmbeddingProvider(allowInTests: Bool = false)
+    -> (any DocumentEmbeddingProviding)?
+  {
+    AppleNLEmbeddingProvider.ifAvailable(allowInTests: allowInTests)
   }
 
   // MARK: - Termination latch
@@ -294,6 +325,8 @@ final class IndexDatabase {
     // building" can never disagree. See `terminationLatch`.
     terminationLatch.close()
     semanticBackfillTask?.cancel()
+    semanticBackfillTask = nil
+    semanticBackfillTaskToken = nil
     pendingIndexBatchTruncationRetry?.cancel()
     pendingIndexBatchTruncationRetry = nil
     // Past the latch nothing is owed: `scheduleIndexBatchMaintenance()` refuses anyway, so a
@@ -571,6 +604,29 @@ final class IndexDatabase {
           ALTER TABLE document_embedding_state ADD COLUMN content_hash TEXT;
           ALTER TABLE document_embedding_state ADD COLUMN document_mtime INTEGER;
           ALTER TABLE document_embedding_state ADD COLUMN status TEXT NOT NULL DEFAULT 'indexed';
+          """)
+    }
+    migrator.registerMigration("b2_v5_purge_legacy_mlx_embeddings") { db in
+      let legacyModels = DefaultMLXEmbeddingProvider.legacyPurgedModels
+      if !legacyModels.isEmpty {
+        let placeholders = Array(repeating: "?", count: legacyModels.count).joined(separator: ", ")
+        let arguments = StatementArguments(legacyModels)
+        try db.execute(
+          sql: "DELETE FROM document_chunks WHERE embedding_model IN (\(placeholders))",
+          arguments: arguments)
+        try db.execute(
+          sql: "DELETE FROM document_embedding_state WHERE embedding_model IN (\(placeholders))",
+          arguments: arguments)
+      }
+      try db.execute(
+        sql: """
+          CREATE INDEX IF NOT EXISTS idx_document_chunks_model
+          ON document_chunks(embedding_model)
+          """)
+      try db.execute(
+        sql: """
+          CREATE INDEX IF NOT EXISTS idx_document_chunks_updated
+          ON document_chunks(updated_at)
           """)
     }
     return migrator
@@ -1616,9 +1672,16 @@ final class IndexDatabase {
     // (a full rewrite of the logical database), and `didAttemptAutoVacuumConversion` is NOT set on
     // the downgraded path — so a close that gave way to a reopen defers the conversion to the next
     // real close rather than retiring it.
+    if reason == .workspaceClose {
+      cancelSemanticBackfill()
+    }
     let attemptConversion = reason == .workspaceClose && !didAttemptAutoVacuumConversion
     if attemptConversion { didAttemptAutoVacuumConversion = true }
     let conversionByteLimit = effectiveAutoVacuumConversionByteLimit
+    let runWorkspaceGC = reason == .workspaceClose && automaticWorkspaceGCOnMaintenance
+    let protectedRoots = activeWorkspaceRootURLs
+    let chunkBudgetBytes = backfillBudget.maxChunkTableBytes
+    let latch = terminationLatch
     if let gate = maintenanceGateOverride { await gate(reason) }
 
     if !reason.mayExcludeReaders {
@@ -1656,6 +1719,17 @@ final class IndexDatabase {
         conversion = Self.convertToIncrementalAutoVacuumIfNeeded(
           pool: pool, databaseURL: databaseURL, byteLimit: conversionByteLimit,
           exclusionRemainsWarranted: exclusionRemainsWarranted)
+      }
+      if runWorkspaceGC, exclusionRemainsWarranted?() ?? true {
+        _ = Self.collectGarbage(
+          in: pool,
+          databaseURL: databaseURL,
+          activeRootURLs: protectedRoots,
+          maxChunkTableBytes: chunkBudgetBytes,
+          reclaimDiskSpace: false,
+          allowFullVacuum: false,
+          autoVacuumByteLimit: conversionByteLimit,
+          latch: latch)
       }
       let conversionDeferredByOpen = conversion == .deferredByOpen
       // Revalidation, second reading: immediately before the lock, which is what shrinks the
@@ -1894,9 +1968,26 @@ final class IndexDatabase {
       // back. Measuring `index.db` alone let a small main file next to a multi-gigabyte WAL sail
       // past a limit that exists precisely to bound the rewrite cost and the ~2× peak disk usage.
       let logicalSize = fileSize(at: databaseURL) + walFileSize(for: databaseURL)
-      guard logicalSize <= byteLimit else {
-        NSLog("Pensieve index too large for auto_vacuum conversion; keeping WAL checkpoints only")
-        return .notOwed
+      if logicalSize > byteLimit {
+        // After purging multi-gigabyte legacy embedding rows (b2_v5), a huge legacy file can be
+        // mostly dead freelist pages while its LIVE bytes fit comfortably under `byteLimit`.
+        // Rewriting only live bytes is fast and immediately returns gigabytes to the filesystem.
+        let (freelistPages, pageSize) = try pool.read { db in
+          (
+            try Int64.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0,
+            try Int64.fetchOne(db, sql: "PRAGMA page_size") ?? 4096
+          )
+        }
+        let mainBytes = fileSize(at: databaseURL)
+        let freelistBytes = freelistPages * pageSize
+        let liveBytes = max(0, mainBytes - freelistBytes) + walFileSize(for: databaseURL)
+        let dominatedByFreelist =
+          freelistPages >= Int64(freelistCompactionThresholdPages)
+          && freelistBytes * 2 >= mainBytes
+        guard dominatedByFreelist && liveBytes <= byteLimit else {
+          NSLog("Pensieve index too large for auto_vacuum conversion; keeping WAL checkpoints only")
+          return .notOwed
+        }
       }
       // `writeWithoutTransaction` rather than `pool.vacuum()` — the same call GRDB's own `vacuum()`
       // makes — so the last reading of the predicate happens with the writer in hand instead of
@@ -2170,23 +2261,42 @@ final class IndexDatabase {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty, !documents.isEmpty, limit > 0 else { return [] }
 
-    async let lexical = searchInBackground(query: trimmed, documents: documents, limit: limit)
+    let lexicalFetchLimit = max(limit * 2, limit)
+    async let lexical = searchInBackground(
+      query: trimmed, documents: documents, limit: lexicalFetchLimit)
     guard let provider = embeddingProvider,
       let vector = try? await provider.embed(trimmed), !Task.isCancelled,
       let queryVector = SemanticChunkIndex.Vector(vector),
       let pool = await ensureOpenInBackground(into: nil)
-    else { return await lexical }
+    else { return Array((await lexical).prefix(limit)) }
 
     let model = provider.model
-    let semantic = try? await Task.detached(priority: .userInitiated) {
+    let minimumSimilarity = provider.recommendedMinimumSimilarity
+    let cachedSemantic = try? await Task.detached(priority: .userInitiated) {
       try Self.rankSemanticMatches(
         queryVector: queryVector, documents: documents, limit: limit,
-        minimumSimilarity: 0.25, model: model, pool: pool)
+        minimumSimilarity: minimumSimilarity, model: model, pool: pool)
     }.value
     startSemanticBackfill(
       documents: documents, provider: provider, pool: pool, respectCooldown: false)
-    guard let semantic, !semantic.isEmpty else { return await lexical }
-    return SemanticChunkIndex.fuse(lexical: await lexical, semantic: semantic, limit: limit)
+    let lexicalHits = await lexical
+    if let cachedSemantic, !cachedSemantic.isEmpty {
+      return SemanticChunkIndex.fuse(
+        lexical: lexicalHits, semantic: cachedSemantic, limit: limit)
+    }
+    if provider.supportsOnDemandRerank, lexicalHits.count > 1, !Task.isCancelled {
+      let reranked = await SemanticChunkIndex.rerankLexicalCandidates(
+        query: queryVector,
+        lexical: lexicalHits,
+        provider: provider,
+        minimumSimilarity: minimumSimilarity,
+        maxCandidates: 8,
+        pool: pool)
+      if !reranked.isEmpty {
+        return SemanticChunkIndex.fuse(lexical: lexicalHits, semantic: reranked, limit: limit)
+      }
+    }
+    return Array(lexicalHits.prefix(limit))
   }
 
   private nonisolated static func rankSemanticMatches(
@@ -2205,16 +2315,24 @@ final class IndexDatabase {
     return scopePredicate(rootScopes: Array(scope.rootScopes), includeAdHoc: scope.includeAdHoc)
   }
 
-  /// Writes prime the index, and Ask backfills any remaining FTS-only documents (including
-  /// cached workspaces opened without a reindex). A single utility pass keeps XPC outside SQLite.
+  /// Writes prime the index, and Ask backfills remaining FTS-only documents inside the active
+  /// workspace only. Never wires `DefaultMLXEmbeddingProvider` automatically; defaults to Apple
+  /// `NaturalLanguage` on ANE, enforces the active workspace size limit and 64 MiB chunk budget,
+  /// and skips missing/closed directories.
   private func startSemanticBackfill(
     documents: [DocumentRef],
-    provider: (any DocumentEmbeddingProviding)? = DefaultMLXEmbeddingProvider.ifAvailable(),
+    provider: (any DocumentEmbeddingProviding)? = nil,
     pool: DatabasePool,
     respectCooldown: Bool = true
   ) {
-    guard !documents.isEmpty, let provider, semanticBackfillTask == nil,
-      !terminationLatch.isClosedForTermination
+    guard !documents.isEmpty,
+      semanticBackfillTask == nil,
+      !terminationLatch.isClosedForTermination,
+      let resolvedProvider = provider ?? defaultEmbeddingProviderFactory()
+    else { return }
+    let liveDocuments = Self.filterLiveDocumentsForBackfill(documents)
+    guard !liveDocuments.isEmpty,
+      liveDocuments.count <= max(1, backfillBudget.maxWorkspaceDocuments)
     else { return }
     if respectCooldown {
       if thermalEnvironment.thermalState().rawValue >= ProcessInfo.ThermalState.serious.rawValue {
@@ -2229,25 +2347,372 @@ final class IndexDatabase {
     let latch = terminationLatch
     let budget = backfillBudget
     let thermal = thermalEnvironment
+    let token = UUID()
+    semanticBackfillTaskToken = token
     semanticBackfillTask = Task.detached(priority: .utility) { [weak self] in
       _ = try? await SemanticChunkIndex.backfill(
-        documents: documents, provider: provider, scope: Self.semanticScope(for: documents),
+        documents: liveDocuments, provider: resolvedProvider,
+        scope: Self.semanticScope(for: liveDocuments),
         pool: pool,
         budget: budget,
         thermalEnvironment: thermal,
         checkWrite: { try Self.abandonIfClosedForTermination(latch) })
-      await self?.finishSemanticBackfill()
+      await self?.finishSemanticBackfill(token: token)
     }
   }
 
-  private func finishSemanticBackfill() {
+  func cancelSemanticBackfill() {
+    semanticBackfillTask?.cancel()
+    semanticBackfillTask = nil
+    semanticBackfillTaskToken = nil
+  }
+
+  private func finishSemanticBackfill(token: UUID) {
+    guard semanticBackfillTaskToken == token else { return }
     lastSemanticBackfillCompletedAt = Date()
     semanticBackfillTask = nil
+    semanticBackfillTaskToken = nil
     scheduleIndexBatchMaintenance()
   }
 
   func waitForPendingSemanticBackfill() async {
     await semanticBackfillTask?.value
+  }
+
+  private nonisolated static func filterLiveDocumentsForBackfill(_ documents: [DocumentRef])
+    -> [DocumentRef]
+  {
+    var existingRoots: [String: Bool] = [:]
+    let fileManager = FileManager.default
+    return documents.filter { document in
+      if !document.isAdHoc, let rootURL = document.rootURL {
+        let path = rootURL.standardizedFileURL.path
+        if let cached = existingRoots[path] {
+          return cached
+        }
+        let exists = Self.directoryExists(atPath: path, fileManager: fileManager)
+        existingRoots[path] = exists
+        return exists
+      }
+      return fileManager.fileExists(atPath: document.url.standardizedFileURL.path)
+    }
+  }
+
+  // MARK: - Workspace garbage collection & legacy embedding cleanup
+
+  /// Purges incompatible legacy MLX embeddings (`BAAI/bge-small-en-v1.5`), removes missing,
+  /// out-of-scope temporary (`/tmp`, `/var/folders`), and duplicate canonical-path workspaces,
+  /// enforces the `document_chunks` byte budget (default 64 MiB), and optionally reclaims freed
+  /// disk space via `incremental_vacuum` or a bounded `VACUUM`.
+  @discardableResult
+  func garbageCollectWorkspaces(
+    activeRootURLs: [URL]? = nil,
+    maxChunkTableBytes: Int64? = nil,
+    reclaimDiskSpace: Bool = true,
+    allowFullVacuum: Bool = true
+  ) async -> StorageGarbageCollectionReport {
+    guard !isRefusedAfterTermination("garbageCollectWorkspaces") else {
+      return StorageGarbageCollectionReport()
+    }
+    guard let pool = await ensureOpenInBackground(into: nil) else {
+      return StorageGarbageCollectionReport()
+    }
+    let protectedRoots = activeRootURLs ?? activeWorkspaceRootURLs
+    let byteBudget = maxChunkTableBytes ?? backfillBudget.maxChunkTableBytes
+    let conversionLimit = effectiveAutoVacuumConversionByteLimit
+    let dbURL = databaseURL
+    let latch = terminationLatch
+    return await Task.detached(priority: .utility) {
+      Self.collectGarbage(
+        in: pool,
+        databaseURL: dbURL,
+        activeRootURLs: protectedRoots,
+        maxChunkTableBytes: byteBudget,
+        reclaimDiskSpace: reclaimDiskSpace,
+        allowFullVacuum: allowFullVacuum,
+        autoVacuumByteLimit: conversionLimit,
+        latch: latch)
+    }.value
+  }
+
+  nonisolated static func canonicalWorkspacePath(_ rawPath: String) -> String {
+    guard !rawPath.isEmpty else { return "" }
+    return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+  }
+
+  nonisolated static func isTemporaryWorkspacePath(_ rawPath: String) -> Bool {
+    guard !rawPath.isEmpty else { return false }
+    let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+    let resolved = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+    let systemTempStd = FileManager.default.temporaryDirectory.standardizedFileURL.path
+    let systemTempResolved = FileManager.default.temporaryDirectory
+      .resolvingSymlinksInPath().standardizedFileURL.path
+    let prefixes = [
+      "/tmp",
+      "/private/tmp",
+      "/var/folders",
+      "/private/var/folders",
+      systemTempStd,
+      systemTempResolved,
+    ]
+    for candidate in [standardized, resolved] {
+      for prefix in prefixes where !prefix.isEmpty {
+        let trimmedPrefix = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
+        if candidate == trimmedPrefix || candidate.hasPrefix(trimmedPrefix + "/") {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  private nonisolated static func directoryExists(
+    atPath path: String, fileManager: FileManager = .default
+  ) -> Bool {
+    guard !path.isEmpty else { return false }
+    var isDirectory: ObjCBool = false
+    return fileManager.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+  }
+
+  private struct WorkspaceGCRow {
+    let workspaceID: String
+    let canonicalPath: String
+    let resolvedPath: String
+    let lastSeenAt: Int
+    let documentCount: Int
+  }
+
+  private nonisolated static func collectGarbage(
+    in pool: DatabasePool,
+    databaseURL: URL?,
+    activeRootURLs: [URL],
+    maxChunkTableBytes: Int64,
+    reclaimDiskSpace: Bool,
+    allowFullVacuum: Bool,
+    autoVacuumByteLimit: Int64,
+    latch: TerminationLatch
+  ) -> StorageGarbageCollectionReport {
+    var report = StorageGarbageCollectionReport()
+    let activeStandardizedPaths = Set(activeRootURLs.map { $0.standardizedFileURL.path })
+    let activeResolvedPaths = Set(
+      activeRootURLs.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
+
+    do {
+      try pool.write { db in
+        try abandonIfClosedForTermination(latch)
+
+        let legacyModels = DefaultMLXEmbeddingProvider.legacyPurgedModels
+        if !legacyModels.isEmpty {
+          let placeholders = Array(repeating: "?", count: legacyModels.count).joined(
+            separator: ", ")
+          let arguments = StatementArguments(legacyModels)
+          let legacyChunks =
+            try Int.fetchOne(
+              db,
+              sql: """
+                SELECT COUNT(*) FROM document_chunks
+                WHERE embedding_model IN (\(placeholders))
+                """,
+              arguments: arguments) ?? 0
+          let legacyStates =
+            try Int.fetchOne(
+              db,
+              sql: """
+                SELECT COUNT(*) FROM document_embedding_state
+                WHERE embedding_model IN (\(placeholders))
+                """,
+              arguments: arguments) ?? 0
+          if legacyChunks > 0 {
+            try db.execute(
+              sql: "DELETE FROM document_chunks WHERE embedding_model IN (\(placeholders))",
+              arguments: arguments)
+            report.purgedLegacyChunks = legacyChunks
+          }
+          if legacyStates > 0 {
+            try db.execute(
+              sql: """
+                DELETE FROM document_embedding_state
+                WHERE embedding_model IN (\(placeholders))
+                """,
+              arguments: arguments)
+            report.purgedLegacyStates = legacyStates
+          }
+        }
+
+        let orphanChunks =
+          try Int.fetchOne(
+            db,
+            sql: """
+              SELECT COUNT(*) FROM document_chunks
+              WHERE document_id NOT IN (SELECT id FROM documents)
+              """) ?? 0
+        if orphanChunks > 0 {
+          try db.execute(
+            sql: """
+              DELETE FROM document_chunks
+              WHERE document_id NOT IN (SELECT id FROM documents)
+              """)
+          report.removedOrphanChunks = orphanChunks
+        }
+        try db.execute(
+          sql: """
+            DELETE FROM document_embedding_state
+            WHERE document_id NOT IN (SELECT id FROM documents)
+            """)
+
+        let rows = try Row.fetchAll(
+          db,
+          sql: """
+            SELECT w.workspace_id, w.canonical_path, w.last_seen_at,
+                   COUNT(d.id) AS doc_count
+            FROM workspaces w
+            LEFT JOIN documents d ON d.workspace_id = w.workspace_id
+            WHERE w.workspace_id != ?
+            GROUP BY w.workspace_id
+            """,
+          arguments: [Self.adHocWorkspaceID])
+
+        var workspacesToRemove: [String] = []
+        var survivingByResolvedPath: [String: [WorkspaceGCRow]] = [:]
+
+        for row in rows {
+          let workspaceID: String = row["workspace_id"]
+          let canonicalPath: String = row["canonical_path"]
+          let lastSeenAt: Int = row["last_seen_at"]
+          let documentCount: Int = row["doc_count"]
+          let resolvedPath = canonicalWorkspacePath(canonicalPath)
+
+          if canonicalPath.isEmpty || resolvedPath.isEmpty {
+            workspacesToRemove.append(workspaceID)
+            report.removedMissingWorkspaces += 1
+            continue
+          }
+
+          let isActive =
+            activeResolvedPaths.contains(resolvedPath)
+            || activeStandardizedPaths.contains(canonicalPath)
+          if !isActive && !directoryExists(atPath: resolvedPath) {
+            workspacesToRemove.append(workspaceID)
+            report.removedMissingWorkspaces += 1
+            continue
+          }
+          if !isActive
+            && (isTemporaryWorkspacePath(canonicalPath) || isTemporaryWorkspacePath(resolvedPath))
+          {
+            workspacesToRemove.append(workspaceID)
+            report.removedTemporaryWorkspaces += 1
+            continue
+          }
+
+          survivingByResolvedPath[resolvedPath, default: []].append(
+            WorkspaceGCRow(
+              workspaceID: workspaceID,
+              canonicalPath: canonicalPath,
+              resolvedPath: resolvedPath,
+              lastSeenAt: lastSeenAt,
+              documentCount: documentCount
+            ))
+        }
+
+        var survivingActiveWorkspaceIDs = Set<String>([Self.adHocWorkspaceID])
+        for (resolvedPath, group) in survivingByResolvedPath {
+          let isActiveGroup = activeResolvedPaths.contains(resolvedPath)
+          let expectedResolvedID = WorkspaceIdentity.make(
+            rootURL: URL(fileURLWithPath: resolvedPath), bookmarkData: nil
+          ).workspaceID
+
+          let sorted = group.sorted { lhs, rhs in
+            let lhsActiveExact = activeStandardizedPaths.contains(lhs.canonicalPath)
+            let rhsActiveExact = activeStandardizedPaths.contains(rhs.canonicalPath)
+            if lhsActiveExact != rhsActiveExact { return lhsActiveExact }
+
+            let lhsCanonicalMatch =
+              lhs.canonicalPath == resolvedPath && lhs.workspaceID == expectedResolvedID
+            let rhsCanonicalMatch =
+              rhs.canonicalPath == resolvedPath && rhs.workspaceID == expectedResolvedID
+            if lhsCanonicalMatch != rhsCanonicalMatch { return lhsCanonicalMatch }
+
+            let lhsIDMatch = lhs.workspaceID == expectedResolvedID
+            let rhsIDMatch = rhs.workspaceID == expectedResolvedID
+            if lhsIDMatch != rhsIDMatch { return lhsIDMatch }
+
+            if lhs.lastSeenAt != rhs.lastSeenAt { return lhs.lastSeenAt > rhs.lastSeenAt }
+            if lhs.documentCount != rhs.documentCount {
+              return lhs.documentCount > rhs.documentCount
+            }
+            return lhs.workspaceID < rhs.workspaceID
+          }
+
+          if let winner = sorted.first, isActiveGroup {
+            survivingActiveWorkspaceIDs.insert(winner.workspaceID)
+          }
+          if sorted.count > 1 {
+            for duplicate in sorted.dropFirst() {
+              workspacesToRemove.append(duplicate.workspaceID)
+              report.removedDuplicateWorkspaces += 1
+            }
+          }
+        }
+
+        for workspaceID in workspacesToRemove {
+          try abandonIfClosedForTermination(latch)
+          try db.execute(
+            sql: "DELETE FROM documents WHERE workspace_id = ?", arguments: [workspaceID])
+          try db.execute(
+            sql: "DELETE FROM scan_sessions WHERE workspace_id = ?", arguments: [workspaceID])
+          try db.execute(
+            sql: "DELETE FROM workspace_stats WHERE workspace_id = ?", arguments: [workspaceID])
+          try db.execute(
+            sql: "DELETE FROM workspaces WHERE workspace_id = ?", arguments: [workspaceID])
+        }
+
+        let budgetReport = try SemanticChunkIndex.enforceStorageBudget(
+          maxBytes: maxChunkTableBytes,
+          activeWorkspaceIDs: survivingActiveWorkspaceIDs,
+          in: db)
+        report.evictedChunksForBudget = budgetReport.evictedChunkRows
+      }
+
+      if reclaimDiskSpace, !latch.isClosedForTermination {
+        let (mode, freelistPages, pageCount, pageSize) = try pool.read { db in
+          (
+            try Int.fetchOne(db, sql: "PRAGMA auto_vacuum") ?? 0,
+            try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0,
+            try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0,
+            try Int64.fetchOne(db, sql: "PRAGMA page_size") ?? 4096
+          )
+        }
+        if mode == 2, freelistPages >= freelistCompactionThresholdPages {
+          try pool.writeWithoutTransaction { db in
+            try reclaimFreePages(in: db, pageBudget: nil)
+            _ = try? truncateWalWithoutWaitingForReaders(db)
+          }
+          report.reclaimedFreePages = true
+        } else if allowFullVacuum, mode != 2, freelistPages >= freelistCompactionThresholdPages {
+          let totalPages = max(1, pageCount)
+          let freelistRatio = Double(freelistPages) / Double(totalPages)
+          let liveBytes =
+            Int64(max(0, totalPages - freelistPages)) * pageSize
+            + (databaseURL.map { walFileSize(for: $0) } ?? 0)
+          let freelistExceededThreshold =
+            freelistRatio >= 0.35 || Int64(freelistPages) * pageSize >= 32 * 1024 * 1024
+          if freelistExceededThreshold, liveBytes <= autoVacuumByteLimit {
+            try pool.writeWithoutTransaction { db in
+              try db.execute(sql: "VACUUM")
+              _ = try? truncateWalWithoutWaitingForReaders(db)
+            }
+            report.performedFullVacuum = true
+            report.reclaimedFreePages = true
+          }
+        }
+      }
+    } catch is IndexWriteAbandonedAfterTermination {
+      Self.logAbandonedWriteAfterTermination("garbageCollectWorkspaces")
+    } catch {
+      NSLog("Pensieve workspace garbage collection failed: %@", error.localizedDescription)
+    }
+
+    return report
   }
 
   func backlinksInBackground(
@@ -2447,6 +2912,14 @@ final class IndexDatabase {
         }
         malloc_zone_pressure_relief(nil, 0)
       }.value
+      activeWorkspaceRootURLs = roots
+      if automaticWorkspaceGCOnMaintenance, !didRunStartupGarbageCollection {
+        didRunStartupGarbageCollection = true
+        let protectedRoots = roots
+        scheduleIndexWrite(ordering: .independent) { [weak self] in
+          _ = await self?.garbageCollectWorkspaces(activeRootURLs: protectedRoots)
+        }
+      }
       startSemanticBackfill(documents: documents, pool: pool)
       return true
     } catch is IndexWriteAbandonedAfterTermination {
@@ -3625,8 +4098,44 @@ final class IndexDatabase {
 
   private nonisolated static func makeFTSQuery(from query: String) -> String {
     searchTerms(in: query)
-      .map { "\($0)*" }
+      .map { term in
+        let variants = polishLVariants(of: term)
+        if variants.count == 1 {
+          return "\(variants[0])*"
+        }
+        return "(" + variants.map { "\($0)*" }.joined(separator: " OR ") + ")"
+      }
       .joined(separator: " AND ")
+  }
+
+  /// SQLite FTS5 `unicode61` folds diacritics (`ą, ć, ę, ń, ó, ś, ź, ż`) via NFD decomposition,
+  /// but Polish `ł`/`Ł` (U+0142/U+0141) does not decompose in NFD. Expanding up to 2 `l`/`ł`
+  /// positions (at most 4 variants) lets ASCII queries like `"lodz"` or `"zazolc"` match
+  /// `"łódź"` and `"zażółć"` in sub-millisecond FTS5 lookups without rebuilding the FTS schema.
+  nonisolated static func polishLVariants(of text: String) -> [String] {
+    let chars = Array(text)
+    let positions = chars.indices.filter { chars[$0] == "l" || chars[$0] == "ł" }
+    guard !positions.isEmpty else { return [text] }
+    var variants: [String] = [text]
+    if positions.count <= 2 {
+      let maskCount = 1 << positions.count
+      for mask in 0..<maskCount {
+        var copy = chars
+        for (bit, pos) in positions.enumerated() {
+          copy[pos] = ((mask >> bit) & 1) == 0 ? "l" : "ł"
+        }
+        let candidate = String(copy)
+        if !variants.contains(candidate) {
+          variants.append(candidate)
+        }
+      }
+    } else {
+      let allL = String(chars.map { $0 == "ł" ? "l" : $0 })
+      if !variants.contains(allL) { variants.append(allL) }
+      let allPolL = String(chars.map { $0 == "l" ? "ł" : $0 })
+      if !variants.contains(allPolL) { variants.append(allPolL) }
+    }
+    return variants
   }
 
   private nonisolated static func searchTerms(in text: String) -> [String] {
@@ -3642,10 +4151,12 @@ final class IndexDatabase {
     text
       .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
       .lowercased()
+      .replacingOccurrences(of: "ł", with: "l")
   }
 
   private nonisolated static func containsAll(_ terms: [String], in text: String) -> Bool {
-    !terms.isEmpty && terms.allSatisfy { text.contains($0) }
+    !terms.isEmpty
+      && terms.allSatisfy { text.contains($0.replacingOccurrences(of: "ł", with: "l")) }
   }
 
   private nonisolated static func snippet(
@@ -3656,7 +4167,12 @@ final class IndexDatabase {
     let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
     let matchRange =
       body.range(of: query, options: options)
-      ?? terms.compactMap { body.range(of: $0, options: options) }.first
+      ?? polishLVariants(of: query.lowercased())
+      .compactMap { body.range(of: $0, options: options) }
+      .first
+      ?? terms.flatMap { polishLVariants(of: $0) }
+      .compactMap { body.range(of: $0, options: options) }
+      .first
 
     guard let matchRange else { return nil }
 
