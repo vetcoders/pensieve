@@ -6,11 +6,14 @@ import Synchronization
 final class WorkspaceToolHost: AskToolHosting, Sendable {
   private static let defaultSearchLimit = 5
   private static let searchLimitRange = 1...20
+  private static let defaultListLimit = 100
+  private static let listLimitRange = 1...500
   private static let maximumReadCharacters = 8000
 
   private let search: @Sendable (String, Int) async throws -> String
   private let containsPath: @Sendable (String) -> Bool
   private let readFile: @Sendable (String) throws -> String
+  private let listFiles: (@Sendable () -> [String])?
   private let active = Mutex(true)
   private let selectedDocument = Mutex<(path: String, host: DocumentToolHost)?>(nil)
   private let openDocument:
@@ -24,13 +27,38 @@ final class WorkspaceToolHost: AskToolHosting, Sendable {
     openDocument: (
       @Sendable (String, @escaping @Sendable () -> Bool) async throws -> DocumentToolHost
     )? =
-      nil
+      nil,
+    listFiles: (@Sendable () -> [String])? = nil
   ) {
     self.search = search
     self.containsPath = containsPath
     self.readFile = readFile
     self.openDocument = openDocument
+    self.listFiles = listFiles
     selectedDocument.withLock { $0 = initialDocument }
+  }
+
+  var activeDocumentPath: String? {
+    selectedDocument.withLock { $0?.path }
+  }
+
+  var allowedFilePaths: [String] {
+    if let listFiles {
+      return listFiles()
+    }
+    if let path = selectedDocument.withLock({ $0?.path }) {
+      return [path]
+    }
+    return []
+  }
+
+  var allowedFileCount: Int {
+    allowedFilePaths.count
+  }
+
+  @MainActor
+  func activeDocumentMetadata() -> AskDocumentMetadata? {
+    selectedDocument.withLock { $0?.host }?.currentMetadata()
   }
 
   func isActive() -> Bool { active.withLock { $0 } }
@@ -79,6 +107,34 @@ final class WorkspaceToolHost: AskToolHosting, Sendable {
         throw failure("Open a workspace document with document_open first.")
       }
       return try await host.execute(name: name, argumentsJson: arguments)
+    case "workspace_list":
+      let request = try decoder.decode(List.self, from: data)
+      let offset = request.offset ?? 0
+      let limit = request.limit ?? Self.defaultListLimit
+      guard offset >= 0, Self.listLimitRange.contains(limit) else {
+        throw failure("List offset or limit is out of bounds.")
+      }
+      var paths = allowedFilePaths
+      if let rawPrefix = request.prefix?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !rawPrefix.isEmpty
+      {
+        let needle = rawPrefix.lowercased()
+        paths = paths.filter { $0.lowercased().contains(needle) }
+      }
+      let total = paths.count
+      guard offset <= total else {
+        throw failure("List offset or limit is out of bounds.")
+      }
+      let page = Array(paths.dropFirst(offset).prefix(limit))
+      let end = offset + page.count
+      return try json([
+        "files": page,
+        "offset": offset,
+        "count": page.count,
+        "total_files": total,
+        "next_offset": end < total ? end as Any : NSNull(),
+        "active_document": activeDocumentPath as Any? ?? NSNull(),
+      ])
     case "workspace_search":
       let request = try decoder.decode(Search.self, from: data)
       let query = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -133,7 +189,8 @@ final class WorkspaceToolHost: AskToolHosting, Sendable {
 
   private func json(_ value: [String: Any]) throws -> String {
     String(
-      decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
+      decoding: try JSONSerialization.data(
+        withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]),
       as: UTF8.self)
   }
 
@@ -142,6 +199,11 @@ final class WorkspaceToolHost: AskToolHosting, Sendable {
     let limit: Int?
   }
 
+  private struct List: Decodable {
+    let offset: Int?
+    let limit: Int?
+    let prefix: String?
+  }
   private struct Open: Decodable { let path: String }
   private struct Read: Decodable {
     let path: String

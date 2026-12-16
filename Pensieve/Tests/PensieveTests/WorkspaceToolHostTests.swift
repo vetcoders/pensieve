@@ -164,4 +164,40 @@ final class WorkspaceToolHostTests: XCTestCase {
       XCTAssertEqual(error as? AskAgentError, .failure(msg: "Unknown document tool."))
     }
   }
+
+  func testWorkspaceListPaginatesFiltersAndReportsActiveDocument() async throws {
+    let document = AskDocumentFixture.host(text: "live")
+    let allPaths = [
+      "/ws/alpha.md",
+      "/ws/docs/guide.md",
+      "/ws/docs/notes.md",
+      "/ws/zeta.md",
+    ]
+    let toolHost = WorkspaceToolHost(
+      search: { _, _ in "{}" },
+      containsPath: { allPaths.contains($0) },
+      readFile: { _ in "" },
+      initialDocument: ("/ws/docs/guide.md", document),
+      listFiles: { allPaths })
+
+    let page1 = try await invoke(toolHost, "workspace_list", ["offset": 0, "limit": 2])
+    XCTAssertEqual(page1["files"] as? [String], ["/ws/alpha.md", "/ws/docs/guide.md"])
+    XCTAssertEqual(page1["total_files"] as? Int, 4)
+    XCTAssertEqual(page1["next_offset"] as? Int, 2)
+    XCTAssertEqual(page1["active_document"] as? String, "/ws/docs/guide.md")
+
+    let page2 = try await invoke(toolHost, "workspace_list", ["offset": 2, "limit": 2])
+    XCTAssertEqual(page2["files"] as? [String], ["/ws/docs/notes.md", "/ws/zeta.md"])
+    XCTAssertTrue(page2["next_offset"] is NSNull)
+
+    let filtered = try await invoke(toolHost, "workspace_list", ["prefix": "docs/"])
+    XCTAssertEqual(filtered["files"] as? [String], ["/ws/docs/guide.md", "/ws/docs/notes.md"])
+    XCTAssertEqual(filtered["total_files"] as? Int, 2)
+
+    await assertAsyncThrows(
+      try await toolHost.execute(name: "workspace_list", argumentsJson: #"{"offset":0,"limit":0}"#)
+    ) { error in
+      XCTAssertEqual(agentMessage(error), "List offset or limit is out of bounds.")
+    }
+  }
 }

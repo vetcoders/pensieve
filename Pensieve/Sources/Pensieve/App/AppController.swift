@@ -1703,6 +1703,16 @@ final class AppController: ObservableObject {
       },
       replace: { [weak self] expected, replacement in
         self?.applyAgentDocumentEdit(id: id, expected: expected, replacement: replacement) ?? false
+      },
+      metadata: { [weak self] in
+        guard let self, self.appState.documentHasEditableBuffer,
+          self.appState.documentSession.askThreadID == id
+        else { return nil }
+        let selectionLength = self.appState.selectionUTF16Length
+        return AskDocumentMetadata(
+          title: self.appState.documentTitle,
+          hasActiveSelection: selectionLength > 0,
+          selectionUTF16Length: selectionLength)
       })
   }
 
