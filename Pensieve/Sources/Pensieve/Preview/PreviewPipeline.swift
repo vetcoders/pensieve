@@ -292,6 +292,15 @@ final class PreviewPipeline {
     latestSubmitted = nil
   }
 
+  /// Seeds the pipeline's dedupe state when adopting an already-loaded
+  /// `PreviewWebView` session across a `.split` ↔ `.preview` switch. Prevents
+  /// a redundant synchronous re-parse + `innerHTML` swap when the current
+  /// request matches what the live WebView is already displaying.
+  func seedAppliedState(request: PreviewRenderRequest, document: PreviewDocument) {
+    lastApplied = request
+    lastDocument = document
+  }
+
   /// Small initial requests render immediately. Other requests parse off-main
   /// after the debounce, and only the latest submitted request may publish.
   func submit(_ request: PreviewRenderRequest, initial: Bool) {
