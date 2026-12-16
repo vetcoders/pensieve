@@ -37,27 +37,28 @@ Pensieve resolves and downloads models inside XPC. x9bus passes a resolved model
 its worker. Pensieve also uses a single resident model rather than independent audio and text
 Metal streams.
 
-## Semantic Search (Apple NaturalLanguage on ANE)
+## Workspace Search (Pure SQLite FTS5 + BM25)
 
-Workspace search and `workspace_search` do **not** run automatic background MLX embeddings through
-`PensieveMLXService.xpc`. Keeping `PensieveMLXService.xpc` free of background `BAAI/bge-small-en-v1.5`
-embedding jobs preserves its single GPU residency slot for Whisper dictation, Kokoro synthesis, and
-explicit on-device Ask.
+Workspace search (sidebar) and Ask's `workspace_search` tool share one pure-SQLite FTS5 + BM25
+engine owned by `IndexDatabase` and `SearchQueryEngine`. Pensieve does **not** run automatic
+background MLX embeddings (`BAAI/bge-small-en-v1.5`) or Apple `NaturalLanguage` vector scans, so
+`PensieveMLXService.xpc` stays dedicated to Whisper dictation, Kokoro synthesis, and explicit
+on-device Ask with zero background CPU/ANE/GPU churn and zero vector chunk bloat.
 
-Instead, Pensieve uses a two-stage search pipeline:
-
-1. **Instant GRDB FTS5 (`document_fts`) + wikilink backlinks** — always executes in milliseconds
-   with Unicode diacritic folding and Polish `ł`/`l` expansion.
-2. **Multilingual Apple `NaturalLanguage` (`AppleNLEmbeddingProvider`) on ANE** — uses
-   `NLContextualEmbedding` for `.latin` (Polish, English, and 18 other Latin-script languages in
-   one 512-dimensional vector space) with Int8 scalar-quantized vector caching (`PNQ8`, ~4x smaller
-   than Float32) under a hard 64 MiB `document_chunks` budget, oldest-inactive-workspace pruning,
-   workspace GC, and bounded on-demand reranking of top lexical candidates when cache is cold.
-   When contextual assets are not yet available locally, the provider falls back gracefully to
-   `NLEmbedding.sentenceEmbedding(for: .english)` or pure FTS5 without blocking on asset downloads.
-
-`DefaultMLXEmbeddingProvider` remains only as an explicit, opt-in adapter for manual callers and
-tests; migration `b2_v5_purge_legacy_mlx_embeddings` purges legacy `BAAI/bge-small-en-v1.5` rows.
+- **Canonical folded FTS5 index (`document_fts`)** — contentless (`content=''`,
+  `contentless_delete=1`, no duplicated body storage) with `unicode61 remove_diacritics 2`,
+  SQL-level stroke folding (`ł/Ł -> l`, `ø/Ø -> o`, `đ/Đ -> d`), and fence-aware extracted
+  Markdown `headings`, weighted in `bm25(document_fts, 10.0, 4.0, 5.0, 1.0)` (`title`, `path`,
+  `headings`, `body`).
+- **Two-stage lexical ranking** — Stage 1 runs strict folded `AND` prefix queries for exact symbol
+  and keyword precision; Stage 2 strips Polish/English stopwords, applies conservative Polish and
+  English inflectional suffix stemming, and relaxes multi-concept queries with `minimumShouldMatch`
+  and distinct-concept coverage scoring.
+- **Upgrade hygiene** — migrations `b2_v5_purge_legacy_mlx_embeddings` and
+  `b2_v6_canonical_folded_bm25_fts` purge legacy vector chunks and `document_embedding_state`, and
+  `IndexDatabase.garbageCollectWorkspaces` deduplicates canonical workspace paths, prunes
+  missing/temporary workspaces, and reclaims freed space via `incremental_vacuum` or bounded
+  `VACUUM`.
 
 ## Dictation Tafla
 

@@ -14,19 +14,13 @@ final class IndexDatabase {
     var removedMissingWorkspaces: Int = 0
     var removedTemporaryWorkspaces: Int = 0
     var removedDuplicateWorkspaces: Int = 0
-    var evictedChunksForBudget: Int = 0
     var reclaimedFreePages: Bool = false
     var performedFullVacuum: Bool = false
   }
 
+  private nonisolated static let legacyPurgedEmbeddingModels: [String] = ["BAAI/bge-small-en-v1.5"]
+
   private var databasePool: DatabasePool?
-  private var semanticBackfillTask: Task<Void, Never>?
-  private var semanticBackfillTaskToken: UUID?
-  private var lastSemanticBackfillCompletedAt: Date?
-  private let semanticBackfillCooldown: TimeInterval
-  private let backfillBudget: SemanticChunkIndex.BackfillBudget
-  private let thermalEnvironment: SemanticChunkIndex.ThermalEnvironment
-  private let defaultEmbeddingProviderFactory: @Sendable () -> (any DocumentEmbeddingProviding)?
   private let automaticWorkspaceGCOnMaintenance: Bool
   private var didRunStartupGarbageCollection = false
   private var activeWorkspaceRootURLs: [URL] = []
@@ -253,31 +247,14 @@ final class IndexDatabase {
     searchIndexBatchSize: Int = 32,
     didInsertSearchIndexBatch: (@Sendable (Int) -> Void)? = nil,
     didOpenBacklinkRead: (@Sendable () -> Void)? = nil,
-    backfillBudget: SemanticChunkIndex.BackfillBudget = .default,
-    thermalEnvironment: SemanticChunkIndex.ThermalEnvironment = .system,
-    semanticBackfillCooldown: TimeInterval = 30,
-    defaultEmbeddingProvider: (@Sendable () -> (any DocumentEmbeddingProviding)?)? = nil,
     automaticWorkspaceGCOnMaintenance: Bool? = nil
   ) {
     self.configuredDatabaseURL = databaseURL
     self.searchIndexBatchSize = max(1, searchIndexBatchSize)
     self.didInsertSearchIndexBatch = didInsertSearchIndexBatch
     self.didOpenBacklinkRead = didOpenBacklinkRead
-    self.backfillBudget = backfillBudget
-    self.thermalEnvironment = thermalEnvironment
-    self.semanticBackfillCooldown = max(0, semanticBackfillCooldown)
-    self.defaultEmbeddingProviderFactory =
-      defaultEmbeddingProvider ?? { Self.defaultSemanticEmbeddingProvider() }
     self.automaticWorkspaceGCOnMaintenance =
       automaticWorkspaceGCOnMaintenance ?? !AppSupportLocation.isRunningTests()
-  }
-
-  /// Default semantic embedding engine for Pensieve: native multilingual Apple NL on ANE.
-  /// Never returns `DefaultMLXEmbeddingProvider` so background indexing cannot touch MLX XPC.
-  nonisolated static func defaultSemanticEmbeddingProvider(allowInTests: Bool = false)
-    -> (any DocumentEmbeddingProviding)?
-  {
-    AppleNLEmbeddingProvider.ifAvailable(allowInTests: allowInTests)
   }
 
   // MARK: - Termination latch
@@ -324,9 +301,6 @@ final class IndexDatabase {
     // Set in the same one-way step, so "the funnel is closed" and "an accepted write must stop
     // building" can never disagree. See `terminationLatch`.
     terminationLatch.close()
-    semanticBackfillTask?.cancel()
-    semanticBackfillTask = nil
-    semanticBackfillTaskToken = nil
     pendingIndexBatchTruncationRetry?.cancel()
     pendingIndexBatchTruncationRetry = nil
     // Past the latch nothing is owed: `scheduleIndexBatchMaintenance()` refuses anyway, so a
@@ -607,7 +581,7 @@ final class IndexDatabase {
           """)
     }
     migrator.registerMigration("b2_v5_purge_legacy_mlx_embeddings") { db in
-      let legacyModels = DefaultMLXEmbeddingProvider.legacyPurgedModels
+      let legacyModels = Self.legacyPurgedEmbeddingModels
       if !legacyModels.isEmpty {
         let placeholders = Array(repeating: "?", count: legacyModels.count).joined(separator: ", ")
         let arguments = StatementArguments(legacyModels)
@@ -627,6 +601,105 @@ final class IndexDatabase {
         sql: """
           CREATE INDEX IF NOT EXISTS idx_document_chunks_updated
           ON document_chunks(updated_at)
+          """)
+    }
+    migrator.registerMigration("b2_v6_canonical_folded_bm25_fts") { db in
+      // 1. Purge all vector embeddings (legacy MLX BGE and Apple NL) and embedding state.
+      // Preserves `document_chunks` scaffolding rows with NULL embeddings and `documents_bd_chunks`.
+      try db.execute(
+        sql: """
+          DELETE FROM document_chunks
+          WHERE embedding IS NOT NULL OR embedding_model IS NOT NULL
+          """)
+      try db.execute(sql: "DELETE FROM document_embedding_state")
+      try db.execute(sql: "DROP TRIGGER IF EXISTS documents_au_invalidate_embeddings")
+
+      // 2. Retire the old triggers and `columnsize=0` external-content FTS table before altering
+      // `documents` so the headings backfill below never fires stale FTS update triggers.
+      try db.execute(sql: "DROP TRIGGER IF EXISTS documents_ai")
+      try db.execute(sql: "DROP TRIGGER IF EXISTS documents_ad")
+      try db.execute(sql: "DROP TRIGGER IF EXISTS documents_au")
+      try db.execute(sql: "DROP TABLE IF EXISTS document_fts")
+
+      // 3. Store extracted Markdown headings (ignoring code fences/frontmatter) for weighted BM25.
+      try db.execute(sql: "ALTER TABLE documents ADD COLUMN headings TEXT NOT NULL DEFAULT ''")
+      var lastID: Int64 = 0
+      while true {
+        let rows = try Row.fetchAll(
+          db,
+          sql: "SELECT id, body FROM documents WHERE id > ? ORDER BY id LIMIT 500",
+          arguments: [lastID])
+        guard !rows.isEmpty else { break }
+        for row in rows {
+          let id: Int64 = row["id"]
+          let body: String = row["body"]
+          lastID = id
+          let headings = SearchQueryEngine.extractMarkdownHeadings(from: body)
+          if !headings.isEmpty {
+            try db.execute(
+              sql: "UPDATE documents SET headings = ? WHERE id = ?",
+              arguments: [headings, id])
+          }
+        }
+      }
+
+      // 4. Create contentless FTS5 (`content=''`, `contentless_delete=1`, `columnsize=1`) with
+      // `unicode61 remove_diacritics 2` and SQL stroke folding (`ł/Ł -> l`, `ø/Ø -> o`, `đ/Đ -> d`).
+      // Keeps zero duplicated body (`_content` does not exist) while `_docsize` makes BM25 O(1).
+      try db.execute(
+        sql: """
+          CREATE VIRTUAL TABLE document_fts USING fts5(
+              title,
+              path,
+              headings,
+              body,
+              content='',
+              contentless_delete=1,
+              tokenize='unicode61 remove_diacritics 2'
+          )
+          """)
+      let foldTitleNew = SearchQueryEngine.sqlStrokeFoldExpression("new.title")
+      let foldPathNew = SearchQueryEngine.sqlStrokeFoldExpression("new.path")
+      let foldHeadingsNew = SearchQueryEngine.sqlStrokeFoldExpression("new.headings")
+      let foldBodyNew = SearchQueryEngine.sqlStrokeFoldExpression("new.body")
+      try db.execute(
+        sql: """
+          CREATE TRIGGER documents_ai AFTER INSERT ON documents BEGIN
+              INSERT INTO document_fts(rowid, title, path, headings, body)
+              VALUES (new.id, \(foldTitleNew), \(foldPathNew), \(foldHeadingsNew), \(foldBodyNew));
+          END
+          """)
+      try db.execute(
+        sql: """
+          CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN
+              DELETE FROM document_fts WHERE rowid = old.id;
+          END
+          """)
+      try db.execute(
+        sql: """
+          CREATE TRIGGER documents_au
+          AFTER UPDATE OF title, path, headings, body ON documents
+          WHEN old.title IS NOT new.title
+            OR old.path IS NOT new.path
+            OR old.headings IS NOT new.headings
+            OR old.body IS NOT new.body
+          BEGIN
+              DELETE FROM document_fts WHERE rowid = old.id;
+              INSERT INTO document_fts(rowid, title, path, headings, body)
+              VALUES (new.id, \(foldTitleNew), \(foldPathNew), \(foldHeadingsNew), \(foldBodyNew));
+          END
+          """)
+
+      // 5. Populate the canonical-folded BM25 inverted index from every existing document row.
+      let foldTitle = SearchQueryEngine.sqlStrokeFoldExpression("title")
+      let foldPath = SearchQueryEngine.sqlStrokeFoldExpression("path")
+      let foldHeadings = SearchQueryEngine.sqlStrokeFoldExpression("headings")
+      let foldBody = SearchQueryEngine.sqlStrokeFoldExpression("body")
+      try db.execute(
+        sql: """
+          INSERT INTO document_fts(rowid, title, path, headings, body)
+          SELECT id, \(foldTitle), \(foldPath), \(foldHeadings), \(foldBody)
+          FROM documents
           """)
     }
     return migrator
@@ -1051,7 +1124,6 @@ final class IndexDatabase {
         // on it through `drainPendingIndexWrites()`, which tracks it, rather than through
         // `waitForPendingReindex()`, which no longer does.
         await self.scheduleIndexBatchMaintenance()
-        await self.startSemanticBackfill(documents: documents, pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         Self.logAbandonedWriteAfterTermination("reindexInBackground")
@@ -1379,7 +1451,6 @@ final class IndexDatabase {
         // inside `performMaintenanceInBackground` keeps this to a no-op until the log actually grows.
         // Armed rather than awaited — see `scheduleIndexBatchMaintenance()`.
         await self.scheduleIndexBatchMaintenance()
-        await self.startSemanticBackfill(documents: documents, pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         Self.logAbandonedWriteAfterTermination("updateSearchIndexInBackground")
@@ -1672,15 +1743,11 @@ final class IndexDatabase {
     // (a full rewrite of the logical database), and `didAttemptAutoVacuumConversion` is NOT set on
     // the downgraded path — so a close that gave way to a reopen defers the conversion to the next
     // real close rather than retiring it.
-    if reason == .workspaceClose {
-      cancelSemanticBackfill()
-    }
     let attemptConversion = reason == .workspaceClose && !didAttemptAutoVacuumConversion
     if attemptConversion { didAttemptAutoVacuumConversion = true }
     let conversionByteLimit = effectiveAutoVacuumConversionByteLimit
     let runWorkspaceGC = reason == .workspaceClose && automaticWorkspaceGCOnMaintenance
     let protectedRoots = activeWorkspaceRootURLs
-    let chunkBudgetBytes = backfillBudget.maxChunkTableBytes
     let latch = terminationLatch
     if let gate = maintenanceGateOverride { await gate(reason) }
 
@@ -1725,7 +1792,6 @@ final class IndexDatabase {
           in: pool,
           databaseURL: databaseURL,
           activeRootURLs: protectedRoots,
-          maxChunkTableBytes: chunkBudgetBytes,
           reclaimDiskSpace: false,
           allowFullVacuum: false,
           autoVacuumByteLimit: conversionByteLimit,
@@ -2184,7 +2250,6 @@ final class IndexDatabase {
         // takes. The WAL-size throttle keeps a small save free: it stats one file and returns.
         // Armed rather than awaited — see `scheduleIndexBatchMaintenance()`.
         await self.scheduleIndexBatchMaintenance()
-        await self.startSemanticBackfill(documents: [document], pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         // R17 routing: an abandonment is a decision the quit made, not an error the user can act on,
@@ -2229,185 +2294,14 @@ final class IndexDatabase {
     }
   }
 
-  /// Embed the current indexed body. A concurrent save or deletion supersedes this work.
-  func indexDocumentEmbeddings(
-    workspaceID: String, relativePath: String, markdown: String,
-    provider: any DocumentEmbeddingProviding
-  ) async throws {
-    guard let pool = await ensureOpenInBackground(into: nil) else { return }
-    let latch = terminationLatch
-    try await SemanticChunkIndex.update(
-      workspaceID: workspaceID, path: relativePath, markdown: markdown,
-      provider: provider, pool: pool,
-      checkWrite: { try Self.abandonIfClosedForTermination(latch) })
-  }
-
-  func semanticSearch(
-    queryVector: [Float], documents: [DocumentRef], limit: Int = 20,
-    minimumSimilarity: Float = 0.25
-  ) throws -> [WorkspaceSearchResult] {
-    guard !documents.isEmpty, let query = SemanticChunkIndex.Vector(queryVector),
-      let pool = ensureOpen(into: nil)
-    else { return [] }
-    return try Self.rankSemanticMatches(
-      queryVector: query, documents: documents, limit: limit,
-      minimumSimilarity: minimumSimilarity, model: nil, pool: pool)
-  }
-
-  func hybridSearchInBackground(
-    query: String, documents: [DocumentRef], limit: Int = 20,
-    embeddingProvider: (any DocumentEmbeddingProviding)? = nil
-  ) async -> [WorkspaceSearchResult] {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, !documents.isEmpty, limit > 0 else { return [] }
-
-    let lexicalFetchLimit = max(limit * 2, limit)
-    async let lexical = searchInBackground(
-      query: trimmed, documents: documents, limit: lexicalFetchLimit)
-    guard let provider = embeddingProvider,
-      let vector = try? await provider.embed(trimmed), !Task.isCancelled,
-      let queryVector = SemanticChunkIndex.Vector(vector),
-      let pool = await ensureOpenInBackground(into: nil)
-    else { return Array((await lexical).prefix(limit)) }
-
-    let model = provider.model
-    let minimumSimilarity = provider.recommendedMinimumSimilarity
-    let cachedSemantic = try? await Task.detached(priority: .userInitiated) {
-      try Self.rankSemanticMatches(
-        queryVector: queryVector, documents: documents, limit: limit,
-        minimumSimilarity: minimumSimilarity, model: model, pool: pool)
-    }.value
-    startSemanticBackfill(
-      documents: documents, provider: provider, pool: pool, respectCooldown: false)
-    let lexicalHits = await lexical
-    if let cachedSemantic, !cachedSemantic.isEmpty {
-      return SemanticChunkIndex.fuse(
-        lexical: lexicalHits, semantic: cachedSemantic, limit: limit)
-    }
-    if provider.supportsOnDemandRerank, lexicalHits.count > 1, !Task.isCancelled {
-      let reranked = await SemanticChunkIndex.rerankLexicalCandidates(
-        query: queryVector,
-        lexical: lexicalHits,
-        provider: provider,
-        minimumSimilarity: minimumSimilarity,
-        maxCandidates: 8,
-        pool: pool)
-      if !reranked.isEmpty {
-        return SemanticChunkIndex.fuse(lexical: lexicalHits, semantic: reranked, limit: limit)
-      }
-    }
-    return Array(lexicalHits.prefix(limit))
-  }
-
-  private nonisolated static func rankSemanticMatches(
-    queryVector: SemanticChunkIndex.Vector, documents: [DocumentRef], limit: Int,
-    minimumSimilarity: Float, model: String?, pool: DatabasePool
-  ) throws -> [WorkspaceSearchResult] {
-    try SemanticChunkIndex.search(
-      query: queryVector, documents: documents, limit: limit, minimumSimilarity: minimumSimilarity,
-      model: model, scope: semanticScope(for: documents), pool: pool)
-  }
-
-  private nonisolated static func semanticScope(for documents: [DocumentRef])
-    -> (predicate: String, arguments: StatementArguments)
-  {
-    let scope = searchScope(for: documents)
-    return scopePredicate(rootScopes: Array(scope.rootScopes), includeAdHoc: scope.includeAdHoc)
-  }
-
-  /// Writes prime the index, and Ask backfills remaining FTS-only documents inside the active
-  /// workspace only. Never wires `DefaultMLXEmbeddingProvider` automatically; defaults to Apple
-  /// `NaturalLanguage` on ANE, enforces the active workspace size limit and 64 MiB chunk budget,
-  /// and skips missing/closed directories.
-  private func startSemanticBackfill(
-    documents: [DocumentRef],
-    provider: (any DocumentEmbeddingProviding)? = nil,
-    pool: DatabasePool,
-    respectCooldown: Bool = true
-  ) {
-    guard !documents.isEmpty,
-      semanticBackfillTask == nil,
-      !terminationLatch.isClosedForTermination,
-      let resolvedProvider = provider ?? defaultEmbeddingProviderFactory()
-    else { return }
-    let liveDocuments = Self.filterLiveDocumentsForBackfill(documents)
-    guard !liveDocuments.isEmpty,
-      liveDocuments.count <= max(1, backfillBudget.maxWorkspaceDocuments)
-    else { return }
-    if respectCooldown {
-      if thermalEnvironment.thermalState().rawValue >= ProcessInfo.ThermalState.serious.rawValue {
-        return
-      }
-      if let lastCompleted = lastSemanticBackfillCompletedAt,
-        Date().timeIntervalSince(lastCompleted) < semanticBackfillCooldown
-      {
-        return
-      }
-    }
-    let latch = terminationLatch
-    let budget = backfillBudget
-    let thermal = thermalEnvironment
-    let token = UUID()
-    semanticBackfillTaskToken = token
-    semanticBackfillTask = Task.detached(priority: .utility) { [weak self] in
-      _ = try? await SemanticChunkIndex.backfill(
-        documents: liveDocuments, provider: resolvedProvider,
-        scope: Self.semanticScope(for: liveDocuments),
-        pool: pool,
-        budget: budget,
-        thermalEnvironment: thermal,
-        checkWrite: { try Self.abandonIfClosedForTermination(latch) })
-      await self?.finishSemanticBackfill(token: token)
-    }
-  }
-
-  func cancelSemanticBackfill() {
-    semanticBackfillTask?.cancel()
-    semanticBackfillTask = nil
-    semanticBackfillTaskToken = nil
-  }
-
-  private func finishSemanticBackfill(token: UUID) {
-    guard semanticBackfillTaskToken == token else { return }
-    lastSemanticBackfillCompletedAt = Date()
-    semanticBackfillTask = nil
-    semanticBackfillTaskToken = nil
-    scheduleIndexBatchMaintenance()
-  }
-
-  func waitForPendingSemanticBackfill() async {
-    await semanticBackfillTask?.value
-  }
-
-  private nonisolated static func filterLiveDocumentsForBackfill(_ documents: [DocumentRef])
-    -> [DocumentRef]
-  {
-    var existingRoots: [String: Bool] = [:]
-    let fileManager = FileManager.default
-    return documents.filter { document in
-      if !document.isAdHoc, let rootURL = document.rootURL {
-        let path = rootURL.standardizedFileURL.path
-        if let cached = existingRoots[path] {
-          return cached
-        }
-        let exists = Self.directoryExists(atPath: path, fileManager: fileManager)
-        existingRoots[path] = exists
-        return exists
-      }
-      return fileManager.fileExists(atPath: document.url.standardizedFileURL.path)
-    }
-  }
-
   // MARK: - Workspace garbage collection & legacy embedding cleanup
 
-  /// Purges incompatible legacy MLX embeddings (`BAAI/bge-small-en-v1.5`), removes missing,
-  /// out-of-scope temporary (`/tmp`, `/var/folders`), and duplicate canonical-path workspaces,
-  /// enforces the `document_chunks` byte budget (default 64 MiB), and optionally reclaims freed
-  /// disk space via `incremental_vacuum` or a bounded `VACUUM`.
+  /// Purges any residual legacy vector embeddings, removes missing, out-of-scope temporary
+  /// (`/tmp`, `/var/folders`), and duplicate canonical-path workspaces, and optionally reclaims
+  /// freed disk space via `incremental_vacuum` or a bounded `VACUUM`.
   @discardableResult
   func garbageCollectWorkspaces(
     activeRootURLs: [URL]? = nil,
-    maxChunkTableBytes: Int64? = nil,
     reclaimDiskSpace: Bool = true,
     allowFullVacuum: Bool = true
   ) async -> StorageGarbageCollectionReport {
@@ -2418,7 +2312,6 @@ final class IndexDatabase {
       return StorageGarbageCollectionReport()
     }
     let protectedRoots = activeRootURLs ?? activeWorkspaceRootURLs
-    let byteBudget = maxChunkTableBytes ?? backfillBudget.maxChunkTableBytes
     let conversionLimit = effectiveAutoVacuumConversionByteLimit
     let dbURL = databaseURL
     let latch = terminationLatch
@@ -2427,7 +2320,6 @@ final class IndexDatabase {
         in: pool,
         databaseURL: dbURL,
         activeRootURLs: protectedRoots,
-        maxChunkTableBytes: byteBudget,
         reclaimDiskSpace: reclaimDiskSpace,
         allowFullVacuum: allowFullVacuum,
         autoVacuumByteLimit: conversionLimit,
@@ -2486,7 +2378,6 @@ final class IndexDatabase {
     in pool: DatabasePool,
     databaseURL: URL?,
     activeRootURLs: [URL],
-    maxChunkTableBytes: Int64,
     reclaimDiskSpace: Bool,
     allowFullVacuum: Bool,
     autoVacuumByteLimit: Int64,
@@ -2501,42 +2392,26 @@ final class IndexDatabase {
       try pool.write { db in
         try abandonIfClosedForTermination(latch)
 
-        let legacyModels = DefaultMLXEmbeddingProvider.legacyPurgedModels
-        if !legacyModels.isEmpty {
-          let placeholders = Array(repeating: "?", count: legacyModels.count).joined(
-            separator: ", ")
-          let arguments = StatementArguments(legacyModels)
-          let legacyChunks =
-            try Int.fetchOne(
-              db,
-              sql: """
-                SELECT COUNT(*) FROM document_chunks
-                WHERE embedding_model IN (\(placeholders))
-                """,
-              arguments: arguments) ?? 0
-          let legacyStates =
-            try Int.fetchOne(
-              db,
-              sql: """
-                SELECT COUNT(*) FROM document_embedding_state
-                WHERE embedding_model IN (\(placeholders))
-                """,
-              arguments: arguments) ?? 0
-          if legacyChunks > 0 {
-            try db.execute(
-              sql: "DELETE FROM document_chunks WHERE embedding_model IN (\(placeholders))",
-              arguments: arguments)
-            report.purgedLegacyChunks = legacyChunks
-          }
-          if legacyStates > 0 {
-            try db.execute(
-              sql: """
-                DELETE FROM document_embedding_state
-                WHERE embedding_model IN (\(placeholders))
-                """,
-              arguments: arguments)
-            report.purgedLegacyStates = legacyStates
-          }
+        let legacyChunks =
+          try Int.fetchOne(
+            db,
+            sql: """
+              SELECT COUNT(*) FROM document_chunks
+              WHERE embedding IS NOT NULL OR embedding_model IS NOT NULL
+              """) ?? 0
+        let legacyStates =
+          try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM document_embedding_state") ?? 0
+        if legacyChunks > 0 {
+          try db.execute(
+            sql: """
+              DELETE FROM document_chunks
+              WHERE embedding IS NOT NULL OR embedding_model IS NOT NULL
+              """)
+          report.purgedLegacyChunks = legacyChunks
+        }
+        if legacyStates > 0 {
+          try db.execute(sql: "DELETE FROM document_embedding_state")
+          report.purgedLegacyStates = legacyStates
         }
 
         let orphanChunks =
@@ -2614,9 +2489,7 @@ final class IndexDatabase {
             ))
         }
 
-        var survivingActiveWorkspaceIDs = Set<String>([Self.adHocWorkspaceID])
         for (resolvedPath, group) in survivingByResolvedPath {
-          let isActiveGroup = activeResolvedPaths.contains(resolvedPath)
           let expectedResolvedID = WorkspaceIdentity.make(
             rootURL: URL(fileURLWithPath: resolvedPath), bookmarkData: nil
           ).workspaceID
@@ -2643,9 +2516,6 @@ final class IndexDatabase {
             return lhs.workspaceID < rhs.workspaceID
           }
 
-          if let winner = sorted.first, isActiveGroup {
-            survivingActiveWorkspaceIDs.insert(winner.workspaceID)
-          }
           if sorted.count > 1 {
             for duplicate in sorted.dropFirst() {
               workspacesToRemove.append(duplicate.workspaceID)
@@ -2665,12 +2535,6 @@ final class IndexDatabase {
           try db.execute(
             sql: "DELETE FROM workspaces WHERE workspace_id = ?", arguments: [workspaceID])
         }
-
-        let budgetReport = try SemanticChunkIndex.enforceStorageBudget(
-          maxBytes: maxChunkTableBytes,
-          activeWorkspaceIDs: survivingActiveWorkspaceIDs,
-          in: db)
-        report.evictedChunksForBudget = budgetReport.evictedChunkRows
       }
 
       if reclaimDiskSpace, !latch.isClosedForTermination {
@@ -2920,7 +2784,6 @@ final class IndexDatabase {
           _ = await self?.garbageCollectWorkspaces(activeRootURLs: protectedRoots)
         }
       }
-      startSemanticBackfill(documents: documents, pool: pool)
       return true
     } catch is IndexWriteAbandonedAfterTermination {
       Self.logAbandonedWriteAfterTermination("upsertWorkspace")
@@ -3580,13 +3443,15 @@ final class IndexDatabase {
     throws
   {
     guard let body = record.inlineBody ?? record.resolvedBody() else { return }
+    let headings = SearchQueryEngine.extractMarkdownHeadings(from: body)
     try db.execute(
       sql: """
         INSERT INTO documents
-            (workspace_id, path, title, body, mtime, size, is_ad_hoc, indexed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (workspace_id, path, title, headings, body, mtime, size, is_ad_hoc, indexed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(workspace_id, path) DO UPDATE SET
             title = excluded.title,
+            headings = excluded.headings,
             body = excluded.body,
             mtime = excluded.mtime,
             size = excluded.size,
@@ -3597,6 +3462,7 @@ final class IndexDatabase {
         record.workspaceID,
         record.path,
         record.title,
+        headings,
         body,
         record.mtime,
         record.size,
@@ -3652,13 +3518,15 @@ final class IndexDatabase {
         guard let body = record.resolvedBody() else { return false }
         let changed = try !existingDocumentMatches(record, withBody: body, in: db)
         guard changed else { return false }
+        let headings = SearchQueryEngine.extractMarkdownHeadings(from: body)
         try db.execute(
           sql: """
             INSERT INTO documents
-                (workspace_id, path, title, body, mtime, size, is_ad_hoc, indexed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (workspace_id, path, title, headings, body, mtime, size, is_ad_hoc, indexed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(workspace_id, path) DO UPDATE SET
                 title = excluded.title,
+                headings = excluded.headings,
                 body = excluded.body,
                 mtime = excluded.mtime,
                 size = excluded.size,
@@ -3669,6 +3537,7 @@ final class IndexDatabase {
             workspaceID,
             record.path,
             record.title,
+            headings,
             body,
             record.mtime,
             record.size,
@@ -3716,15 +3585,7 @@ final class IndexDatabase {
   }
 
   private nonisolated static func title(fromMarkdown body: String, fallback: String) -> String {
-    for line in body.split(whereSeparator: \.isNewline) {
-      let trimmed = line.trimmingCharacters(in: .whitespaces)
-      guard trimmed.hasPrefix("# ") else { continue }
-      let title = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
-      if !title.isEmpty {
-        return title
-      }
-    }
-    return fallback
+    SearchQueryEngine.extractTitle(fromMarkdown: body, fallback: fallback)
   }
 
   private nonisolated static func performSearch(
@@ -3733,6 +3594,7 @@ final class IndexDatabase {
     limit: Int,
     pool: DatabasePool
   ) throws -> [WorkspaceSearchResult] {
+    guard limit > 0 else { return [] }
     let documentsByPath = Dictionary(
       documents.map { ($0.url.standardizedFileURL.path, $0) },
       uniquingKeysWith: { first, _ in first }
@@ -3753,27 +3615,74 @@ final class IndexDatabase {
     let includeAdHoc = scope.includeAdHoc
     guard !rootScopes.isEmpty || includeAdHoc else { return [] }
 
+    let plan = SearchQueryEngine.makeQueryPlan(for: query)
     let records = try fetchRecords(
-      matching: query, rootScopes: Array(rootScopes), includeAdHoc: includeAdHoc,
-      limit: max(limit * 3, limit), pool: pool)
-    let results = records.compactMap { record -> WorkspaceSearchResult? in
-      guard let document = documentsByPath[record.path] else { return nil }
-      return makeResult(record: record, document: document, query: query)
+      plan: plan, rootScopes: Array(rootScopes), includeAdHoc: includeAdHoc,
+      limit: limit, pool: pool)
+
+    struct RankedCandidate {
+      let record: SearchDocumentRecord
+      let document: DocumentRef
+      let scored: SearchQueryEngine.ScoredMatch
+      let updatedAt: Date
     }
+
+    var ranked: [RankedCandidate] = []
+    ranked.reserveCapacity(records.count)
+    for record in records {
+      guard let document = documentsByPath[record.path] else { continue }
+      let input = SearchQueryEngine.CandidateInput(
+        title: record.title,
+        displayPath: record.displayPath,
+        headings: record.headings,
+        body: record.body,
+        bm25Score: record.bm25Score,
+        stage: record.stage
+      )
+      guard let scored = SearchQueryEngine.scoreCandidate(input, plan: plan) else { continue }
+      ranked.append(
+        RankedCandidate(
+          record: record,
+          document: document,
+          scored: scored,
+          updatedAt: Date(timeIntervalSince1970: record.updatedAt)
+        ))
+    }
+
     // Reopened/bookmarked roots can have more than one indexed workspace
     // identity. List identity is the live URL: keep its best-ranked hit once,
     // before applying the user-visible limit, without deleting index records.
+    // Snippets are computed lazily ONLY for the winning top `limit` rows.
+    ranked.sort { lhs, rhs in
+      if lhs.scored.score != rhs.scored.score { return lhs.scored.score > rhs.scored.score }
+      if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+      return lhs.record.displayPath.localizedStandardCompare(rhs.record.displayPath)
+        == .orderedAscending
+    }
+
     var seenDocumentIDs = Set<DocumentRef.ID>()
-    return Array(
-      results
-        .sorted { lhs, rhs in
-          if lhs.score != rhs.score { return lhs.score < rhs.score }
-          if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-          return lhs.displayPath.localizedStandardCompare(rhs.displayPath) == .orderedAscending
-        }
-        .filter { seenDocumentIDs.insert($0.id).inserted }
-        .prefix(limit)
-    )
+    var results: [WorkspaceSearchResult] = []
+    results.reserveCapacity(min(limit, ranked.count))
+    for item in ranked {
+      guard seenDocumentIDs.insert(item.document.id).inserted else { continue }
+      let snippet =
+        item.scored.bodyMatched
+        ? SearchQueryEngine.makeSnippet(in: item.record.body, plan: plan)
+        : nil
+      results.append(
+        WorkspaceSearchResult(
+          document: item.document,
+          displayPath: item.record.displayPath,
+          snippet: snippet,
+          matchKind: item.scored.matchKind,
+          score: item.scored.score,
+          updatedAt: item.updatedAt
+        ))
+      if results.count == limit {
+        break
+      }
+    }
+    return results
   }
 
   private nonisolated static func performBacklinkSearch(
@@ -3832,95 +3741,153 @@ final class IndexDatabase {
     )
   }
 
-  /// Fetches matching rows from the EXTERNAL-CONTENT `document_fts` joined back to
-  /// `documents` (+ `workspaces` for the full-path reconstruction), scoped in SQL
-  /// to workspaces whose `canonical_path` is one of `rootScopes`, plus the
-  /// reserved `__adhoc__` workspace when `includeAdHoc`. The reconstructed full
-  /// path (`canonical_path || '/' || path` for workspace docs, or `path` verbatim
-  /// for ad-hoc) is returned as `path` — the same search join key the prior
-  /// contentful table exposed. Body/title come from `documents`; `display_path`
-  /// is the relative path (workspace) or last path component (ad-hoc);
-  /// `updated_at <- documents.mtime`, `is_ad_hoc <- documents.is_ad_hoc`. Ordered
-  /// by bm25 relevance so the `LIMIT` keeps the most relevant hits (the caller
-  /// re-scores/re-sorts).
-  ///
-  /// Falls back to a LIKE scan over `documents` (same scope) when the FTS MATCH
-  /// query is empty or errors — mirrors the prior fallback path.
+  /// Column weights for `bm25(document_fts, title, path, headings, body)`.
+  private nonisolated static let ftsBM25WeightsSQL = "10.0, 4.0, 5.0, 1.0"
+
+  /// Two-stage FTS5 + BM25 candidate fetch over the canonical-folded `document_fts` index:
+  /// - Stage 1 (`.strictAnd`): exact folded prefix AND for 100% precision on symbols & keywords.
+  /// - Stage 2a (`.stemmedAnd`): stopword-stripped Polish/English stemmed AND when Stage 1 yields
+  ///   too few hits.
+  /// - Stage 2b (`.relaxedOr`): multi-concept OR ordered by weighted BM25 (gated downstream by
+  ///   `minimumShouldMatch`) for natural-language questions and partial-overlap queries.
+  /// - Stage 3 (`.substringFallback`): SQLite LIKE scan only when FTS yields zero rows (infix
+  ///   partial-filename lookup such as `"liczek"` inside `"pliczek.md"`).
   private nonisolated static func fetchRecords(
-    matching query: String,
+    plan: SearchQueryEngine.QueryPlan,
     rootScopes: [String],
     includeAdHoc: Bool,
     limit: Int,
     pool: DatabasePool
   ) throws -> [SearchDocumentRecord] {
-    // For workspace docs `display_path` is the workspace-relative `d.path` (==
-    // DocumentRef.displayPath); for ad-hoc rows (canonical_path '') the relative
-    // notion is the last path component (DocumentRef.displayPath for ad-hoc), so
-    // strip the directory prefix from the full path stored in `d.path`.
-    let selectClause = """
-      SELECT
-          CASE WHEN w.canonical_path = '' THEN d.path
-               ELSE w.canonical_path || '/' || d.path END AS path,
-          d.title AS title,
-          CASE WHEN w.canonical_path = ''
-               THEN replace(d.path, rtrim(d.path, replace(d.path, '/', '')), '')
-               ELSE d.path END AS display_path,
-          d.body AS body,
-          d.is_ad_hoc AS is_ad_hoc,
-          d.mtime AS updated_at
+    let baseSelectColumns = """
+      CASE WHEN w.canonical_path = '' THEN d.path
+           ELSE w.canonical_path || '/' || d.path END AS path,
+      d.title AS title,
+      CASE WHEN w.canonical_path = ''
+           THEN replace(d.path, rtrim(d.path, replace(d.path, '/', '')), '')
+           ELSE d.path END AS display_path,
+      d.headings AS headings,
+      d.body AS body,
+      d.is_ad_hoc AS is_ad_hoc,
+      d.mtime AS updated_at
       """
 
     let scope = scopePredicate(rootScopes: rootScopes, includeAdHoc: includeAdHoc)
     let scopePredicate = scope.predicate
     let scopeArgs = scope.arguments
 
-    let ftsQuery = makeFTSQuery(from: query)
-    if !ftsQuery.isEmpty {
-      var matchArgs: StatementArguments = [ftsQuery]
-      matchArgs += scopeArgs
-      matchArgs += [limit]
-      if let records = try? pool.read({ db in
-        try SearchDocumentRecord.fetchAll(
-          db,
-          sql: """
-            \(selectClause)
-            FROM document_fts
-            JOIN documents d ON d.id = document_fts.rowid
-            JOIN workspaces w ON w.workspace_id = d.workspace_id
-            WHERE document_fts MATCH ?
-              AND \(scopePredicate)
-            ORDER BY bm25(document_fts)
-            LIMIT ?
-            """,
-          arguments: matchArgs
-        )
-      }), !records.isEmpty {
-        // FTS hit set wins (ranked by bm25). When MATCH yields ZERO rows — e.g. an
-        // infix query like "liczek" against the token "pliczek", which FTS5's
-        // token-prefix matching can't satisfy — fall through to the substring LIKE
-        // scan below so partial-name search still finds the file.
-        return records
-      }
-    }
+    let strictFetchLimit = max(limit * 3, 30)
+    let relaxedFetchLimit = min(max(limit * 4, 24), 120)
+    let sufficientStrictHits = min(limit, 5)
 
-    let pattern = "%\(query.lowercased())%"
-    var likeArgs = scopeArgs
-    likeArgs += [pattern, pattern, pattern, limit]
     return try pool.read { db in
-      try SearchDocumentRecord.fetchAll(
+      func runFTSStage(
+        matchExpression: String,
+        stage: SearchQueryEngine.MatchStage,
+        fetchLimit: Int
+      ) -> [SearchDocumentRecord] {
+        guard !matchExpression.isEmpty else { return [] }
+        var matchArgs: StatementArguments = [matchExpression]
+        matchArgs += scopeArgs
+        matchArgs += [fetchLimit]
+        guard
+          let rows = try? Row.fetchAll(
+            db,
+            sql: """
+              SELECT
+                  \(baseSelectColumns),
+                  bm25(document_fts, \(ftsBM25WeightsSQL)) AS bm25_score
+              FROM document_fts
+              JOIN documents d ON d.id = document_fts.rowid
+              JOIN workspaces w ON w.workspace_id = d.workspace_id
+              WHERE document_fts MATCH ?
+                AND \(scopePredicate)
+              ORDER BY bm25_score
+              LIMIT ?
+              """,
+            arguments: matchArgs
+          )
+        else { return [] }
+        return rows.map { SearchDocumentRecord(row: $0, stage: stage) }
+      }
+
+      var combined: [SearchDocumentRecord] = []
+      var seenPaths = Set<String>()
+
+      func appendUnique(_ batch: [SearchDocumentRecord]) {
+        for record in batch where seenPaths.insert(record.path).inserted {
+          combined.append(record)
+        }
+      }
+
+      // Stage 1: Strict folded AND.
+      if !plan.strictFTSQuery.isEmpty {
+        appendUnique(
+          runFTSStage(
+            matchExpression: plan.strictFTSQuery,
+            stage: .strictAnd,
+            fetchLimit: strictFetchLimit
+          ))
+      }
+
+      // Stage 2a: Stemmed strict AND (stopwords removed, all content concepts still required).
+      if combined.count < sufficientStrictHits, let stemmedAnd = plan.stemmedAndFTSQuery {
+        appendUnique(
+          runFTSStage(
+            matchExpression: stemmedAnd,
+            stage: .stemmedAnd,
+            fetchLimit: strictFetchLimit
+          ))
+      }
+
+      // Stage 2b: Smart relaxed BM25 OR (only when strict & stemmed AND both yielded zero hits).
+      if combined.isEmpty, let relaxedOr = plan.relaxedOrFTSQuery {
+        appendUnique(
+          runFTSStage(
+            matchExpression: relaxedOr,
+            stage: .relaxedOr,
+            fetchLimit: relaxedFetchLimit
+          ))
+      }
+
+      if !combined.isEmpty {
+        return combined
+      }
+
+      // Stage 3: Infix substring fallback when FTS5 token-prefix matching yields zero rows.
+      let rawPattern = "%\(plan.rawQuery.lowercased())%"
+      let foldedPattern = "%\(SearchQueryEngine.fold(plan.rawQuery))%"
+      let foldTitleSQL = SearchQueryEngine.sqlStrokeFoldExpression("lower(d.title)")
+      let foldPathSQL = SearchQueryEngine.sqlStrokeFoldExpression("lower(d.path)")
+      let foldBodySQL = SearchQueryEngine.sqlStrokeFoldExpression("lower(d.body)")
+      var likeArgs = scopeArgs
+      likeArgs += [
+        rawPattern, rawPattern, rawPattern,
+        foldedPattern, foldedPattern, foldedPattern,
+        strictFetchLimit,
+      ]
+      let likeRows = try Row.fetchAll(
         db,
         sql: """
-          \(selectClause)
+          SELECT
+              \(baseSelectColumns),
+              0.0 AS bm25_score
           FROM documents d
           JOIN workspaces w ON w.workspace_id = d.workspace_id
           WHERE \(scopePredicate)
-            AND (lower(d.title) LIKE ?
+            AND (
+              lower(d.title) LIKE ?
               OR lower(d.path) LIKE ?
-              OR lower(d.body) LIKE ?)
+              OR lower(d.body) LIKE ?
+              OR \(foldTitleSQL) LIKE ?
+              OR \(foldPathSQL) LIKE ?
+              OR \(foldBodySQL) LIKE ?
+            )
           LIMIT ?
           """,
         arguments: likeArgs
       )
+      return likeRows.map { SearchDocumentRecord(row: $0, stage: .substringFallback) }
     }
   }
 
@@ -4040,155 +4007,6 @@ final class IndexDatabase {
       return String(text.prefix(177)) + "..."
     }
     return nil
-  }
-
-  private nonisolated static func makeResult(
-    record: SearchDocumentRecord,
-    document: DocumentRef,
-    query: String
-  ) -> WorkspaceSearchResult {
-    let normalizedQuery = normalize(query)
-    let title = normalize(record.title)
-    let path = normalize(record.displayPath)
-    let body = normalize(record.body)
-    let terms = searchTerms(in: query)
-
-    let titleContainsPhrase = !normalizedQuery.isEmpty && title.contains(normalizedQuery)
-    let pathContainsPhrase = !normalizedQuery.isEmpty && path.contains(normalizedQuery)
-    let bodyContainsPhrase = !normalizedQuery.isEmpty && body.contains(normalizedQuery)
-    let titleContainsTerms = containsAll(terms, in: title)
-    let pathContainsTerms = containsAll(terms, in: path)
-    let bodyContainsTerms = containsAll(terms, in: body)
-
-    let matchKind: WorkspaceSearchResult.MatchKind
-    let score: Int
-    if titleContainsPhrase {
-      matchKind = .title
-      score = 0
-    } else if pathContainsPhrase {
-      matchKind = .path
-      score = 1
-    } else if titleContainsTerms {
-      matchKind = .title
-      score = 2
-    } else if pathContainsTerms {
-      matchKind = .path
-      score = 3
-    } else if bodyContainsPhrase {
-      matchKind = .body
-      score = 4
-    } else if bodyContainsTerms {
-      matchKind = .body
-      score = 5
-    } else {
-      matchKind = .body
-      score = 6
-    }
-
-    return WorkspaceSearchResult(
-      document: document,
-      displayPath: record.displayPath,
-      snippet: (bodyContainsPhrase || bodyContainsTerms)
-        ? snippet(in: record.body, query: query, terms: terms) : nil,
-      matchKind: matchKind,
-      score: score,
-      updatedAt: Date(timeIntervalSince1970: record.updatedAt)
-    )
-  }
-
-  private nonisolated static func makeFTSQuery(from query: String) -> String {
-    searchTerms(in: query)
-      .map { term in
-        let variants = polishLVariants(of: term)
-        if variants.count == 1 {
-          return "\(variants[0])*"
-        }
-        return "(" + variants.map { "\($0)*" }.joined(separator: " OR ") + ")"
-      }
-      .joined(separator: " AND ")
-  }
-
-  /// SQLite FTS5 `unicode61` folds diacritics (`ą, ć, ę, ń, ó, ś, ź, ż`) via NFD decomposition,
-  /// but Polish `ł`/`Ł` (U+0142/U+0141) does not decompose in NFD. Expanding up to 2 `l`/`ł`
-  /// positions (at most 4 variants) lets ASCII queries like `"lodz"` or `"zazolc"` match
-  /// `"łódź"` and `"zażółć"` in sub-millisecond FTS5 lookups without rebuilding the FTS schema.
-  nonisolated static func polishLVariants(of text: String) -> [String] {
-    let chars = Array(text)
-    let positions = chars.indices.filter { chars[$0] == "l" || chars[$0] == "ł" }
-    guard !positions.isEmpty else { return [text] }
-    var variants: [String] = [text]
-    if positions.count <= 2 {
-      let maskCount = 1 << positions.count
-      for mask in 0..<maskCount {
-        var copy = chars
-        for (bit, pos) in positions.enumerated() {
-          copy[pos] = ((mask >> bit) & 1) == 0 ? "l" : "ł"
-        }
-        let candidate = String(copy)
-        if !variants.contains(candidate) {
-          variants.append(candidate)
-        }
-      }
-    } else {
-      let allL = String(chars.map { $0 == "ł" ? "l" : $0 })
-      if !variants.contains(allL) { variants.append(allL) }
-      let allPolL = String(chars.map { $0 == "l" ? "ł" : $0 })
-      if !variants.contains(allPolL) { variants.append(allPolL) }
-    }
-    return variants
-  }
-
-  private nonisolated static func searchTerms(in text: String) -> [String] {
-    text
-      .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-      .lowercased()
-      .split { !$0.isLetter && !$0.isNumber }
-      .map(String.init)
-      .filter { !$0.isEmpty }
-  }
-
-  private nonisolated static func normalize(_ text: String) -> String {
-    text
-      .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-      .lowercased()
-      .replacingOccurrences(of: "ł", with: "l")
-  }
-
-  private nonisolated static func containsAll(_ terms: [String], in text: String) -> Bool {
-    !terms.isEmpty
-      && terms.allSatisfy { text.contains($0.replacingOccurrences(of: "ł", with: "l")) }
-  }
-
-  private nonisolated static func snippet(
-    in body: String,
-    query: String,
-    terms: [String]
-  ) -> String? {
-    let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-    let matchRange =
-      body.range(of: query, options: options)
-      ?? polishLVariants(of: query.lowercased())
-      .compactMap { body.range(of: $0, options: options) }
-      .first
-      ?? terms.flatMap { polishLVariants(of: $0) }
-      .compactMap { body.range(of: $0, options: options) }
-      .first
-
-    guard let matchRange else { return nil }
-
-    let start =
-      body.index(matchRange.lowerBound, offsetBy: -70, limitedBy: body.startIndex)
-      ?? body.startIndex
-    let end =
-      body.index(matchRange.upperBound, offsetBy: 90, limitedBy: body.endIndex) ?? body.endIndex
-    let collapsed = body[start..<end]
-      .replacingOccurrences(of: "\n", with: " ")
-      .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-
-    let prefix = start > body.startIndex ? "..." : ""
-    let suffix = end < body.endIndex ? "..." : ""
-    return "\(prefix)\(collapsed)\(suffix)"
   }
 
   private func report(_ error: Error, appState: AppState?, action: String) {
@@ -4315,21 +4133,27 @@ final class IndexDatabase {
 /// projection: `path` is the RECONSTRUCTED full standardized path (the search
 /// join key), `display_path`/`title`/`body` come from `documents`, `is_ad_hoc`
 /// from `documents.is_ad_hoc`, `updated_at` from `documents.mtime`.
-private struct SearchDocumentRecord: FetchableRecord, Sendable {
+private struct SearchDocumentRecord: Sendable {
   var path: String
   var title: String
   var displayPath: String
+  var headings: String
   var body: String
   var isAdHoc: Bool
   var updatedAt: TimeInterval
+  var bm25Score: Double
+  var stage: SearchQueryEngine.MatchStage
 
-  init(row: Row) throws {
+  init(row: Row, stage: SearchQueryEngine.MatchStage) {
     path = row["path"]
     title = row["title"]
     displayPath = row["display_path"]
+    headings = row["headings"] ?? ""
     body = row["body"]
     isAdHoc = (row["is_ad_hoc"] as Int) != 0
     updatedAt = row["updated_at"]
+    bm25Score = row["bm25_score"] ?? 0.0
+    self.stage = stage
   }
 }
 
