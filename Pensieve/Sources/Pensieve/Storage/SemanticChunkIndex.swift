@@ -2,16 +2,90 @@ import Accelerate
 import CryptoKit
 import Foundation
 import GRDB
+import PensieveMLXContract
+import Synchronization
 
 enum SemanticChunkIndex {
+  struct BackfillBudget: Sendable, Equatable {
+    var maxDocumentsPerPass: Int
+    var maxChunksPerPass: Int
+    var maxDocumentBytes: Int
+    var maxChunksPerDocument: Int
+    var maxQueueFetchCount: Int
+    var batchDocumentSize: Int
+    var interBatchDelay: Duration
+    var interChunkDelay: Duration
+    var thermalPauseDuration: Duration
+    var maxThermalRetries: Int
+    var lowPowerDelayMultiplier: Int
+
+    static let `default` = BackfillBudget(
+      maxDocumentsPerPass: 24,
+      maxChunksPerPass: 128,
+      maxDocumentBytes: 256 * 1024,
+      maxChunksPerDocument: 64,
+      maxQueueFetchCount: 200,
+      batchDocumentSize: 4,
+      interBatchDelay: .milliseconds(250),
+      interChunkDelay: .milliseconds(25),
+      thermalPauseDuration: .seconds(5),
+      maxThermalRetries: 1,
+      lowPowerDelayMultiplier: 4
+    )
+  }
+
+  struct ThermalEnvironment: Sendable {
+    var thermalState: @Sendable () -> ProcessInfo.ThermalState
+    var isLowPowerModeEnabled: @Sendable () -> Bool
+
+    static let system = ThermalEnvironment(
+      thermalState: { ProcessInfo.processInfo.thermalState },
+      isLowPowerModeEnabled: { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    )
+  }
+
+  struct BackfillReport: Sendable, Equatable {
+    var processedDocuments: Int = 0
+    var embeddedChunks: Int = 0
+    var skippedOversized: Int = 0
+    var skippedEmpty: Int = 0
+    var skippedUnchanged: Int = 0
+    var failedDocuments: Int = 0
+    var stoppedForThermalState: Bool = false
+    var stoppedForBudget: Bool = false
+    var stoppedForConcurrency: Bool = false
+  }
+
+  /// Process-wide single-flight guard keyed by `DatabasePool` identity so overlapping
+  /// backfill calls can never run two parallel MLX XPC embedding streams against one DB.
+  private static let activeBackfillPools = Mutex<Set<ObjectIdentifier>>([])
+
+  private enum EmbeddingStatus {
+    static let indexed = "indexed"
+    static let skippedOversized = "skipped_oversized"
+    static let skippedEmpty = "skipped_empty"
+    static let failed = "failed"
+  }
+
+  private enum UpdateOutcome: Equatable {
+    case indexed(embeddedChunks: Int)
+    case skippedUnchanged
+    case skippedEmpty
+    case skippedOversized
+  }
+
   struct Chunk: Sendable {
     let text: String
     let hash: String
 
     init(text: String) {
       self.text = text
-      hash = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+      self.hash = SemanticChunkIndex.sha256Hex(text)
     }
+  }
+
+  static func sha256Hex(_ text: String) -> String {
+    SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
   }
 
   /// Prefer headings and paragraphs, using word boundaries inside long paragraphs.
@@ -132,13 +206,58 @@ enum SemanticChunkIndex {
     provider: any DocumentEmbeddingProviding, pool: DatabasePool,
     checkWrite: @escaping @Sendable () throws -> Void
   ) async throws {
+    _ = try await updateDocument(
+      workspaceID: workspaceID,
+      path: path,
+      markdown: markdown,
+      provider: provider,
+      pool: pool,
+      budget: .default,
+      interChunkDelay: .zero,
+      remainingChunkBudget: nil,
+      checkWrite: checkWrite
+    )
+  }
+
+  private static func updateDocument(
+    workspaceID: String,
+    path: String,
+    markdown: String,
+    provider: any DocumentEmbeddingProviding,
+    pool: DatabasePool,
+    budget: BackfillBudget,
+    interChunkDelay: Duration,
+    remainingChunkBudget: Int?,
+    checkWrite: @escaping @Sendable () throws -> Void
+  ) async throws -> UpdateOutcome {
     let model = provider.model
-    let snapshot = try await pool.read { db -> (Int64, [Int: ExistingChunk])? in
+    let contentHash = sha256Hex(markdown)
+    let snapshot = try await pool.read {
+      db -> (id: Int64, mtime: Int, existing: [Int: ExistingChunk], stateMatched: Bool)? in
       guard
-        let id = try Int64.fetchOne(
-          db, sql: "SELECT id FROM documents WHERE workspace_id = ? AND path = ? AND body = ?",
+        let docRow = try Row.fetchOne(
+          db,
+          sql:
+            "SELECT id, mtime FROM documents WHERE workspace_id = ? AND path = ? AND body = ?",
           arguments: [workspaceID, path, markdown])
       else { return nil }
+      let id: Int64 = docRow["id"]
+      let mtime: Int = docRow["mtime"]
+      let stateRow = try Row.fetchOne(
+        db,
+        sql: """
+          SELECT embedding_model, content_hash, status FROM document_embedding_state
+          WHERE document_id = ?
+          """,
+        arguments: [id])
+      let stateMatched =
+        stateRow.map { row in
+          let storedModel: String = row["embedding_model"]
+          let storedHash: String? = row["content_hash"]
+          let storedStatus: String = row["status"]
+          return storedModel == model && storedHash == contentHash
+            && storedStatus == EmbeddingStatus.indexed
+        } ?? false
       let rows = try Row.fetchCursor(
         db,
         sql: """
@@ -151,12 +270,73 @@ enum SemanticChunkIndex {
         existing[row["chunk_index"]] = ExistingChunk(
           hash: row["chunk_hash"], embedding: row["embedding"])
       }
-      return (id, existing)
+      return (id, mtime, existing, stateMatched)
     }
-    guard let (id, existing) = snapshot else { return }
+    guard let (id, docMtime, existing, stateMatched) = snapshot else { return .skippedUnchanged }
+
+    if markdown.utf8.count > budget.maxDocumentBytes {
+      try await recordDocumentState(
+        documentID: id,
+        workspaceID: workspaceID,
+        path: path,
+        markdown: markdown,
+        model: model,
+        contentHash: "oversized:\(markdown.utf8.count)",
+        documentMtime: docMtime,
+        status: EmbeddingStatus.skippedOversized,
+        clearChunks: true,
+        pool: pool,
+        checkWrite: checkWrite
+      )
+      return .skippedOversized
+    }
 
     let chunks = chunks(in: markdown)
+    if chunks.isEmpty {
+      try await recordDocumentState(
+        documentID: id,
+        workspaceID: workspaceID,
+        path: path,
+        markdown: markdown,
+        model: model,
+        contentHash: contentHash,
+        documentMtime: docMtime,
+        status: EmbeddingStatus.skippedEmpty,
+        clearChunks: true,
+        pool: pool,
+        checkWrite: checkWrite
+      )
+      return .skippedEmpty
+    }
+
+    if chunks.count > budget.maxChunksPerDocument {
+      try await recordDocumentState(
+        documentID: id,
+        workspaceID: workspaceID,
+        path: path,
+        markdown: markdown,
+        model: model,
+        contentHash: "chunks:\(chunks.count)",
+        documentMtime: docMtime,
+        status: EmbeddingStatus.skippedOversized,
+        clearChunks: true,
+        pool: pool,
+        checkWrite: checkWrite
+      )
+      return .skippedOversized
+    }
+
+    if stateMatched && existing.count == chunks.count
+      && chunks.enumerated().allSatisfy({ idx, chunk in
+        existing[idx]?.hash == chunk.hash && existing[idx]?.embedding != nil
+      })
+    {
+      return .skippedUnchanged
+    }
+
     var rows: [(index: Int, chunk: Chunk, embedding: Data)] = []
+    var embeddedCount = 0
+    var hitChunkBudget = false
     for (index, chunk) in chunks.enumerated() {
       try Task.checkCancellation()
       try checkWrite()
@@ -166,12 +346,26 @@ enum SemanticChunkIndex {
         rows.append((index, chunk, embedding))
         continue
       }
+      if let remainingChunkBudget, embeddedCount >= remainingChunkBudget {
+        hitChunkBudget = true
+        break
+      }
+      if embeddedCount > 0, interChunkDelay > .zero {
+        try await Task.sleep(for: interChunkDelay)
+        try Task.checkCancellation()
+        try checkWrite()
+      }
       let vector = try await provider.embed(chunk.text)
       guard Vector(vector) != nil else { throw Failure.invalidEmbedding }
       rows.append((index, chunk, encode(vector)))
+      embeddedCount += 1
+    }
+    if hitChunkBudget && rows.isEmpty {
+      return .indexed(embeddedChunks: 0)
     }
     try Task.checkCancellation()
     let prepared = rows
+    let didHitChunkBudget = hitChunkBudget
     let now = Int(Date().timeIntervalSince1970)
     try await pool.write { db in
       try checkWrite()
@@ -197,31 +391,175 @@ enum SemanticChunkIndex {
             """,
           arguments: [id, row.index, row.chunk.text, row.chunk.hash, row.embedding, model, now])
       }
-      try db.execute(
-        sql: "DELETE FROM document_chunks WHERE document_id = ? AND chunk_index >= ?",
-        arguments: [id, chunks.count])
-      try db.execute(
-        sql: """
-          INSERT INTO document_embedding_state (document_id, embedding_model)
-          VALUES (?, ?)
-          ON CONFLICT(document_id) DO UPDATE SET embedding_model = excluded.embedding_model
-          WHERE embedding_model != excluded.embedding_model
-          """,
-        arguments: [id, model])
+      if !didHitChunkBudget {
+        try db.execute(
+          sql: "DELETE FROM document_chunks WHERE document_id = ? AND chunk_index >= ?",
+          arguments: [id, chunks.count])
+        try Self.upsertEmbeddingState(
+          documentID: id,
+          model: model,
+          contentHash: contentHash,
+          documentMtime: docMtime,
+          status: EmbeddingStatus.indexed,
+          in: db
+        )
+      }
     }
+    return .indexed(embeddedChunks: embeddedCount)
+  }
+
+  private static func recordDocumentState(
+    documentID: Int64,
+    workspaceID: String? = nil,
+    path: String? = nil,
+    markdown: String? = nil,
+    model: String,
+    contentHash: String,
+    documentMtime: Int,
+    status: String,
+    clearChunks: Bool,
+    pool: DatabasePool,
+    checkWrite: @escaping @Sendable () throws -> Void
+  ) async throws {
+    try await pool.write { db in
+      try checkWrite()
+      if let workspaceID, let path, let markdown {
+        guard
+          try Int64.fetchOne(
+            db,
+            sql:
+              "SELECT id FROM documents WHERE id = ? AND workspace_id = ? AND path = ? AND body = ?",
+            arguments: [documentID, workspaceID, path, markdown]) != nil
+        else { return }
+      } else {
+        guard
+          try Int64.fetchOne(
+            db,
+            sql: "SELECT id FROM documents WHERE id = ? AND mtime = ?",
+            arguments: [documentID, documentMtime]) != nil
+        else { return }
+      }
+      if clearChunks {
+        try db.execute(
+          sql: "DELETE FROM document_chunks WHERE document_id = ?",
+          arguments: [documentID])
+      }
+      try Self.upsertEmbeddingState(
+        documentID: documentID,
+        model: model,
+        contentHash: contentHash,
+        documentMtime: documentMtime,
+        status: status,
+        in: db
+      )
+    }
+  }
+
+  private nonisolated static func upsertEmbeddingState(
+    documentID: Int64,
+    model: String,
+    contentHash: String,
+    documentMtime: Int,
+    status: String,
+    in db: Database
+  ) throws {
+    try db.execute(
+      sql: """
+        INSERT INTO document_embedding_state
+            (document_id, embedding_model, content_hash, document_mtime, status)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(document_id) DO UPDATE SET
+            embedding_model = excluded.embedding_model,
+            content_hash = excluded.content_hash,
+            document_mtime = excluded.document_mtime,
+            status = excluded.status
+        WHERE embedding_model != excluded.embedding_model
+           OR content_hash IS NOT excluded.content_hash
+           OR document_mtime IS NOT excluded.document_mtime
+           OR status != excluded.status
+        """,
+      arguments: [documentID, model, contentHash, documentMtime, status])
   }
 
   private struct PendingDocument: Sendable {
     let id: Int64
     let workspaceID: String
     let path: String
+    let size: Int
+    let mtime: Int
   }
 
+  private static func waitIfThermallyThrottled(
+    budget: BackfillBudget,
+    thermalEnvironment: ThermalEnvironment,
+    checkWrite: @escaping @Sendable () throws -> Void
+  ) async throws -> Bool {
+    var retries = max(0, budget.maxThermalRetries)
+    while thermalEnvironment.thermalState().rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+      try Task.checkCancellation()
+      try checkWrite()
+      guard retries > 0 else { return true }
+      retries -= 1
+      if budget.thermalPauseDuration > .zero {
+        try await Task.sleep(for: budget.thermalPauseDuration)
+      }
+    }
+    return false
+  }
+
+  private static func isTransientEmbeddingError(_ error: Error) -> Bool {
+    if error is CancellationError { return true }
+    if let mlxError = error as? MLXServiceError {
+      switch mlxError {
+      case .modelUnavailable, .interrupted, .memoryPressure, .preempted:
+        return true
+      case .invalidRequest, .inferenceFailed:
+        return false
+      }
+    }
+    return false
+  }
+
+  @discardableResult
   static func backfill(
     documents: [DocumentRef], provider: any DocumentEmbeddingProviding,
     scope: (predicate: String, arguments: StatementArguments), pool: DatabasePool,
+    budget: BackfillBudget = .default,
+    thermalEnvironment: ThermalEnvironment = .system,
     checkWrite: @escaping @Sendable () throws -> Void
-  ) async throws {
+  ) async throws -> BackfillReport {
+    var report = BackfillReport()
+    guard !documents.isEmpty else { return report }
+    let poolKey = ObjectIdentifier(pool)
+    guard activeBackfillPools.withLock({ $0.insert(poolKey).inserted }) else {
+      report.stoppedForConcurrency = true
+      return report
+    }
+    defer {
+      _ = activeBackfillPools.withLock { $0.remove(poolKey) }
+    }
+    if try await waitIfThermallyThrottled(
+      budget: budget, thermalEnvironment: thermalEnvironment, checkWrite: checkWrite)
+    {
+      report.stoppedForThermalState = true
+      return report
+    }
+
+    let lowPower = thermalEnvironment.isLowPowerModeEnabled()
+    let maxDocs =
+      lowPower ? max(1, budget.maxDocumentsPerPass / 2) : max(1, budget.maxDocumentsPerPass)
+    let maxChunks =
+      lowPower ? max(1, budget.maxChunksPerPass / 2) : max(1, budget.maxChunksPerPass)
+    let batchSize =
+      lowPower ? max(1, budget.batchDocumentSize / 2) : max(1, budget.batchDocumentSize)
+    let batchDelay =
+      lowPower
+      ? budget.interBatchDelay * max(1, budget.lowPowerDelayMultiplier) : budget.interBatchDelay
+    let chunkDelay =
+      lowPower
+      ? budget.interChunkDelay * max(1, budget.lowPowerDelayMultiplier) : budget.interChunkDelay
+    let fetchLimit = max(1, budget.maxQueueFetchCount)
+
     let paths = Set(documents.map { $0.url.standardizedFileURL.path })
     let model = provider.model
     let pending = try await pool.read { db in
@@ -230,10 +568,15 @@ enum SemanticChunkIndex {
       let cursor = try Row.fetchCursor(
         db,
         sql: """
-          SELECT d.id, d.workspace_id, d.path, \(fullPathSQL) AS full_path
+          SELECT d.id, d.workspace_id, d.path, d.size, d.mtime, \(fullPathSQL) AS full_path
           FROM documents d JOIN workspaces w ON w.workspace_id = d.workspace_id
           LEFT JOIN document_embedding_state s ON s.document_id = d.id
-          WHERE \(scope.predicate) AND s.embedding_model IS NOT ?
+          WHERE \(scope.predicate)
+            AND (
+              s.document_id IS NULL
+              OR s.embedding_model IS NOT ?
+              OR (s.status = 'failed' AND s.document_mtime IS NOT d.mtime)
+            )
           ORDER BY d.mtime DESC, d.id
           """,
         arguments: arguments)
@@ -241,29 +584,132 @@ enum SemanticChunkIndex {
       while let row = try cursor.next() {
         guard paths.contains(row["full_path"]) else { continue }
         pending.append(
-          PendingDocument(id: row["id"], workspaceID: row["workspace_id"], path: row["path"]))
+          PendingDocument(
+            id: row["id"],
+            workspaceID: row["workspace_id"],
+            path: row["path"],
+            size: row["size"],
+            mtime: row["mtime"]
+          ))
+        if pending.count >= fetchLimit {
+          break
+        }
       }
       return pending
     }
-    for document in pending {
+
+    var docsInBatch = 0
+    for (index, document) in pending.enumerated() {
       try Task.checkCancellation()
       try checkWrite()
+
+      if try await waitIfThermallyThrottled(
+        budget: budget, thermalEnvironment: thermalEnvironment, checkWrite: checkWrite)
+      {
+        report.stoppedForThermalState = true
+        break
+      }
+
+      if document.size > budget.maxDocumentBytes {
+        try await recordDocumentState(
+          documentID: document.id,
+          model: model,
+          contentHash: "oversized:\(document.size)",
+          documentMtime: document.mtime,
+          status: EmbeddingStatus.skippedOversized,
+          clearChunks: true,
+          pool: pool,
+          checkWrite: checkWrite
+        )
+        report.skippedOversized += 1
+        continue
+      }
+
+      if report.processedDocuments >= maxDocs || report.embeddedChunks >= maxChunks {
+        report.stoppedForBudget = true
+        break
+      }
+
       guard
-        let body = try await pool.read({ db in
-          try String.fetchOne(
+        let row = try await pool.read({ db in
+          try Row.fetchOne(
             db,
             sql: """
-              SELECT d.body FROM documents d
+              SELECT d.body, d.mtime FROM documents d
               LEFT JOIN document_embedding_state s ON s.document_id = d.id
-              WHERE d.id = ? AND s.embedding_model IS NOT ?
+              WHERE d.id = ?
+                AND (
+                  s.document_id IS NULL
+                  OR s.embedding_model IS NOT ?
+                  OR (s.status = 'failed' AND s.document_mtime IS NOT d.mtime)
+                )
               """,
             arguments: [document.id, model])
         })
       else { continue }
-      try await update(
-        workspaceID: document.workspaceID, path: document.path, markdown: body,
-        provider: provider, pool: pool, checkWrite: checkWrite)
+
+      let body: String = row["body"]
+      let docMtime: Int = row["mtime"]
+      let remainingChunks = max(1, maxChunks - report.embeddedChunks)
+
+      do {
+        let outcome = try await updateDocument(
+          workspaceID: document.workspaceID,
+          path: document.path,
+          markdown: body,
+          provider: provider,
+          pool: pool,
+          budget: budget,
+          interChunkDelay: chunkDelay,
+          remainingChunkBudget: remainingChunks,
+          checkWrite: checkWrite
+        )
+        switch outcome {
+        case .indexed(let embedded):
+          report.processedDocuments += 1
+          report.embeddedChunks += embedded
+          docsInBatch += 1
+        case .skippedUnchanged:
+          report.skippedUnchanged += 1
+        case .skippedEmpty:
+          report.skippedEmpty += 1
+        case .skippedOversized:
+          report.skippedOversized += 1
+        }
+      } catch {
+        try Task.checkCancellation()
+        try checkWrite()
+        if isTransientEmbeddingError(error) {
+          break
+        }
+        try? await recordDocumentState(
+          documentID: document.id,
+          workspaceID: document.workspaceID,
+          path: document.path,
+          markdown: body,
+          model: model,
+          contentHash: sha256Hex(body),
+          documentMtime: docMtime,
+          status: EmbeddingStatus.failed,
+          clearChunks: false,
+          pool: pool,
+          checkWrite: checkWrite
+        )
+        report.failedDocuments += 1
+        continue
+      }
+
+      if report.processedDocuments >= maxDocs || report.embeddedChunks >= maxChunks {
+        report.stoppedForBudget = true
+        break
+      }
+
+      if docsInBatch >= batchSize, index + 1 < pending.count, batchDelay > .zero {
+        docsInBatch = 0
+        try await Task.sleep(for: batchDelay)
+      }
     }
+    return report
   }
 
   private static let fullPathSQL = """

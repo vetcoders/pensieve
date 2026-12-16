@@ -154,7 +154,7 @@ final class FolderManager {
     workspaceValidationProbe: @escaping WorkspaceSubstrate.ValidationProbe = { _ in },
     watcher: FileWatcher = FileWatcher(),
     selfWriteSuppressionInterval: TimeInterval = 1.2,
-    watcherDebounceMilliseconds: UInt64 = 300,
+    watcherDebounceMilliseconds: UInt64 = 1_000,
     standardizeFileURL: @escaping StandardizeFileURL = { $0.standardizedFileURL },
     recycleItems: @escaping RecycleItems = { urls, completion in
       NSWorkspace.shared.recycle(urls, completionHandler: completion)
@@ -854,11 +854,32 @@ final class FolderManager {
     while true {
       guard !isQuiescedForTermination else { return }
       pendingWatcherRescan = false
+      let startedAt = ContinuousClock.now
       await performWatcherRefresh(into: appState)
+      let walkDuration = startedAt.duration(to: .now)
       guard !Task.isCancelled, pendingWatcherRescan else { return }
-      try? await Task.sleep(nanoseconds: watcherDebounceNanoseconds)
+      let cooldown = Self.trailingWatcherCooldownNanoseconds(
+        baseDebounceNanoseconds: watcherDebounceNanoseconds,
+        lastWalkDuration: walkDuration
+      )
+      try? await Task.sleep(nanoseconds: cooldown)
       guard !Task.isCancelled else { return }
     }
+  }
+
+  private nonisolated static func trailingWatcherCooldownNanoseconds(
+    baseDebounceNanoseconds: UInt64,
+    lastWalkDuration: Duration
+  ) -> UInt64 {
+    guard baseDebounceNanoseconds >= 50_000_000 else {
+      return baseDebounceNanoseconds
+    }
+    let seconds = max(0, lastWalkDuration.components.seconds)
+    let subsecondNanos = max(0, lastWalkDuration.components.attoseconds / 1_000_000_000)
+    let walkNanoseconds = UInt64(seconds) * 1_000_000_000 + UInt64(subsecondNanos)
+    let (scaled, overflow) = walkNanoseconds.multipliedReportingOverflow(by: 3)
+    let adaptive = min(UInt64(30_000_000_000), overflow ? UInt64.max : scaled)
+    return max(baseDebounceNanoseconds, adaptive)
   }
 
   /// Filters only events whose path is the exact path (or a descendant) this process recently
@@ -876,7 +897,7 @@ final class FolderManager {
     }
   }
 
-  /// Drops events the workspace scanner can never surface, mirroring `shouldInclude` plus the
+  /// Drops events the workspace scanner can never surface, mirroring `WorkspaceScanner.entry(for:)` plus the
   /// W1-A signature truth that only folders and supported documents carry freshness weight:
   /// hidden or `WorkspaceDefaults.excludedNames` components below a root, and flagged-as-file
   /// events on unsupported names (atomic-save `<name>.sb-*` temp siblings, logs, images). The
@@ -897,12 +918,11 @@ final class FolderManager {
       else { return true }
       let components = event.path.dropFirst(root.count).split(separator: "/").map(String.init)
       guard let name = components.last else { return true }
-      func invisible(_ component: String) -> Bool {
-        component.hasPrefix(".") || WorkspaceDefaults.excludedNames.contains(component)
+      if components.dropLast().contains(where: WorkspaceDefaults.isExcludedComponent) {
+        return false
       }
-      if components.dropLast().contains(where: invisible) { return false }
       if name == ".gitignore" { return true }
-      if invisible(name) { return false }
+      if WorkspaceDefaults.isExcludedComponent(name) { return false }
       if event.flags.contains(.itemIsFile),
         !WorkspaceScanner.isMarkdownFile(URL(fileURLWithPath: event.path))
       {
@@ -1015,7 +1035,13 @@ final class FolderManager {
   /// `cancellableRefreshSnapshot`, so `WorkspaceScanner.buildCancellable`'s cooperative checks
   /// actually fire when this refresh is cancel-replaced or superseded by an explicit refresh.
   private func performWatcherRefresh(into appState: AppState) async {
-    guard appState.hasWorkspaceContent else { return }
+    if let workspaceBuildTask {
+      await workspaceBuildTask.value
+    }
+    if let forcedRefreshTask {
+      await forcedRefreshTask.value
+    }
+    guard !Task.isCancelled, !isQuiescedForTermination, appState.hasWorkspaceContent else { return }
     let roots = appState.workspaceRoots.map(\.url)
     let rootPaths = roots.map { $0.standardizedFileURL.path }
     let exclusions = appState.excludedWorkspacePaths
@@ -2829,12 +2855,57 @@ private enum WorkspaceDefaults {
     ".git",
     ".build",
     ".DS_Store",
+    ".venv",
+    ".Trash",
+    ".cache",
+    ".cargo",
+    ".swiftpm",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".next",
+    ".nuxt",
     "node_modules",
     "dist",
     "DerivedData",
     "target",
     "worktrees",
+    "venv",
+    "Pods",
+    "Carthage",
+    "__pycache__",
+    "Caches",
   ]
+
+  static let excludedPackageExtensions: Set<String> = [
+    "xcodeproj",
+    "xcworkspace",
+    "xcarchive",
+    "xcassets",
+    "dsym",
+    "app",
+    "framework",
+    "bundle",
+    "playground",
+    "mlmodelc",
+    "kext",
+    "plugin",
+    "xpc",
+  ]
+
+  static func isExcludedComponent(_ name: String) -> Bool {
+    if name.hasPrefix(".") || excludedNames.contains(name) {
+      return true
+    }
+    if let dot = name.lastIndex(of: ".") {
+      let ext = name[name.index(after: dot)...].lowercased()
+      if !ext.isEmpty && excludedPackageExtensions.contains(ext) {
+        return true
+      }
+    }
+    return false
+  }
 }
 
 struct WorkspaceScan: Codable, Sendable {
@@ -3291,32 +3362,37 @@ enum WorkspaceScanner {
   )
     -> WorkspaceDirectoryEntry?
   {
+    let name = url.lastPathComponent
+    if WorkspaceDefaults.isExcludedComponent(name) {
+      return nil
+    }
     var standardizedURL = url.standardizedFileURL
     guard contains(standardizedURL, in: root) else { return nil }
+    let relativePath = relativePath(for: url, root: root)
+    if exclusions.contains(where: { relativePath == $0 || relativePath.hasPrefix("\($0)/") }) {
+      return nil
+    }
     defer { standardizedURL.removeAllCachedResourceValues() }
 
-    // Classify the link itself before asking Foundation whether its target is a directory/file.
-    // Symlinked folders/files are excluded wholesale: no external targets, no self-cycle edges.
+    // Fetch link + type keys in one getattrlist syscall; symlinked folders/files are
+    // excluded wholesale: no external targets, no self-cycle edges.
     guard
-      let linkValues = try? standardizedURL.resourceValues(forKeys: [.isSymbolicLinkKey]),
-      linkValues.isSymbolicLink != true
+      let values = try? standardizedURL.resourceValues(forKeys: [
+        .isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey,
+      ]),
+      values.isSymbolicLink != true
     else { return nil }
 
-    let values = try? standardizedURL.resourceValues(forKeys: [
-      .isDirectoryKey, .isRegularFileKey,
-    ])
-    let relativePath = relativePath(for: url, root: root)
-    let isDirectory = values?.isDirectory == true
-    let isRegularFile = values?.isRegularFile == true
-    guard
-      shouldInclude(
-        url,
+    let isDirectory = values.isDirectory == true
+    let isRegularFile = values.isRegularFile == true
+    if !gitIgnoreRules.isEmpty,
+      isIgnored(
         relativePath: relativePath,
+        name: name,
         isDirectory: isDirectory,
-        exclusions: exclusions,
-        gitIgnoreRules: gitIgnoreRules
+        rules: gitIgnoreRules
       )
-    else {
+    {
       return nil
     }
 
@@ -3339,30 +3415,6 @@ enum WorkspaceScanner {
       return false
     }
     return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-  }
-
-  private static func shouldInclude(
-    _ url: URL,
-    relativePath: String,
-    isDirectory: Bool,
-    exclusions: Set<String>,
-    gitIgnoreRules: [GitIgnoreRule]
-  )
-    -> Bool
-  {
-    let name = url.lastPathComponent
-    if name.hasPrefix(".") || WorkspaceDefaults.excludedNames.contains(name) {
-      return false
-    }
-    return !exclusions.contains { excluded in
-      relativePath == excluded || relativePath.hasPrefix("\(excluded)/")
-    }
-      && !isIgnored(
-        relativePath: relativePath,
-        name: name,
-        isDirectory: isDirectory,
-        rules: gitIgnoreRules
-      )
   }
 
   private static func loadGitIgnoreRules(folder: URL, root: URL) -> [GitIgnoreRule] {

@@ -9,6 +9,10 @@ final class IndexDatabase {
 
   private var databasePool: DatabasePool?
   private var semanticBackfillTask: Task<Void, Never>?
+  private var lastSemanticBackfillCompletedAt: Date?
+  private let semanticBackfillCooldown: TimeInterval
+  private let backfillBudget: SemanticChunkIndex.BackfillBudget
+  private let thermalEnvironment: SemanticChunkIndex.ThermalEnvironment
   private(set) var databaseURL: URL?
   private let configuredDatabaseURL: URL?
   private let searchIndexBatchSize: Int
@@ -231,12 +235,18 @@ final class IndexDatabase {
     databaseURL: URL? = nil,
     searchIndexBatchSize: Int = 32,
     didInsertSearchIndexBatch: (@Sendable (Int) -> Void)? = nil,
-    didOpenBacklinkRead: (@Sendable () -> Void)? = nil
+    didOpenBacklinkRead: (@Sendable () -> Void)? = nil,
+    backfillBudget: SemanticChunkIndex.BackfillBudget = .default,
+    thermalEnvironment: SemanticChunkIndex.ThermalEnvironment = .system,
+    semanticBackfillCooldown: TimeInterval = 30
   ) {
     self.configuredDatabaseURL = databaseURL
     self.searchIndexBatchSize = max(1, searchIndexBatchSize)
     self.didInsertSearchIndexBatch = didInsertSearchIndexBatch
     self.didOpenBacklinkRead = didOpenBacklinkRead
+    self.backfillBudget = backfillBudget
+    self.thermalEnvironment = thermalEnvironment
+    self.semanticBackfillCooldown = max(0, semanticBackfillCooldown)
   }
 
   // MARK: - Termination latch
@@ -553,6 +563,14 @@ final class IndexDatabase {
           BEGIN
               DELETE FROM document_embedding_state WHERE document_id = NEW.id;
           END;
+          """)
+    }
+    migrator.registerMigration("b2_v4_embedding_state_dedup") { db in
+      try db.execute(
+        sql: """
+          ALTER TABLE document_embedding_state ADD COLUMN content_hash TEXT;
+          ALTER TABLE document_embedding_state ADD COLUMN document_mtime INTEGER;
+          ALTER TABLE document_embedding_state ADD COLUMN status TEXT NOT NULL DEFAULT 'indexed';
           """)
     }
     return migrator
@@ -2165,7 +2183,8 @@ final class IndexDatabase {
         queryVector: queryVector, documents: documents, limit: limit,
         minimumSimilarity: 0.25, model: model, pool: pool)
     }.value
-    startSemanticBackfill(documents: documents, provider: provider, pool: pool)
+    startSemanticBackfill(
+      documents: documents, provider: provider, pool: pool, respectCooldown: false)
     guard let semantic, !semantic.isEmpty else { return await lexical }
     return SemanticChunkIndex.fuse(lexical: await lexical, semantic: semantic, limit: limit)
   }
@@ -2191,24 +2210,44 @@ final class IndexDatabase {
   private func startSemanticBackfill(
     documents: [DocumentRef],
     provider: (any DocumentEmbeddingProviding)? = DefaultMLXEmbeddingProvider.ifAvailable(),
-    pool: DatabasePool
+    pool: DatabasePool,
+    respectCooldown: Bool = true
   ) {
     guard !documents.isEmpty, let provider, semanticBackfillTask == nil,
       !terminationLatch.isClosedForTermination
     else { return }
+    if respectCooldown {
+      if thermalEnvironment.thermalState().rawValue >= ProcessInfo.ThermalState.serious.rawValue {
+        return
+      }
+      if let lastCompleted = lastSemanticBackfillCompletedAt,
+        Date().timeIntervalSince(lastCompleted) < semanticBackfillCooldown
+      {
+        return
+      }
+    }
     let latch = terminationLatch
+    let budget = backfillBudget
+    let thermal = thermalEnvironment
     semanticBackfillTask = Task.detached(priority: .utility) { [weak self] in
-      try? await SemanticChunkIndex.backfill(
+      _ = try? await SemanticChunkIndex.backfill(
         documents: documents, provider: provider, scope: Self.semanticScope(for: documents),
         pool: pool,
+        budget: budget,
+        thermalEnvironment: thermal,
         checkWrite: { try Self.abandonIfClosedForTermination(latch) })
       await self?.finishSemanticBackfill()
     }
   }
 
   private func finishSemanticBackfill() {
+    lastSemanticBackfillCompletedAt = Date()
     semanticBackfillTask = nil
     scheduleIndexBatchMaintenance()
+  }
+
+  func waitForPendingSemanticBackfill() async {
+    await semanticBackfillTask?.value
   }
 
   func backlinksInBackground(
@@ -2707,6 +2746,10 @@ final class IndexDatabase {
   /// loading to per-record `autoreleasepool` reads during the write pass.
   private nonisolated static let maxInlineWritePlanBodyBytes = 4 * 1024 * 1024
 
+  /// Hard cap on individual file size ingested into `documents` / FTS5 so multi-gigabyte
+  /// `.txt` logs or generated dumps cannot bloat `index.db`.
+  private nonisolated static let maxIndexedDocumentBytes = 8 * 1024 * 1024
+
   private struct PreparedWorkspaceWritePlan: Sendable {
     var records: [DocumentWriteRecord]
     var canonicalByWorkspace: [String: String]
@@ -2887,10 +2930,14 @@ final class IndexDatabase {
           return
         }
 
+        if let fileSize = values?.fileSize, fileSize > Self.maxIndexedDocumentBytes {
+          return
+        }
         guard let body = try? String(contentsOf: meta.url, encoding: .utf8) else { return }
         let modifiedAt =
           values?.contentModificationDate?.timeIntervalSince1970 ?? now
         let size = values?.fileSize ?? body.utf8.count
+        guard size <= Self.maxIndexedDocumentBytes else { return }
         let docTitle = title(fromMarkdown: body, fallback: meta.document.title)
         let keepInline = inlineBodyBytes + size <= Self.maxInlineWritePlanBodyBytes
         if keepInline {
@@ -2944,7 +2991,12 @@ final class IndexDatabase {
     -> DocumentWriteRecord?
   {
     let url = document.url.standardizedFileURL
+    let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+    if let fileSize = values?.fileSize, fileSize > Self.maxIndexedDocumentBytes {
+      return nil
+    }
     guard let body = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+    guard body.utf8.count <= Self.maxIndexedDocumentBytes else { return nil }
     return documentWriteRecord(from: document, body: body)
   }
 
