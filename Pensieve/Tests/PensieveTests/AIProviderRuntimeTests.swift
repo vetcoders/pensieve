@@ -41,7 +41,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       ])
     ) { request in
       let data = Data(
-        #"{"status":"completed","output":[{"content":[{"type":"output_text","text":"First"},{"type":"output_text","text":" paragraph."}]},{"content":[{"type":"output_text","text":" Second paragraph."}]}]}"#
+        #"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"First"},{"type":"output_text","text":" paragraph."}]},{"type":"message","content":[{"type":"output_text","text":" Second paragraph."}]}]}"#
           .utf8)
       return (data, Self.response(for: request, statusCode: 200))
     }
@@ -385,8 +385,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       data: {"type":"response.completed","response":{"id":"resp_codex_1","status":"completed"}}
 
       """
-    let suite = "pensieve.tests.oauth-codex.\(UUID().uuidString)"
-    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let (_, suite) = makeEphemeralDefaultsSuite(prefix: "pensieve.tests.oauth-codex")
     let runtime = AIProviderRuntime(
       environment: environment,
       laneChoiceSuiteName: suite
@@ -421,8 +420,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       "LLM_XAI_ACCOUNT_TOKENS": tokenJSON
     ])
     let recorder = RequestRecorder()
-    let suite = "pensieve.tests.oauth-grok.\(UUID().uuidString)"
-    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let (_, suite) = makeEphemeralDefaultsSuite(prefix: "pensieve.tests.oauth-grok")
     let runtime = AIProviderRuntime(
       environment: environment,
       laneChoiceSuiteName: suite
@@ -457,8 +455,7 @@ final class AIProviderRuntimeTests: XCTestCase {
     let ccaResponse = """
       {"response":{"candidates":[{"index":0,"content":{"parts":[{"text":"internal reasoning","thought":true},{"text":" from gemini"}]}}]}}
       """
-    let suite = "pensieve.tests.oauth-gemini.\(UUID().uuidString)"
-    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let (_, suite) = makeEphemeralDefaultsSuite(prefix: "pensieve.tests.oauth-gemini")
     let runtime = AIProviderRuntime(
       environment: environment,
       laneChoiceSuiteName: suite
@@ -602,8 +599,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       (502, #"{"error":{"message":"libraxis cloud down"}}"#),
       (200, #"{"id":"resp_or","status":"completed","output_text":" from openrouter"}"#),
     ])
-    let suite = "pensieve.tests.three-tier.\(UUID().uuidString)"
-    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let (_, suite) = makeEphemeralDefaultsSuite(prefix: "pensieve.tests.three-tier")
     let runtime = AIProviderRuntime(
       environment: environment,
       includeDefaultFallbackChain: true,
@@ -626,7 +622,9 @@ final class AIProviderRuntimeTests: XCTestCase {
       localBody["model"] as? String,
       "PocketAiHub/Qwen3.8-27B-Abliterated-MTPLX-Optimized-Speed")
     XCTAssertEqual(
-      recorder.requests[2].url?.absoluteString, "https://api.libraxis.cloud/v1/responses")
+      recorder.requests[2].url?.absoluteString, "https://api.libraxis.com/v1/responses")
+    let cloudBody = try requestJSON(recorder.requests[2])
+    XCTAssertEqual(cloudBody["model"] as? String, "assistant-medium")
     XCTAssertEqual(
       recorder.requests[3].url?.absoluteString, "https://openrouter.ai/api/v1/responses")
     XCTAssertEqual(
@@ -647,8 +645,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       (200, #"{"access_token":"refreshed-grok-tok","expires_in":3600}"#),
       (200, #"{"id":"resp_refreshed","status":"completed","output_text":" refreshed output"}"#),
     ])
-    let suite = "pensieve.tests.oauth-refresh.\(UUID().uuidString)"
-    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let (_, suite) = makeEphemeralDefaultsSuite(prefix: "pensieve.tests.oauth-refresh")
     let runtime = AIProviderRuntime(
       environment: environment,
       laneChoiceSuiteName: suite
@@ -669,6 +666,141 @@ final class AIProviderRuntimeTests: XCTestCase {
     XCTAssertEqual(
       recorder.requests[1].value(forHTTPHeaderField: "Authorization"),
       "Bearer refreshed-grok-tok")
+  }
+
+  func testOpenAIResponsesUsesSSEFirstAndPreservesPreviousResponseID() async throws {
+    let environment = StubProviderEnvironment([
+      "LLM_ASSISTIVE_ENDPOINT": "https://api.libraxis.com/v1/responses",
+      "LLM_ASSISTIVE_MODEL": "assistant-medium",
+      "LLM_ASSISTIVE_API_KEY": "lx-secret",
+    ])
+    let recorder = RequestRecorder()
+    let sseBody = """
+      event: response.created
+      data: {"type":"response.created","response":{"id":"resp_sse_42"}}
+
+      event: response.reasoning_text.delta
+      data: {"type":"response.reasoning_text.delta","delta":"SECRET CHAIN OF THOUGHT"}
+
+      event: response.output_text.delta
+      data: {"type":"response.output_text.delta","delta":" clean"}
+
+      event: response.output_text.delta
+      data: {"type":"response.output_text.delta","delta":" continuation"}
+
+      event: response.completed
+      data: {"type":"response.completed","response":{"id":"resp_sse_42","status":"completed","output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"SECRET CHAIN OF THOUGHT"}]},{"type":"message","content":[{"type":"output_text","text":" clean continuation"}]}]}}
+
+      data: [DONE]
+
+      """
+    let runtime = AIProviderRuntime(environment: environment) { request in
+      recorder.record(request)
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Type": "text/event-stream"])!
+      return (Data(sseBody.utf8), response)
+    }
+
+    let candidate = try await runtime.complete(
+      context: AutocompleteContext(beforeCursor: "Hello", afterCursor: ""),
+      maxTokens: 24,
+      session: DocumentAISession(documentID: "doc"),
+      documentRevision: 3,
+      replacementRange: NSRange(location: 5, length: 0))
+
+    XCTAssertEqual(candidate.text, " clean continuation")
+    XCTAssertEqual(candidate.pendingContinuation, .openAI(previousResponseID: "resp_sse_42"))
+    let request = try XCTUnwrap(recorder.request)
+    XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+    let body = try requestJSON(request)
+    XCTAssertEqual(body["stream"] as? Bool, true)
+  }
+
+  func testOpenAIResponsesFiltersReasoningAndRefusalInJSONFallback() async throws {
+    let environment = StubProviderEnvironment([
+      "LLM_ASSISTIVE_ENDPOINT": "https://api.libraxis.com/v1/responses",
+      "LLM_ASSISTIVE_MODEL": "assistant-medium",
+      "LLM_ASSISTIVE_API_KEY": "lx-secret",
+    ])
+    let jsonPayload = """
+      {
+        "id": "resp_json_1",
+        "status": "completed",
+        "output": [
+          {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "INTERNAL_COT"}]},
+          {"type": "message", "content": [
+            {"type": "refusal", "refusal": "SHOULD_NOT_APPEAR"},
+            {"type": "output_text", "text": "Visible answer."}
+          ]}
+        ]
+      }
+      """
+    let runtime = AIProviderRuntime(environment: environment) { request in
+      let response = HTTPURLResponse(
+        url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+        headerFields: ["Content-Type": "application/json"])!
+      return (Data(jsonPayload.utf8), response)
+    }
+
+    let candidate = try await runtime.rewrite(
+      context: RewriteContext(
+        text: "Draft", rangeLocation: 0, rangeLength: 5, documentRevision: 1),
+      intent: .improve,
+      session: DocumentAISession(documentID: "doc"))
+    XCTAssertEqual(candidate.text, "Visible answer.")
+    XCTAssertEqual(candidate.pendingContinuation, .openAI(previousResponseID: "resp_json_1"))
+  }
+
+  func testXAIOAuthRequestSetsStreamAndEventStreamAcceptHeader() throws {
+    let request = try OAuthAccountRuntime.buildXAIRequest(
+      endpoint: "https://api.x.ai/v1/responses",
+      model: "grok-4.6",
+      tokens: OAuthAccountTokens(accessToken: "grok-tok"),
+      inputItems: [],
+      instructions: "Help",
+      timeoutInterval: 30,
+      stream: true)
+    XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+    let body = try requestJSON(request)
+    XCTAssertEqual(body["stream"] as? Bool, true)
+  }
+
+  func testOAuthBundleRoundTripsBothKeysAndEntriesSchemasSymmetrically() throws {
+    let keysBundle = """
+      {"version":1,"keys":{"LLM_OPENAI_ACCOUNT_TOKENS":{"access_token":"old-oa","refresh_token":"old-ref"}}}
+      """
+    let entriesBundle = """
+      {"version":1,"entries":{"LLM_XAI_ACCOUNT_TOKENS":{"access_token":"old-xai","refresh_token":"xai-ref"}}}
+      """
+    XCTAssertEqual(
+      OAuthAccountTokens.decodeBundle(from: keysBundle)[.openAIResponses]?.accessToken, "old-oa")
+    XCTAssertEqual(
+      OAuthAccountTokens.decodeBundle(from: entriesBundle)[.xAIResponses]?.accessToken, "old-xai")
+
+    let env = MutableTestProviderEnvironment([
+      KeychainOAuthAccountTokenStore.bundleAccount:
+        "b64:\(Data(keysBundle.utf8).base64EncodedString())",
+      "CODESCRIBE_KEYCHAIN_BUNDLE_V1": entriesBundle,
+    ])
+    let store = KeychainOAuthAccountTokenStore(allowSystemKeychain: false)
+    store.saveTokens(
+      OAuthAccountTokens(
+        provider: OAuthAccountProvider.openAIResponses.rawValue,
+        accessToken: "new-oa", refreshToken: "new-ref"),
+      for: .openAIResponses, environment: env)
+
+    let updatedKeysRaw = try XCTUnwrap(
+      env.value(forKey: KeychainOAuthAccountTokenStore.bundleAccount))
+    XCTAssertTrue(updatedKeysRaw.hasPrefix("b64:"))
+    let decodedKeys = OAuthAccountTokens.decodeBundle(from: updatedKeysRaw)
+    XCTAssertEqual(decodedKeys[.openAIResponses]?.accessToken, "new-oa")
+    XCTAssertEqual(decodedKeys[.openAIResponses]?.refreshToken, "new-ref")
+
+    let updatedEntriesRaw = try XCTUnwrap(env.value(forKey: "CODESCRIBE_KEYCHAIN_BUNDLE_V1"))
+    let decodedEntries = OAuthAccountTokens.decodeBundle(from: updatedEntriesRaw)
+    XCTAssertEqual(decodedEntries[.openAIResponses]?.accessToken, "new-oa")
+    XCTAssertEqual(decodedEntries[.xAIResponses]?.accessToken, "old-xai")
   }
 
   private static func response(for request: URLRequest, statusCode: Int) -> HTTPURLResponse {
@@ -723,6 +855,18 @@ private struct StubProviderEnvironment: ProviderEnvironmentManaging {
   func value(forKey key: String) -> String? { values[key] }
   func setValue(_ value: String, forKey key: String) throws {}
   func removeValue(forKey key: String) throws {}
+}
+
+private final class MutableTestProviderEnvironment: ProviderEnvironmentManaging {
+  private let values: Mutex<[String: String]>
+  init(_ initial: [String: String]) { self.values = Mutex(initial) }
+  func value(forKey key: String) -> String? { values.withLock { $0[key] } }
+  func setValue(_ value: String, forKey key: String) throws {
+    values.withLock { $0[key] = value }
+  }
+  func removeValue(forKey key: String) throws {
+    _ = values.withLock { $0.removeValue(forKey: key) }
+  }
 }
 
 private final class RequestRecorder: Sendable {

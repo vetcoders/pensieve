@@ -55,8 +55,9 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
   typealias RequestSender = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
   static let libraxisLocalDefaultEndpoint = "http://127.0.0.1:8100/v1/responses"
-  static let libraxisCloudDefaultEndpoint = "https://api.libraxis.cloud/v1/responses"
+  static let libraxisCloudDefaultEndpoint = "https://api.libraxis.com/v1/responses"
   static let libraxisDefaultModel = "PocketAiHub/Qwen3.8-27B-Abliterated-MTPLX-Optimized-Speed"
+  static let libraxisCloudDefaultModel = "assistant-medium"
   static let openRouterDefaultEndpoint = "https://openrouter.ai/api/v1/responses"
   static let openRouterDefaultModel = "openai/gpt-5.4-mini"
 
@@ -305,18 +306,16 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     }
 
     let resolvedAPIKey = try resolveAPIKey(for: configuration)
-    var request = URLRequest(url: configuration.endpoint)
-    request.httpMethod = "POST"
-    request.timeoutInterval = 30
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    var request: URLRequest
 
     do {
       switch configuration.shape {
       case .openAIResponses:
-        if let apiKey = resolvedAPIKey {
-          request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-          request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-        }
+        request = ResponsesTransport.makeAPIKeyRequest(
+          endpoint: configuration.endpoint,
+          apiKey: resolvedAPIKey,
+          stream: true,
+          timeoutInterval: 30)
         let previousResponseID: String? = {
           guard useOpaqueContinuation,
             case .openAI(let value) = session.continuation
@@ -325,19 +324,24 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
         }()
         let replay =
           previousResponseID == nil
-          ? Self.replayedResponsesInput(session.acceptedTurns, currentInput: input)
+          ? Self.replayedResponsesDictionaries(session.acceptedTurns, currentInput: input)
           : [
-            ResponsesInputItem(
-              role: "user",
-              content: [ResponsesInputContent(type: "input_text", text: input)])
+            [
+              "role": "user",
+              "content": [["type": "input_text", "text": input]],
+            ]
           ]
-        request.httpBody = try JSONEncoder().encode(
-          ResponsesRequest(
-            model: configuration.model,
-            input: replay,
-            instructions: instructions,
-            previousResponseID: previousResponseID))
+        request.httpBody = try ResponsesTransport.makeBody(
+          model: configuration.model,
+          instructions: instructions,
+          input: replay,
+          stream: true,
+          previousResponseID: previousResponseID)
       case .anthropicMessages:
+        request = URLRequest(url: configuration.endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 30
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         guard let apiKey = resolvedAPIKey else {
           throw AIModelError.modelError(
             msg: "completion LLM unavailable: Anthropic API key is required")
@@ -373,12 +377,12 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     }
 
     guard (200..<300).contains(response.statusCode) else {
-      let detail = Self.providerErrorMessage(from: data)
+      let detail = ResponsesTransport.providerErrorMessage(from: data)
       if configuration.shape == .openAIResponses,
         useOpaqueContinuation,
         case .openAI = session.continuation,
         response.statusCode == 404
-          || (response.statusCode == 400 && Self.isInvalidContinuationError(data))
+          || (response.statusCode == 400 && ResponsesTransport.isInvalidContinuationError(data))
       {
         throw RuntimeError.invalidContinuation
       }
@@ -389,16 +393,18 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     do {
       switch configuration.shape {
       case .openAIResponses:
-        let decoded = try JSONDecoder().decode(ResponsesResponse.self, from: data)
-        if let status = decoded.status, status != "completed" {
+        let parsed = try ResponsesTransport.parseBufferedResponse(
+          data: data,
+          contentType: response.value(forHTTPHeaderField: "Content-Type"))
+        if parsed.text.isEmpty, let refusal = parsed.refusal {
           throw AIModelError.modelError(
-            msg: "completion request failed: provider response is \(status)")
+            msg: "completion request failed: provider refused the request (\(refusal))")
         }
-        guard let completion = decoded.completionText else {
+        guard !parsed.text.isEmpty else {
           throw AIModelError.modelError(
             msg: "completion response parse failed: response did not contain output text")
         }
-        return ProviderResult(text: completion, responseID: decoded.id)
+        return ProviderResult(text: parsed.text, responseID: parsed.responseID)
       case .anthropicMessages:
         let decoded = try JSONDecoder().decode(AnthropicResponse.self, from: data)
         let text = decoded.content.compactMap(\.text).joined()
@@ -416,6 +422,24 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
       }
     } catch let error as AIModelError {
       throw error
+    } catch let error as ResponsesTransportError {
+      switch error {
+      case .unfinishedResponse(let status, let detail):
+        if let detail, !detail.isEmpty {
+          throw AIModelError.modelError(
+            msg: "completion request failed: provider response is \(status): \(detail)")
+        }
+        throw AIModelError.modelError(
+          msg: "completion request failed: provider response is \(status)")
+      case .streamFailed(let detail):
+        throw AIModelError.modelError(msg: "completion request failed: \(detail)")
+      case .refused(let detail):
+        throw AIModelError.modelError(
+          msg: "completion request failed: provider refused the request (\(detail))")
+      default:
+        throw AIModelError.modelError(
+          msg: "completion response parse failed: \(Self.singleLine(error.localizedDescription))")
+      }
     } catch {
       throw AIModelError.modelError(
         msg: "completion response parse failed: \(Self.singleLine(error.localizedDescription))")
@@ -464,14 +488,16 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     }
 
     guard (200..<300).contains(response.statusCode) else {
-      let detail = Self.providerErrorMessage(from: data)
+      let detail = ResponsesTransport.providerErrorMessage(from: data)
       throw AIModelError.modelError(
         msg: "completion request failed: HTTP \(response.statusCode): \(detail)")
     }
 
     switch provider {
     case .openAIResponses, .xAIResponses:
-      let parsed = try OAuthAccountRuntime.parseCodexOrResponsesOutput(from: data)
+      let parsed = try OAuthAccountRuntime.parseCodexOrResponsesOutput(
+        from: data,
+        contentType: response.value(forHTTPHeaderField: "Content-Type"))
       guard !parsed.text.isEmpty else {
         throw AIModelError.modelError(
           msg: "completion response parse failed: response did not contain output text")
@@ -515,7 +541,8 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
         tokens: tokens,
         inputItems: inputItems,
         instructions: instructions,
-        timeoutInterval: 30)
+        timeoutInterval: 30,
+        stream: true)
     case .googleGemini:
       request = try OAuthAccountRuntime.buildGoogleCCARequest(
         endpoint: endpoint,
@@ -615,11 +642,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     let rawEndpoint = firstNonEmptyValue(for: ProviderSettings.endpointEnvironmentKeys)
     let rawModel = firstNonEmptyValue(for: ProviderSettings.modelEnvironmentKeys)
     if let rawEndpoint, let rawModel {
-      let explicitShape = firstNonEmptyValue(for: ProviderSettings.providerShapeEnvironmentKeys)
-        .flatMap(CompletionProviderShape.init(rawValue:))
-      let shape =
-        explicitShape
-        ?? ProviderSettings.providerShape(in: environment, endpoint: rawEndpoint)
+      let shape = ProviderSettings.providerShape(in: environment, endpoint: rawEndpoint)
       let normalizedEndpoint = shape.normalizeEndpoint(rawEndpoint)
       if let endpoint = Self.validatedHTTPURL(normalizedEndpoint) {
         explicitCandidate = Configuration(
@@ -658,13 +681,13 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
             auth: .apiKey(libraxisKey)))
       }
 
-      // Tier 2B: Libraxis Cloud (https://api.libraxis.cloud/v1/responses)
+      // Tier 2B: Libraxis Cloud (https://api.libraxis.com/v1/responses -> assistant-medium)
       let cloudEndpointRaw =
         firstNonEmptyValue(for: Self.libraxisCloudEndpointEnvironmentKeys)
         ?? Self.libraxisCloudDefaultEndpoint
       let cloudModel =
         firstNonEmptyValue(for: Self.libraxisCloudModelEnvironmentKeys)
-        ?? Self.libraxisDefaultModel
+        ?? Self.libraxisCloudDefaultModel
       if let cloudURL = Self.validatedHTTPURL(
         CompletionProviderShape.openAIResponses.normalizeEndpoint(cloudEndpointRaw))
       {
@@ -790,27 +813,6 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     }
   }
 
-  private static func replayedResponsesInput(
-    _ turns: [AcceptedAITurn], currentInput: String
-  ) -> [ResponsesInputItem] {
-    var input: [ResponsesInputItem] = []
-    for turn in turns {
-      input.append(
-        ResponsesInputItem(
-          role: "user",
-          content: [ResponsesInputContent(type: "input_text", text: turn.input)]))
-      input.append(
-        ResponsesInputItem(
-          role: "assistant",
-          content: [ResponsesInputContent(type: "output_text", text: turn.output)]))
-    }
-    input.append(
-      ResponsesInputItem(
-        role: "user",
-        content: [ResponsesInputContent(type: "input_text", text: currentInput)]))
-    return input
-  }
-
   private static func replayedResponsesDictionaries(
     _ turns: [AcceptedAITurn], currentInput: String
   ) -> [[String: Any]] {
@@ -858,29 +860,8 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     return (data, response)
   }
 
-  private static func providerErrorMessage(from data: Data) -> String {
-    if let envelope = try? JSONDecoder().decode(ProviderErrorEnvelope.self, from: data),
-      let message = envelope.error?.message, !message.isEmpty
-    {
-      return singleLine(message)
-    }
-    if let body = String(data: data, encoding: .utf8), !body.isEmpty {
-      return String(singleLine(body).prefix(320))
-    }
-    return "provider rejected the request"
-  }
-
-  private static func isInvalidContinuationError(_ data: Data) -> Bool {
-    guard let error = try? JSONDecoder().decode(ProviderErrorEnvelope.self, from: data).error
-    else { return false }
-    let fields = [error.param, error.code, error.message].compactMap { $0?.lowercased() }
-    return fields.contains { value in
-      value.contains("previous_response") || value.contains("response id")
-    }
-  }
-
   private static func singleLine(_ value: String) -> String {
-    value.split(whereSeparator: \Character.isNewline).joined(separator: " ")
+    ResponsesTransport.singleLine(value)
   }
 }
 
@@ -918,64 +899,6 @@ extension AIProviderRuntime {
     let responseID: String?
   }
 
-  fileprivate struct ResponsesRequest: Encodable {
-    let model: String
-    let input: [ResponsesInputItem]
-    let instructions: String
-    let previousResponseID: String?
-
-    enum CodingKeys: String, CodingKey {
-      case model
-      case input
-      case instructions
-      case previousResponseID = "previous_response_id"
-    }
-  }
-
-  fileprivate struct ResponsesInputItem: Encodable {
-    let role: String
-    let content: [ResponsesInputContent]
-  }
-
-  fileprivate struct ResponsesInputContent: Encodable {
-    let type: String
-    let text: String
-  }
-
-  fileprivate struct ResponsesResponse: Decodable {
-    let id: String?
-    let status: String?
-    let outputText: String?
-    let output: [ResponsesOutputItem]?
-
-    enum CodingKeys: String, CodingKey {
-      case id, status
-      case outputText = "output_text"
-      case output
-    }
-
-    var completionText: String? {
-      if let outputText, !outputText.isEmpty { return outputText }
-      var parts: [String] = []
-      for item in output ?? [] {
-        for content in item.content ?? [] where content.type == "output_text" {
-          if let text = content.text { parts.append(text) }
-        }
-      }
-      let text = parts.joined()
-      return text.isEmpty ? nil : text
-    }
-  }
-
-  fileprivate struct ResponsesOutputItem: Decodable {
-    let content: [ResponsesOutputContent]?
-  }
-
-  fileprivate struct ResponsesOutputContent: Decodable {
-    let type: String?
-    let text: String?
-  }
-
   fileprivate struct AnthropicRequest: Encodable {
     let model: String
     let system: String
@@ -1008,15 +931,5 @@ extension AIProviderRuntime {
       case content
       case stopReason = "stop_reason"
     }
-  }
-
-  fileprivate struct ProviderErrorEnvelope: Decodable {
-    let error: ProviderError?
-  }
-
-  fileprivate struct ProviderError: Decodable {
-    let message: String?
-    let param: String?
-    let code: String?
   }
 }

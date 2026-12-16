@@ -1004,8 +1004,7 @@ final class AutocompleteControllerTests: XCTestCase {
 
   func testOAuthAccountSelectionClearsUnavailableLatchAndCompletesWithoutAPIKey() async {
     let env = MutableAutocompleteTestEnvironment()
-    let suite = "pensieve.tests.autocomplete-oauth.\(UUID().uuidString)"
-    defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    let (_, suite) = makeEphemeralDefaultsSuite(prefix: "pensieve.tests.autocomplete-oauth")
     let runtime = AIProviderRuntime(
       environment: env,
       laneChoiceSuiteName: suite

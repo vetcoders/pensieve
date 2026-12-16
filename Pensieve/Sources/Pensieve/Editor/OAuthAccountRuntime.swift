@@ -348,7 +348,10 @@ struct OAuthAccountTokens: Codable, Equatable, Sendable {
     else {
       return [:]
     }
-    let keysObject = (root["keys"] as? [String: Any]) ?? root
+    let keysObject =
+      (root["keys"] as? [String: Any])
+      ?? (root["entries"] as? [String: Any])
+      ?? root
     var result: [OAuthAccountProvider: OAuthAccountTokens] = [:]
     for provider in OAuthAccountProvider.allCases {
       guard let entry = keysObject[provider.tokenEnvironmentKey] else { continue }
@@ -610,22 +613,31 @@ final class KeychainOAuthAccountTokenStore: OAuthAccountTokenStoring {
       if let tokenObject = try? JSONSerialization.jsonObject(with: encoded) as? [String: Any] {
         for bundleKey in [Self.bundleAccount, "CODESCRIBE_KEYCHAIN_BUNDLE_V1"] {
           guard
-            let rawBundle = environment.value(forKey: bundleKey),
-            let bundleData = rawBundle.data(using: .utf8),
+            let rawBundle = environment.value(forKey: bundleKey)
+          else { continue }
+          let trimmedRaw = rawBundle.trimmingCharacters(in: .whitespacesAndNewlines)
+          let wasBase64 = trimmedRaw.hasPrefix("b64:")
+          let decodedPayload = OAuthAccountTokens.decodeSecretPayload(rawBundle)
+          guard
+            let bundleData = decodedPayload.data(using: .utf8),
             var bundleObject = try? JSONSerialization.jsonObject(with: bundleData)
               as? [String: Any]
           else { continue }
-          var entries = (bundleObject["entries"] as? [String: Any]) ?? bundleObject
-          entries[provider.tokenEnvironmentKey] = tokenObject
-          if bundleObject["entries"] != nil {
+          if var keys = bundleObject["keys"] as? [String: Any] {
+            keys[provider.tokenEnvironmentKey] = tokenObject
+            bundleObject["keys"] = keys
+          } else if var entries = bundleObject["entries"] as? [String: Any] {
+            entries[provider.tokenEnvironmentKey] = tokenObject
             bundleObject["entries"] = entries
           } else {
-            bundleObject = entries
+            bundleObject[provider.tokenEnvironmentKey] = tokenObject
           }
           if let updatedData = try? JSONSerialization.data(withJSONObject: bundleObject),
-            let updatedString = String(data: updatedData, encoding: .utf8)
+            let updatedJSON = String(data: updatedData, encoding: .utf8)
           {
-            try? environment.setValue(updatedString, forKey: bundleKey)
+            let updatedValue =
+              wasBase64 ? "b64:\(updatedData.base64EncodedString())" : updatedJSON
+            try? environment.setValue(updatedValue, forKey: bundleKey)
           }
         }
       }
@@ -827,7 +839,8 @@ enum OAuthAccountRuntime {
     tokens: OAuthAccountTokens,
     inputItems: [[String: Any]],
     instructions: String,
-    timeoutInterval: TimeInterval
+    timeoutInterval: TimeInterval,
+    stream: Bool = true
   ) throws -> URLRequest {
     guard let url = URL(string: endpoint) else {
       throw AIModelError.modelError(msg: "completion LLM unavailable: invalid xAI OAuth endpoint")
@@ -835,14 +848,18 @@ enum OAuthAccountRuntime {
     var request = URLRequest(url: url, timeoutInterval: timeoutInterval)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    request.setValue(
+      stream ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
     request.setValue("Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization")
 
-    let body: [String: Any] = [
+    var body: [String: Any] = [
       "model": model,
       "instructions": instructions,
       "input": inputItems,
     ]
+    if stream {
+      body["stream"] = true
+    }
     request.httpBody = try JSONSerialization.data(withJSONObject: body)
     return request
   }
@@ -940,89 +957,41 @@ enum OAuthAccountRuntime {
     return request
   }
 
-  static func parseCodexOrResponsesOutput(from data: Data) throws -> (
-    text: String, responseID: String?
-  ) {
-    if let jsonObject = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-      return try parseResponsesJSONObject(jsonObject)
-    }
-    guard let raw = String(data: data, encoding: .utf8) else {
-      throw AIModelError.modelError(msg: "completion response was not valid UTF-8")
-    }
-    var deltas = ""
-    var doneText: String?
-    var completedObject: [String: Any]?
-    var responseID: String?
-    var streamError: String?
-
-    let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
-    for block in normalized.components(separatedBy: "\n\n") {
-      var eventName: String?
-      var dataLines: [String] = []
-      for line in block.split(separator: "\n", omittingEmptySubsequences: false) {
-        if line.hasPrefix("event:") {
-          eventName = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
-        } else if line.hasPrefix("data:") {
-          let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-          dataLines.append(payload)
-        }
+  static func parseCodexOrResponsesOutput(
+    from data: Data,
+    contentType: String? = nil
+  ) throws -> (text: String, responseID: String?) {
+    do {
+      let parsed = try ResponsesTransport.parseBufferedResponse(
+        data: data, contentType: contentType)
+      if parsed.text.isEmpty, let refusal = parsed.refusal {
+        throw AIModelError.modelError(
+          msg: "completion request failed: provider refused the request (\(refusal))")
       }
-      let joinedData = dataLines.joined(separator: "\n").trimmingCharacters(
-        in: .whitespacesAndNewlines)
-      guard !joinedData.isEmpty, joinedData != "[DONE]",
-        let eventData = joinedData.data(using: .utf8),
-        let event = try? JSONSerialization.jsonObject(with: eventData) as? [String: Any]
-      else {
-        continue
-      }
-      let type = (event["type"] as? String) ?? eventName ?? ""
-      if type == "response.created",
-        let resp = event["response"] as? [String: Any],
-        let id = resp["id"] as? String
-      {
-        responseID = id
-      } else if type == "response.output_text.delta",
-        let delta = event["delta"] as? String
-      {
-        deltas += delta
-      } else if type == "response.output_text.done",
-        let text = event["text"] as? String
-      {
-        doneText = text
-      } else if type == "response.completed",
-        let resp = event["response"] as? [String: Any]
-      {
-        completedObject = resp
-        if let id = resp["id"] as? String {
-          responseID = id
+      return (parsed.text, parsed.responseID)
+    } catch let error as AIModelError {
+      throw error
+    } catch let error as ResponsesTransportError {
+      switch error {
+      case .unfinishedResponse(let status, let detail):
+        if let detail, !detail.isEmpty {
+          throw AIModelError.modelError(
+            msg: "completion request failed: provider response is \(status): \(detail)")
         }
-      } else if type == "response.failed" || type == "error" || type == "response.error" {
-        if let resp = event["response"] as? [String: Any],
-          let err = resp["error"] as? [String: Any],
-          let msg = err["message"] as? String
-        {
-          streamError = msg
-        } else if let err = event["error"] as? [String: Any],
-          let msg = err["message"] as? String
-        {
-          streamError = msg
-        } else if let msg = event["message"] as? String {
-          streamError = msg
-        } else {
-          streamError = "upstream stream failed"
-        }
+        throw AIModelError.modelError(
+          msg: "completion request failed: provider response is \(status)")
+      case .streamFailed(let detail):
+        throw AIModelError.modelError(msg: "completion request failed: \(detail)")
+      case .refused(let detail):
+        throw AIModelError.modelError(
+          msg: "completion request failed: provider refused the request (\(detail))")
+      case .invalidUTF8:
+        throw AIModelError.modelError(msg: "completion response was not valid UTF-8")
+      default:
+        throw AIModelError.modelError(
+          msg: "completion request failed: \(error.localizedDescription)")
       }
     }
-
-    if let streamError, deltas.isEmpty, doneText == nil, completedObject == nil {
-      throw AIModelError.modelError(msg: "completion request failed: \(streamError)")
-    }
-    if let completedObject {
-      let parsed = try parseResponsesJSONObject(completedObject)
-      let finalText = parsed.text.isEmpty ? (doneText ?? deltas) : parsed.text
-      return (finalText, parsed.responseID ?? responseID)
-    }
-    return (doneText ?? deltas, responseID)
   }
 
   static func parseGoogleCCAResponse(from data: Data) throws -> String {
@@ -1154,41 +1123,6 @@ enum OAuthAccountRuntime {
     let lifetimeSeconds = (rawExpiresIn ?? 0) > 0 ? rawExpiresIn! : 3600
     updated.expiresAtUnix = Int64(Date().timeIntervalSince1970) + lifetimeSeconds
     return updated
-  }
-
-  private static func parseResponsesJSONObject(
-    _ json: [String: Any]
-  ) throws -> (text: String, responseID: String?) {
-    if let status = (json["status"] as? String)?
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-      .lowercased(),
-      !status.isEmpty,
-      status != "completed"
-    {
-      throw AIModelError.modelError(msg: "completion response was \(status)")
-    }
-    let responseID = (json["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    if let output = json["output"] as? [[String: Any]] {
-      var parts: [String] = []
-      for item in output {
-        guard let content = item["content"] as? [[String: Any]] else { continue }
-        for part in content {
-          let type = (part["type"] as? String) ?? "output_text"
-          if type == "output_text" || type == "text",
-            let text = part["text"] as? String
-          {
-            parts.append(text)
-          }
-        }
-      }
-      if !parts.isEmpty {
-        return (parts.joined(), responseID?.isEmpty == true ? nil : responseID)
-      }
-    }
-    if let outputText = json["output_text"] as? String {
-      return (outputText, responseID?.isEmpty == true ? nil : responseID)
-    }
-    return ("", responseID?.isEmpty == true ? nil : responseID)
   }
 
   static func urlFormEncode(_ string: String) -> String {

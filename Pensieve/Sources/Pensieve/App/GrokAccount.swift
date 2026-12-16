@@ -97,11 +97,12 @@ struct GrokAccountSnapshot: Equatable, Sendable {
 
   init(providers: [OAuthAccountStatus], assistiveProviderID: String) {
     let grok = providers.first { $0.id == GrokAccount.providerID }
+    let signedIn = grok?.accountSignedIn ?? false
     self.init(
-      isSignedIn: grok?.accountSignedIn ?? false,
+      isSignedIn: signedIn,
       isLoginConfigured: grok?.accountLoginEnabled ?? false,
       statusMessage: grok?.accountStatusMessage ?? "",
-      askUsesGrok: assistiveProviderID == GrokAccount.providerID,
+      askUsesGrok: assistiveProviderID == GrokAccount.providerID && signedIn,
       assistiveProviderID: assistiveProviderID)
   }
 

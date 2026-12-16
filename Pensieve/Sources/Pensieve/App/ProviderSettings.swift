@@ -16,6 +16,11 @@ protocol ProviderAPIKeyStoring: Sendable {
   func loadAPIKey() throws -> String?
   func storeAPIKey(_ apiKey: String) throws
   func deleteAPIKey() throws
+  func hasStoredAPIKey() -> Bool
+}
+
+extension ProviderAPIKeyStoring {
+  func hasStoredAPIKey() -> Bool { false }
 }
 
 protocol ProviderEnvironmentManaging: Sendable {
@@ -154,6 +159,19 @@ struct KeychainProviderAPIKeyStore: ProviderAPIKeyStoring {
     }
   }
 
+  /// Checks for the saved Keychain item using metadata only (`kSecReturnAttributes`,
+  /// never `kSecReturnData`), so startup presence detection never decrypts or mirrors
+  /// the secret into UI state.
+  func hasStoredAPIKey() -> Bool {
+    if AppSupportLocation.isRunningTests(), service == Self.service {
+      return false
+    }
+    var query = baseQuery
+    query[kSecReturnAttributes as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+  }
+
   private var baseQuery: [String: Any] {
     [
       kSecClass as String: kSecClassGenericPassword,
@@ -213,9 +231,25 @@ final class ProviderSettings: ObservableObject {
     "LLM_PROVIDER",
   ]
 
+  struct ActiveRouteSummary: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
+      case oauthAccount(providerName: String, hasFallbackChain: Bool)
+      case apiKey(routeLabel: String, isReady: Bool, isLocalEndpoint: Bool)
+      case inheritedEnvironment(routeLabel: String)
+      case unconfigured
+    }
+
+    let kind: Kind
+    let askRouteLabel: String
+    let statusText: String
+    let systemImage: String
+    let accessibilityIdentifier: String
+  }
+
   private static let endpointDefaultsKey = "Pensieve.completionProvider.endpoint"
   private static let modelDefaultsKey = "Pensieve.completionProvider.model"
   private static let providerShapeDefaultsKey = "Pensieve.completionProvider.shape"
+  private static let hasSavedAPIKeyDefaultsKey = "Pensieve.completionProvider.hasSavedAPIKey"
   private static let completionEndpointKey = "PENSIEVE_COMPLETION_ENDPOINT"
   private static let completionModelKey = "PENSIEVE_COMPLETION_MODEL"
   private static let completionAPIKey = "PENSIEVE_COMPLETION_API_KEY"
@@ -225,6 +259,7 @@ final class ProviderSettings: ObservableObject {
   @Published var endpoint: String
   @Published var model: String
   @Published var apiKey: String
+  @Published private(set) var hasSavedKeychainAPIKey: Bool
   @Published private(set) var saveStatus: String?
   @Published private(set) var lastError: String?
   @Published private(set) var discoveredModels: [DiscoveredProviderModel] = []
@@ -243,6 +278,7 @@ final class ProviderSettings: ObservableObject {
   private var discoveryTask: Task<Void, Never>?
   private let launchHadEndpointEnvironment: Bool
   private let launchHadModelEnvironment: Bool
+  private var didSaveExplicitConfiguration = false
 
   init(
     defaults: UserDefaults = .standard,
@@ -269,6 +305,13 @@ final class ProviderSettings: ObservableObject {
       defaults.string(forKey: Self.endpointDefaultsKey) ?? "")
     self.model = defaults.string(forKey: Self.modelDefaultsKey) ?? ""
     self.apiKey = ""
+    let keychainHasItem = keychain.hasStoredAPIKey()
+    let defaultsHint = defaults.bool(forKey: Self.hasSavedAPIKeyDefaultsKey)
+    if keychain is KeychainProviderAPIKeyStore && !AppSupportLocation.isRunningTests() {
+      self.hasSavedKeychainAPIKey = keychainHasItem
+    } else {
+      self.hasSavedKeychainAPIKey = keychainHasItem || defaultsHint
+    }
     self.saveStatus = nil
     self.lastError = nil
     self.launchHadEndpointEnvironment = Self.hasNonEmptyValue(
@@ -283,6 +326,152 @@ final class ProviderSettings: ObservableObject {
     }
   }
 
+  var isAPIKeyLanePinned: Bool {
+    GrokAccount.apiKeyLaneIsPinned(defaults)
+  }
+
+  var hasFallbackChainActive: Bool {
+    defaultFallbackChainEnabled || AIProviderRuntime.hasFallbackChainEnvironment(in: environment)
+  }
+
+  /// True when an API key is available for the active remote endpoint (typed in UI,
+  /// provided via environment, or saved in Keychain for a user-owned endpoint).
+  /// Respects the launch safety rule: never pairs a saved Keychain key with an
+  /// inherited developer environment endpoint/model or a loopback endpoint.
+  var hasEffectiveAPIKey: Bool {
+    if !trimmed(apiKey).isEmpty { return true }
+    let keySearch =
+      activeAPIKeyShape == .anthropicMessages
+      ? Self.anthropicAPIKeyEnvironmentKeys + Self.apiKeyEnvironmentKeys
+      : Self.apiKeyEnvironmentKeys
+    if Self.hasNonEmptyValue(in: keySearch, environment: environment) { return true }
+    let normalized = activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint)
+    guard !Self.isLocalProviderEndpoint(normalized) else { return false }
+    guard !usesInheritedEnvironmentAtLaunch || didSaveExplicitConfiguration else {
+      return false
+    }
+    return hasSavedKeychainAPIKey
+  }
+
+  /// Resolves the API key for an Ask request without ever reflecting the secret into
+  /// `self.apiKey`. Respects the launch boundary against pairing a saved Keychain
+  /// secret with an inherited developer environment endpoint/model or loopback host.
+  func resolvedAPIKeyForAsk() -> String? {
+    let typed = trimmed(apiKey)
+    if !typed.isEmpty { return typed }
+    let keySearch =
+      activeAPIKeyShape == .anthropicMessages
+      ? Self.anthropicAPIKeyEnvironmentKeys + Self.apiKeyEnvironmentKeys
+      : Self.apiKeyEnvironmentKeys
+    if let envKey = Self.firstNonEmptyValue(for: keySearch, in: environment) {
+      return envKey
+    }
+    let normalized = activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint)
+    guard !Self.isLocalProviderEndpoint(normalized) else { return nil }
+    guard !usesInheritedEnvironmentAtLaunch || didSaveExplicitConfiguration else {
+      return nil
+    }
+    guard let stored = try? keychain.loadAPIKey() else { return nil }
+    let cleaned = trimmed(stored)
+    return cleaned.isEmpty ? nil : cleaned
+  }
+
+  /// Canonical Ask provider configuration carrying `hasSavedAPIKey` so readiness survives
+  /// app restarts without mirroring the raw Keychain secret into SwiftUI view state.
+  var askProviderConfiguration: AskProviderConfiguration {
+    let shape = activeAPIKeyShape
+    return AskProviderConfiguration(
+      wire: shape.rawValue,
+      endpoint: shape.normalizeEndpoint(activeAPIKeyEndpoint),
+      model: activeAPIKeyModel,
+      apiKey: apiKey,
+      hasSavedAPIKey: hasEffectiveAPIKey)
+  }
+
+  /// Human-readable active Ask route label (e.g. `"assistant-medium · api.libraxis.com"`
+  /// or `"gpt-5.4 · Codex"`), ready for display in the Ask header and Settings.
+  var activeAskRouteLabel: String {
+    activeRouteSummary().askRouteLabel
+  }
+
+  func activeAskRouteLabel(
+    grok: GrokAccountSnapshot? = nil,
+    codex: CodexAccountSnapshot? = nil
+  ) -> String {
+    activeRouteSummary(grok: grok, codex: codex).askRouteLabel
+  }
+
+  /// Honest routing summary reflecting the actual active lane (OAuth vs API key vs
+  /// inherited environment) and whether a fallback chain is genuinely enabled.
+  func activeRouteSummary(
+    grok: GrokAccountSnapshot? = nil,
+    codex: CodexAccountSnapshot? = nil
+  ) -> ActiveRouteSummary {
+    if let oauth = activeOAuthProvider(grok: grok, codex: codex) {
+      let oauthModel = oauth.resolveModel(environment: environment)
+      let shortName: String
+      switch oauth {
+      case .openAIResponses: shortName = "Codex"
+      case .xAIResponses: shortName = "Grok"
+      case .googleGemini: shortName = "Gemini"
+      }
+      let routeLabel = "\(oauthModel) · \(shortName)"
+      let fallback = hasFallbackChainActive
+      let status =
+        fallback
+        ? "Ask and autocomplete use \(oauth.displayName) (fallback chain enabled)."
+        : "Ask and autocomplete use \(oauth.displayName)."
+      return ActiveRouteSummary(
+        kind: .oauthAccount(providerName: oauth.displayName, hasFallbackChain: fallback),
+        askRouteLabel: routeLabel,
+        statusText: status,
+        systemImage: "checkmark.seal.fill",
+        accessibilityIdentifier: "pensieve.provider.oauthActive")
+    }
+
+    let apiRouteLabel = Self.formatRouteLabel(
+      model: activeAPIKeyModel,
+      endpoint: activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint),
+      fallbackName: activeAPIKeyShape.displayName)
+
+    let hasExplicitDraft = !trimmed(endpoint).isEmpty && !trimmed(model).isEmpty
+    if hasExplicitDraft && (!usesInheritedEnvironmentAtLaunch || didSaveExplicitConfiguration) {
+      let normalized = providerShape.normalizeEndpoint(endpoint)
+      let isLocal = Self.isLocalProviderEndpoint(normalized)
+      let isReady = isLocal || hasEffectiveAPIKey
+      let status: String
+      if isLocal {
+        status = "Active route: \(apiRouteLabel) (local endpoint, no API key required)."
+      } else if isReady {
+        status = "Active route: \(apiRouteLabel) (API key ready)."
+      } else {
+        status = "Active route: \(apiRouteLabel) — add an API key to use Ask."
+      }
+      return ActiveRouteSummary(
+        kind: .apiKey(routeLabel: apiRouteLabel, isReady: isReady, isLocalEndpoint: isLocal),
+        askRouteLabel: apiRouteLabel,
+        statusText: status,
+        systemImage: isReady ? "checkmark.circle.fill" : "key.fill",
+        accessibilityIdentifier: "pensieve.provider.routeActive")
+    }
+
+    if usesInheritedEnvironmentAtLaunch {
+      return ActiveRouteSummary(
+        kind: .inheritedEnvironment(routeLabel: apiRouteLabel),
+        askRouteLabel: apiRouteLabel,
+        statusText: "Provider configured by environment: \(apiRouteLabel).",
+        systemImage: "terminal",
+        accessibilityIdentifier: "pensieve.provider.envActive")
+    }
+
+    return ActiveRouteSummary(
+      kind: .unconfigured,
+      askRouteLabel: apiRouteLabel,
+      statusText: "",
+      systemImage: "questionmark.circle",
+      accessibilityIdentifier: "pensieve.provider.unconfigured")
+  }
+
   var isOAuthAccountSignedIn: Bool {
     if OAuthAccountRuntime.hasSignedInAccount(in: environment, tokenStore: oauthTokenStore) {
       return true
@@ -294,23 +483,93 @@ final class ProviderSettings: ObservableObject {
   }
 
   var activeOAuthProviderDisplayName: String? {
-    guard !GrokAccount.apiKeyLaneIsPinned(defaults) else { return nil }
+    activeOAuthProvider()?.displayName
+  }
+
+  private func activeOAuthProvider(
+    grok: GrokAccountSnapshot? = nil,
+    codex: CodexAccountSnapshot? = nil
+  ) -> OAuthAccountProvider? {
+    guard !isAPIKeyLanePinned else { return nil }
+    let resolvedGrok = grok ?? (allowSharedAccountFallback ? GrokAccount.shared.snapshot : nil)
+    let resolvedCodex = codex ?? (allowSharedAccountFallback ? CodexAccount.shared.snapshot : nil)
+    if resolvedGrok?.askUsesGrok == true {
+      return .xAIResponses
+    }
+    if resolvedCodex?.askUsesCodex == true {
+      return .openAIResponses
+    }
     for provider in OAuthAccountRuntime.orderedProviders(in: environment, defaults: defaults) {
       if let tokens = oauthTokenStore.loadTokens(for: provider, environment: environment),
         tokens.hasUsableCredentials
       {
-        return provider.displayName
+        return provider
       }
     }
-    if allowSharedAccountFallback {
-      if GrokAccount.shared.snapshot.askUsesGrok || GrokAccount.shared.snapshot.isSignedIn {
-        return OAuthAccountProvider.xAIResponses.displayName
-      }
-      if CodexAccount.shared.snapshot.askUsesCodex || CodexAccount.shared.snapshot.isSignedIn {
-        return OAuthAccountProvider.openAIResponses.displayName
-      }
+    if resolvedGrok?.isSignedIn == true {
+      return .xAIResponses
+    }
+    if resolvedCodex?.isSignedIn == true {
+      return .openAIResponses
     }
     return nil
+  }
+
+  private var activeAPIKeyEndpoint: String {
+    if usesInheritedEnvironmentAtLaunch && !didSaveExplicitConfiguration,
+      let envEndpoint = Self.firstNonEmptyValue(
+        for: Self.endpointEnvironmentKeys, in: environment)
+    {
+      return envEndpoint
+    }
+    let current = trimmed(endpoint)
+    if !current.isEmpty { return current }
+    return Self.firstNonEmptyValue(for: Self.endpointEnvironmentKeys, in: environment) ?? ""
+  }
+
+  private var activeAPIKeyModel: String {
+    if usesInheritedEnvironmentAtLaunch && !didSaveExplicitConfiguration,
+      let envModel = Self.firstNonEmptyValue(for: Self.modelEnvironmentKeys, in: environment)
+    {
+      return envModel
+    }
+    let current = trimmed(model)
+    if !current.isEmpty { return current }
+    return Self.firstNonEmptyValue(for: Self.modelEnvironmentKeys, in: environment) ?? ""
+  }
+
+  private var activeAPIKeyShape: CompletionProviderShape {
+    if usesInheritedEnvironmentAtLaunch && !didSaveExplicitConfiguration {
+      return Self.providerShape(in: environment, endpoint: activeAPIKeyEndpoint)
+    }
+    return providerShape
+  }
+
+  nonisolated static func formatRouteLabel(
+    model: String,
+    endpoint: String,
+    fallbackName: String
+  ) -> String {
+    let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hostLabel: String? = {
+      guard let url = URL(string: endpoint), let host = url.host, !host.isEmpty else {
+        return nil
+      }
+      if let port = url.port {
+        return "\(host):\(port)"
+      }
+      return host
+    }()
+    switch (trimmedModel.isEmpty ? nil : trimmedModel, hostLabel) {
+    case (let m?, let h?):
+      return "\(m) · \(h)"
+    case (let m?, nil):
+      return m
+    case (nil, let h?):
+      return "\(fallbackName) · \(h)"
+    case (nil, nil):
+      return fallbackName
+    }
   }
 
   /// Autocomplete is configured when an explicit endpoint + model are set,
@@ -434,6 +693,8 @@ final class ProviderSettings: ObservableObject {
 
       if !apiKey.isEmpty {
         try keychain.storeAPIKey(apiKey)
+        defaults.set(true, forKey: Self.hasSavedAPIKeyDefaultsKey)
+        hasSavedKeychainAPIKey = true
       }
 
       defaults.set(endpoint, forKey: Self.endpointDefaultsKey)
@@ -442,6 +703,7 @@ final class ProviderSettings: ObservableObject {
       self.endpoint = endpoint
       self.model = model
       self.apiKey = apiKey
+      didSaveExplicitConfiguration = true
 
       try setManagedValue(endpoint, forKey: Self.completionEndpointKey)
       try setManagedValue(model, forKey: Self.completionModelKey)
@@ -464,6 +726,8 @@ final class ProviderSettings: ObservableObject {
     do {
       try keychain.deleteAPIKey()
       try removeManagedValueIfOwned(forKey: Self.completionAPIKey)
+      defaults.set(false, forKey: Self.hasSavedAPIKeyDefaultsKey)
+      hasSavedKeychainAPIKey = false
       apiKey = ""
       lastError = nil
       saveStatus = "Saved API key removed."
@@ -486,11 +750,9 @@ final class ProviderSettings: ObservableObject {
       persistedModel, aliases: Self.modelEnvironmentKeys, key: Self.completionModelKey)
     if !launchHadEndpointEnvironment && !launchHadModelEnvironment
       && !persistedEndpoint.isEmpty && !persistedModel.isEmpty
+      && Self.explicitProviderShape(in: environment) == nil
     {
-      try fillMissingEnvironmentValue(
-        providerShape.rawValue,
-        aliases: Self.providerShapeEnvironmentKeys,
-        key: Self.completionProviderKey)
+      try setManagedValue(providerShape.rawValue, forKey: Self.completionProviderKey)
     }
     // Never pair a saved secret with a developer-inherited endpoint/model: a
     // stale cloud key must not be sent to an unrelated local or test server.
@@ -580,14 +842,26 @@ final class ProviderSettings: ObservableObject {
     return nil
   }
 
+  nonisolated static func explicitProviderShape(
+    in environment: any ProviderEnvironmentManaging
+  ) -> CompletionProviderShape? {
+    for key in providerShapeEnvironmentKeys {
+      guard
+        let raw = environment.value(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !raw.isEmpty,
+        let shape = CompletionProviderShape(rawValue: raw)
+      else { continue }
+      return shape
+    }
+    return nil
+  }
+
   nonisolated static func providerShape(
     in environment: any ProviderEnvironmentManaging,
     endpoint: String
   ) -> CompletionProviderShape {
-    if let explicit = firstNonEmptyValue(for: providerShapeEnvironmentKeys, in: environment),
-      let shape = CompletionProviderShape(rawValue: explicit)
-    {
-      return shape
+    if let explicit = explicitProviderShape(in: environment) {
+      return explicit
     }
     let lowercased = endpoint.lowercased()
     if lowercased.contains("api.anthropic.com") || lowercased.hasSuffix("/v1/messages") {

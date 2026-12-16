@@ -125,6 +125,21 @@ final class AskPanelController: NSObject, NSWindowDelegate, ObservableObject {
     defaults?.set(id.uuidString, forKey: "pensieve.ask.activeThread")
   }
 
+  /// Deletes a saved or active thread from history and switches cleanly to the
+  /// most recent remaining thread (or mints a fresh one) if it was active.
+  @discardableResult
+  func deleteThread(_ id: UUID, fallbackContext: AskContext = .empty) -> Bool {
+    let wasActive = id == activeThreadID
+    let deleted = threads.deleteThread(id: id)
+    guard wasActive else { return deleted }
+    if let next = threads.historyRecords.first {
+      activateThread(next.id)
+    } else {
+      activateThread(threads.newThread(context: fallbackContext).id)
+    }
+    return deleted
+  }
+
   /// Both menu and AppKit quit paths must preserve the conversation before
   /// document consent can retire any other unsaved work. A failed write vetoes
   /// termination while the transcript and draft are still available in memory.
@@ -406,7 +421,26 @@ final class AskPanelController: NSObject, NSWindowDelegate, ObservableObject {
         }
       }
 
-      let panelSize = targetPresentation.preferredFloatSize
+      let panelSize: CGSize
+      if targetPresentation.isExpanded {
+        let minSize = NSSize(
+          width: AskSurfaceLayout.minimumPanelWidth,
+          height: AskSurfaceLayout.minimumPanelHeight)
+        if panel.minSize != minSize { panel.minSize = minSize }
+        if panel.contentMinSize != minSize { panel.contentMinSize = minSize }
+        panelSize = targetPresentation.preferredFloatSize
+      } else {
+        let collapsedHeight = AskSurfaceLayout.collapsedPanelHeight(
+          width: targetPresentation.preferredFloatSize.width)
+        let minSize = NSSize(
+          width: AskSurfaceLayout.minimumPanelWidth,
+          height: min(AskSurfaceLayout.minimumPanelHeight, collapsedHeight))
+        if panel.minSize != minSize { panel.minSize = minSize }
+        if panel.contentMinSize != minSize { panel.contentMinSize = minSize }
+        panelSize = CGSize(
+          width: targetPresentation.preferredFloatSize.width,
+          height: collapsedHeight)
+      }
       if panel.contentView?.bounds.size != panelSize {
         panel.setContentSize(panelSize)
       }

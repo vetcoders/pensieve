@@ -72,9 +72,10 @@ final class WorkingSetDurabilityAtQuitTests: XCTestCase {
   /// Asserted through the latch (`isClosedForTermination`), which `run()` can only reach by having
   /// gone through the drain first.
   func testAStalledWorkingSetFlushCannotConsumeTheDrainBudget() async throws {
-    let blocking = try XCTUnwrap(
-      BlockingFlushDefaults(suiteName: EphemeralDefaults.suiteName(prefix: "PensieveStalledFlush")))
-    // Released before anything else can be torn down, so the parked thread is never stranded.
+    let suiteName = EphemeralDefaults.suiteName(prefix: "PensieveStalledFlush")
+    addTeardownBlock { EphemeralDefaults.destroy(suiteName: suiteName) }
+    let blocking = try XCTUnwrap(BlockingFlushDefaults(suiteName: suiteName))
+    // Released before anything else can be torn down (LIFO), so the parked thread is never stranded.
     addTeardownBlock { blocking.releaseFlush() }
     let fixture = try makeFixture(defaults: blocking, workingSetFlushTimeout: 0.2)
 

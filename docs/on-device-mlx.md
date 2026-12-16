@@ -11,27 +11,54 @@ messages over a private bundled NSXPC connection. The app does not open model fi
   previous connection was interrupted.
 - `priority_class` is derived from the operation. Transcription and speech detection are audio.
   Generation, embeddings and speech synthesis currently enter the text queue. An audio request
-  moves ahead of queued text and cancels an active generation. A job retains its GPU slot until
-  its producer drains, so audio can still wait for an in-flight Metal prefill or kernel.
+  moves ahead of queued text and cancels an active generation or embedding (`.generate` /
+  `.embed`). A job retains its GPU slot until its producer drains, so audio can still wait for an
+  in-flight Metal prefill or kernel.
 - `cancel` is scoped to the connection's request. Closing the connection also cancels it. After
   preemption the generation consumer sees a terminal error, and the next inference starts after
   the cancelled producer has drained. No generation events arrive after the terminal event.
 - `residency_hint` is `keep-warm` or `evict-after`. The process holds one model. Model switches drop
   the previous model before opening new weights. A 300-second idle interval exits the process.
 - The service caps its reusable Metal cache at 64 MiB on hosts with up to 24 GiB and 256 MiB above
-  that. A warning clears the cache. Critical pressure cancels generation, rejects waiting text
-  and preserves audio until the queued and active audio work settles, then exits the process.
+  that. A warning clears the cache. Critical pressure cancels active generation or embedding,
+  rejects waiting text and preserves audio until the queued and active audio work settles, then
+  exits the process.
 - The service checks that the model's config and cached weight files can be read inside XPC.
   Transcription takes at most 28 seconds of 16 kHz mono Float32 samples. Its request requires
   `pl-PL` or `en-US`, mapped to Whisper's `pl` or `en`. Whisper word timestamps are carried through
   when alignment exists. The synthesis request carries text, voice, and language.
-- Before a cold model load the service runs `memory_pressure -Q`. It refuses the load when
-  the probe fails or reports under 15% system-wide memory free.
+- Before a cold model load the service checks system-wide available memory via `host_statistics64`
+  (`MLXServiceRuntime.MLXMemoryGate`). It refuses the load when the probe fails or reports under
+  15% memory free.
 
-The process and cancellation terminology follows the shared runtime direction in x9bus PR 145.
+The service delegates model loading, Metal cache limits, memory gating, and inference runners to
+the shared `MLXServiceRuntime` / `MLXServiceContract` targets in `LibraxisAI/mlx-swift-lm`.
 Pensieve resolves and downloads models inside XPC. x9bus passes a resolved model directory to
 its worker. Pensieve also uses a single resident model rather than independent audio and text
 Metal streams.
+
+## Workspace Search (Pure SQLite FTS5 + BM25)
+
+Workspace search (sidebar) and Ask's `workspace_search` tool share one pure-SQLite FTS5 + BM25
+engine owned by `IndexDatabase` and `SearchQueryEngine`. Pensieve does **not** run automatic
+background MLX embeddings (`BAAI/bge-small-en-v1.5`) or Apple `NaturalLanguage` vector scans, so
+`PensieveMLXService.xpc` stays dedicated to Whisper dictation, Kokoro synthesis, and explicit
+on-device Ask with zero background CPU/ANE/GPU churn and zero vector chunk bloat.
+
+- **Canonical folded FTS5 index (`document_fts`)** — contentless (`content=''`,
+  `contentless_delete=1`, no duplicated body storage) with `unicode61 remove_diacritics 2`,
+  SQL-level stroke folding (`ł/Ł -> l`, `ø/Ø -> o`, `đ/Đ -> d`), and fence-aware extracted
+  Markdown `headings`, weighted in `bm25(document_fts, 10.0, 4.0, 5.0, 1.0)` (`title`, `path`,
+  `headings`, `body`).
+- **Two-stage lexical ranking** — Stage 1 runs strict folded `AND` prefix queries for exact symbol
+  and keyword precision; Stage 2 strips Polish/English stopwords, applies conservative Polish and
+  English inflectional suffix stemming, and relaxes multi-concept queries with `minimumShouldMatch`
+  and distinct-concept coverage scoring.
+- **Upgrade hygiene** — migrations `b2_v5_purge_legacy_mlx_embeddings` and
+  `b2_v6_canonical_folded_bm25_fts` purge legacy vector chunks and `document_embedding_state`, and
+  `IndexDatabase.garbageCollectWorkspaces` deduplicates canonical workspace paths, prunes
+  missing/temporary workspaces, and reclaims freed space via `incremental_vacuum` or bounded
+  `VACUUM`.
 
 ## Dictation Tafla
 
