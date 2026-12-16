@@ -1485,6 +1485,7 @@ final class FolderManager {
     // `scheduleIndexMaintenance(after:)`.
     indexUpdateTask?.cancel()
     workspaceIndexWriteTask?.cancel()
+    indexDatabase.cancelSemanticBackfill()
     // Closing a workspace is the quietest moment the index ever gets: no watcher, and whatever
     // writes are still queued are drained before the compaction runs. Bound the WAL and reclaim
     // freed pages here so the storm of a workspace's lifetime does not survive into the next one.
