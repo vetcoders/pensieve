@@ -708,6 +708,7 @@ private struct RecoveredDraftRow: View {
 private struct AskSurfaceHost: View {
   @Environment(AppState.self) private var appState
   @EnvironmentObject private var controller: AppController
+  @EnvironmentObject private var themeManager: ThemeManager
   @ObservedObject var providerSettings: ProviderSettings
   @ObservedObject var askThreads: AskThreadStore
   let threadID: UUID
@@ -746,14 +747,28 @@ private struct AskSurfaceHost: View {
     usesAccountProvider ? nil : AskEndpointContext(configuration: apiConfiguration)
   }
 
+  private var approvalHeight: CGFloat {
+    guard let request = thread?.pendingApproval else { return 0 }
+    let payload = AskEditApprovalDiff.parse(summary: request.summary)
+    return AskEditApprovalDiff.recommendedHeight(for: payload)
+  }
+
   var body: some View {
-    AskSurface(presentation: $presentation, dockOwnerSize: ownerContentSize) { compact in
+    AskSurface(
+      presentation: $presentation,
+      dockOwnerSize: ownerContentSize,
+      approvalHeight: approvalHeight
+    ) { compact in
       newThreadMenu(compact: compact)
       historyMenu
       AskProviderHeader(
         grokAccount: grokAccount, codexAccount: codexAccount,
         apiKey: providerSettings.apiKey, apiKeyProvider: providerSettings.providerShape,
-        readinessContext: readinessContext, isStreaming: thread?.isBusy ?? false,
+        readinessContext: readinessContext,
+        activeProvider: provider,
+        model: providerSettings.model,
+        endpoint: apiConfiguration.endpoint,
+        isStreaming: thread?.isBusy ?? false,
         compact: compact)
     } transcript: {
       if let thread {
@@ -764,26 +779,22 @@ private struct AskSurfaceHost: View {
           }
         }
       }
+    } approval: {
+      if let thread {
+        AskThreadObservation(thread: thread) { observed in
+          if let request = observed.pendingApproval {
+            AskEditApprovalView(
+              request: request,
+              tokens: themeManager.skin.tokens,
+              onDecline: { observed.resolveApproval(request, approved: false) },
+              onApprove: { observed.resolveApproval(request, approved: true) })
+          }
+        }
+      }
     } composer: {
       if let thread {
         AskThreadObservation(thread: thread) { observed in
-          VStack(spacing: 4) {
-            if let request = observed.pendingApproval {
-              GroupBox("Allow this document edit?") {
-                VStack(alignment: .leading) {
-                  ScrollView {
-                    Text(request.summary).textSelection(.enabled).frame(
-                      maxWidth: .infinity, alignment: .leading)
-                  }.frame(maxHeight: 125)
-                  HStack {
-                    Button("Decline") { observed.resolveApproval(request, approved: false) }
-                    Button("Allow once") { observed.resolveApproval(request, approved: true) }
-                  }
-                }
-              }
-            }
-            composer(observed).composer
-          }
+          composer(observed).composer
         }
       }
     }
@@ -797,6 +808,11 @@ private struct AskSurfaceHost: View {
       conversation.replaceThread()
       if let thread { conversation.observe(turns: thread.turns) }
     }
+    .onChange(of: thread?.pendingApproval != nil) { _, hasApproval in
+      if hasApproval && !presentation.isExpanded {
+        presentation.isExpanded = true
+      }
+    }
   }
 
   private func composer(_ thread: AskThread) -> AskComposerView {
@@ -805,6 +821,7 @@ private struct AskSurfaceHost: View {
       readinessContext: readinessContext,
       providerError: grokAccount.lastError ?? codexAccount.lastError,
       historyError: askThreads.historyError,
+      onSaveAsNote: saveAsNote,
       onSubmit: { [weak controller] prompt in
         guard let controller, askPanelController.activeThreadID == thread.id else { return false }
         guard
@@ -824,6 +841,32 @@ private struct AskSurfaceHost: View {
               ref, context: thread.context, controller: controller, isActive: isActive)
           })
       })
+  }
+
+  @discardableResult
+  private func saveAsNote(messages: [AskSelectedMessage], title: String?) -> Bool {
+    let markdown = AskMessageCopy.noteMarkdown(title: title, messages: messages)
+    let panel = NSSavePanel()
+    panel.allowedContentTypes = [
+      UTType(filenameExtension: "md"),
+      UTType(filenameExtension: "markdown"),
+      .plainText,
+    ].compactMap { $0 }
+    panel.canCreateDirectories = true
+    panel.directoryURL =
+      appState.documentURL?.deletingLastPathComponent()
+      ?? appState.workspaceRoots.first?.url
+    panel.nameFieldStringValue = AskMessageCopy.suggestedNoteFilename(title: title)
+    panel.prompt = "Save Note"
+    guard panel.runModal() == .OK, let url = panel.url else { return false }
+    do {
+      try markdown.write(to: url, atomically: true, encoding: .utf8)
+      controller.openFile(url: url)
+      return true
+    } catch {
+      appState.lastError = "Could not save Ask note: \(error.localizedDescription)"
+      return false
+    }
   }
 
   private func newThreadMenu(compact: Bool) -> some View {
@@ -861,14 +904,41 @@ private struct AskSurfaceHost: View {
   }
 
   private var historyMenu: some View {
-    Menu {
-      ForEach(askThreads.historyRecords.prefix(50)) { record in
-        Button {
-          askPanelController.activateThread(record.id)
-        } label: {
-          Text(
-            record.turns.first(where: { $0.role == .user })?.text.prefix(60).description
-              ?? "New conversation")
+    let records = Array(askThreads.historyRecords.prefix(50))
+    let now = Date()
+    return Menu {
+      if records.isEmpty {
+        Text("No previous threads")
+      } else {
+        ForEach(records) { record in
+          Button {
+            askPanelController.activateThread(record.id)
+          } label: {
+            if record.id == threadID {
+              Label(
+                AskHistoryPresentation.menuLabel(for: record, relativeTo: now),
+                systemImage: "checkmark")
+            } else {
+              Text(AskHistoryPresentation.menuLabel(for: record, relativeTo: now))
+            }
+          }
+        }
+        Divider()
+        if records.contains(where: { $0.id == threadID }) {
+          Button("Delete current thread", systemImage: "trash", role: .destructive) {
+            askPanelController.deleteThread(
+              threadID, fallbackContext: AskContextSelection.current(in: appState))
+          }
+        }
+        Menu("Delete thread…", systemImage: "trash") {
+          ForEach(records) { record in
+            Button(role: .destructive) {
+              askPanelController.deleteThread(
+                record.id, fallbackContext: AskContextSelection.current(in: appState))
+            } label: {
+              Text(AskHistoryPresentation.menuLabel(for: record, relativeTo: now))
+            }
+          }
         }
       }
     } label: {
@@ -876,12 +946,21 @@ private struct AskSurfaceHost: View {
     }
     .menuStyle(.borderlessButton)
     .fixedSize()
+    .help("Browse or delete previous Ask threads")
     .accessibilityLabel("Previous threads")
     .accessibilityIdentifier("pensieve.ask.history")
   }
 
   private func contextChips(_ context: AskContext) -> some View {
-    ScrollView(.horizontal) {
+    let outsideFile = AskContextMembership.activeFileOutsideContext(
+      context: context,
+      hasEditableBuffer: appState.documentHasEditableBuffer,
+      activeDocument: appState.documentSession.document,
+      activeDraftID: appState.documentSession.askThreadID,
+      activeTitle: appState.documentTitle)
+    let warningColor = Color(nsColor: themeManager.skin.tokens.warning.nsColor)
+
+    return ScrollView(.horizontal) {
       HStack(spacing: 6) {
         if context.roots.isEmpty && context.files.isEmpty && context.draftID == nil {
           contextChip(
@@ -896,11 +975,35 @@ private struct AskSurfaceHost: View {
         ForEach(context.files) { file in
           contextChip(file.url.lastPathComponent, symbol: "doc.text", detail: file.url.path)
         }
+        if let outsideFile {
+          HStack(spacing: 6) {
+            Label("\(outsideFile) not in context", systemImage: "exclamationmark.circle")
+              .foregroundStyle(warningColor)
+            Button("New thread with current file") {
+              askPanelController.newThread(context: AskContextSelection.document(in: appState))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color(nsColor: themeManager.skin.tokens.legibleAccent))
+            .accessibilityIdentifier("pensieve.ask.newThreadCurrentFile")
+          }
+          .font(.system(size: 10.5, weight: .medium))
+          .padding(.horizontal, 7)
+          .padding(.vertical, 3)
+          .background(warningColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+          .overlay {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+              .strokeBorder(warningColor.opacity(0.4), lineWidth: 1)
+          }
+          .help(
+            "The open editor file (\(outsideFile)) is outside this thread's immutable context."
+          )
+          .accessibilityIdentifier("pensieve.ask.contextDrift")
+        }
       }
       .padding(.horizontal, 12)
     }
     .scrollIndicators(.hidden)
-    .frame(height: 24)
+    .frame(height: 26)
     .accessibilityIdentifier("pensieve.ask.context")
   }
 

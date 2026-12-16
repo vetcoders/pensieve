@@ -145,6 +145,53 @@ final class AskSurfaceLayoutTests: XCTestCase {
     XCTAssertEqual(hiddenEditor, minimum.height - 26, accuracy: 0.01)
   }
 
+  func testAllocateHostedRespectsCollapsedStateInFloatingAndDockedModes() {
+    var floatingCollapsed = AskPresentationState.expandedDefault
+    floatingCollapsed.mode = .floating
+    floatingCollapsed.isExpanded = false
+
+    let hostedFloat = AskSurfaceLayout.allocateHosted(
+      content: CGSize(width: 640, height: 520),
+      presentation: floatingCollapsed)
+    XCTAssertEqual(hostedFloat.transcript.height, 0, accuracy: 0.01)
+    XCTAssertEqual(hostedFloat.chrome.height, AskSurfaceLayout.compactChromeHeight, accuracy: 0.01)
+    XCTAssertLessThanOrEqual(hostedFloat.composer.height, AskSurfaceLayout.composerMaxHeight)
+    XCTAssertTrue(hostedFloat.controls.contains { $0.role == .alwaysOnTop })
+
+    var dockedCollapsed = AskPresentationState.expandedDefault
+    dockedCollapsed.mode = .docked
+    dockedCollapsed.isExpanded = false
+    let hostedDock = AskSurfaceLayout.allocateHosted(
+      content: CGSize(width: 900, height: AskSurfaceLayout.collapsedDockHeight),
+      presentation: dockedCollapsed)
+    XCTAssertEqual(hostedDock.transcript.height, 0, accuracy: 0.01)
+    XCTAssertEqual(hostedDock.composer.height, AskSurfaceLayout.composerMaxHeight, accuracy: 0.01)
+  }
+
+  func testNaturalComposerHeightReturnsUnusedSpaceToTranscript() {
+    let defaultLayout = AskSurfaceLayout.allocateHosted(
+      content: CGSize(width: 900, height: 398),
+      presentation: .expandedDefault)
+    let compactComposerLayout = AskSurfaceLayout.allocateHosted(
+      content: CGSize(width: 900, height: 398),
+      presentation: .expandedDefault,
+      composerHeight: 54)
+    XCTAssertEqual(compactComposerLayout.composer.height, 54, accuracy: 0.01)
+    XCTAssertEqual(
+      compactComposerLayout.transcript.height - defaultLayout.transcript.height,
+      AskSurfaceLayout.composerMaxHeight - 54,
+      accuracy: 0.01)
+  }
+
+  func testCollapsedPanelHeightHonorsCompactHeaderWidth() {
+    let narrow = AskSurfaceLayout.collapsedPanelHeight(width: 500)
+    let wide = AskSurfaceLayout.collapsedPanelHeight(width: 800)
+    XCTAssertEqual(
+      narrow - wide,
+      AskSurfaceLayout.compactChromeHeight - AskSurfaceLayout.chromeHeight,
+      accuracy: 0.01)
+  }
+
   private func editorAfterHide(_ state: AskPresentationState, content: CGSize) -> CGFloat {
     var copy = state
     XCTAssertEqual(copy.apply(.hide, content: content), .concealed)
