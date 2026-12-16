@@ -738,10 +738,7 @@ private struct AskSurfaceHost: View {
       : codexAccount.snapshot.askProvider(apiKey: providerSettings.apiKey)
   }
   private var apiConfiguration: AskProviderConfiguration {
-    AskProviderConfiguration(
-      wire: providerSettings.providerShape.rawValue,
-      endpoint: providerSettings.providerShape.normalizeEndpoint(providerSettings.endpoint),
-      model: providerSettings.model, apiKey: providerSettings.apiKey)
+    providerSettings.askProviderConfiguration
   }
   private var readinessContext: AskEndpointContext? {
     usesAccountProvider ? nil : AskEndpointContext(configuration: apiConfiguration)
@@ -766,7 +763,7 @@ private struct AskSurfaceHost: View {
         apiKey: providerSettings.apiKey, apiKeyProvider: providerSettings.providerShape,
         readinessContext: readinessContext,
         activeProvider: provider,
-        model: providerSettings.model,
+        model: apiConfiguration.model,
         endpoint: apiConfiguration.endpoint,
         isStreaming: thread?.isBusy ?? false,
         compact: compact)
