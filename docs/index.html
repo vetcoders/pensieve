@@ -6,9 +6,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Pensieve — Markdown Editor for macOS | Vetcoders</title>
   <meta name="description"
-    content="Pensieve is a Markdown editor for macOS: live preview, workspace search, backlinks, a table formatter, reading themes, Word DOCX export, and DOCX/PDF import back to Markdown." />
+    content="Pensieve is a native Markdown editor for macOS: live preview, workspace search, backlinks, Find &amp; Replace, Ask — an assistant that edits the open document with native Undo — plus Word DOCX export and DOCX/PDF import back to Markdown." />
   <meta name="keywords"
-    content="Pensieve, macOS Markdown editor, Markdown preview, table formatter, DOCX export, PDF import, Vetcoders" />
+    content="Pensieve, macOS Markdown editor, Markdown preview, AI writing assistant, local LLM, table formatter, DOCX export, PDF import, Vetcoders" />
   <meta name="author" content="Vetcoders" />
   <meta name="robots" content="index,follow" />
   <meta name="theme-color" content="#f7f7f2" media="(prefers-color-scheme: light)" />
@@ -18,14 +18,14 @@
   <meta property="og:url" content="https://pensieve.vetcoders.io/" />
   <meta property="og:title" content="Pensieve — Markdown Editor for macOS" />
   <meta property="og:description"
-    content="A Markdown editor for macOS with live preview, search, backlinks, a table formatter, reading themes, Word DOCX export, and DOCX/PDF import." />
+    content="A native Markdown editor for macOS with live preview, search, backlinks, Ask in the document, and a Word/PDF bridge." />
   <meta property="og:image" content="https://pensieve.vetcoders.io/Pensieve.png" />
   <meta property="og:image:width" content="2020" />
   <meta property="og:image:height" content="1368" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Pensieve — Markdown Editor for macOS" />
   <meta name="twitter:description"
-    content="A Markdown editor for macOS. Preview, search, backlinks, and a Word/PDF bridge." />
+    content="A native Markdown editor for macOS. Preview, search, backlinks, Ask, and a Word/PDF bridge." />
   <meta name="twitter:image" content="https://pensieve.vetcoders.io/Pensieve.png" />
   <link rel="canonical" href="https://pensieve.vetcoders.io/" />
   <link rel="icon" href="./pensieve-icon-128.png" />
@@ -39,9 +39,9 @@
         "applicationCategory": "Productivity",
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "downloadUrl": "https://github.com/vetcoders/pensieve/releases/latest/download/Pensieve.dmg",
-        "softwareVersion": "0.6.0",
+        "softwareVersion": "0.7.1",
         "author": { "@type": "Organization", "name": "Vetcoders", "url": "https://github.com/vetcoders" },
-        "description": "Markdown editor for macOS: live preview, workspace search, backlinks, a table formatter, reading themes, Word DOCX export, and DOCX/PDF import back to Markdown."
+        "description": "Native Markdown editor for macOS: live preview, workspace search, backlinks, Find & Replace, Ask (an assistant that edits the open document with native Undo, local or remote models), Word DOCX export, and DOCX/PDF import back to Markdown."
       }
     </script>
   <style>
@@ -671,6 +671,209 @@
       color: var(--red);
     }
 
+    /* ── Hero chips ───────────────────────────────────────── */
+    .hero-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 22px 0 0;
+      padding: 0;
+      list-style: none;
+    }
+
+    .hero-chips li {
+      padding: 5px 12px;
+      border: 1px solid var(--rule);
+      border-radius: 999px;
+      background: color-mix(in srgb, var(--panel) 70%, transparent);
+      color: var(--muted);
+      font-size: 0.84rem;
+      font-weight: 600;
+    }
+
+    .hero-chips code,
+    .new-card code,
+    .ask-points code,
+    .ask-mock code {
+      font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.88em;
+    }
+
+    .fm-ask {
+      background: linear-gradient(135deg, var(--blue), var(--green));
+    }
+
+    .fm-find {
+      background: var(--muted);
+      font-size: 1rem;
+      font-weight: 800;
+    }
+
+    /* ── Ask band ─────────────────────────────────────────── */
+    .ask-band {
+      background:
+        radial-gradient(760px 420px at 92% 20%,
+          color-mix(in srgb, var(--green) 9%, transparent),
+          transparent 70%);
+    }
+
+    .ask-layout {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(320px, 0.95fr);
+      gap: 56px;
+      align-items: center;
+    }
+
+    .ask-points {
+      display: grid;
+      gap: 12px;
+      margin: 26px 0 0;
+      padding: 0;
+      list-style: none;
+      color: var(--muted);
+      max-width: 60ch;
+    }
+
+    .ask-points li {
+      padding-left: 18px;
+      border-left: 2px solid var(--rule);
+    }
+
+    .ask-points b {
+      color: var(--ink);
+    }
+
+    .ask-mock {
+      overflow: hidden;
+      border: 1px solid var(--rule);
+      border-radius: 14px;
+      background: var(--panel);
+      box-shadow: var(--shadow);
+      font-size: 0.94rem;
+    }
+
+    .ask-mock-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--rule);
+      color: var(--muted);
+      font-size: 0.82rem;
+    }
+
+    .ask-mock-bar .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--green) 22%, transparent);
+    }
+
+    .ask-mock-bar .ask-scope {
+      flex: 1;
+    }
+
+    .ask-pin {
+      padding: 2px 9px;
+      border: 1px solid var(--rule);
+      border-radius: 999px;
+      font-size: 0.72rem;
+      font-weight: 700;
+    }
+
+    .ask-turn {
+      padding: 16px 18px 4px;
+    }
+
+    .ask-turn .role {
+      display: block;
+      margin-bottom: 4px;
+      color: var(--muted);
+      font-size: 0.7rem;
+      font-weight: 800;
+      letter-spacing: 0.1em;
+      text-transform: uppercase;
+    }
+
+    .ask-reply .role {
+      color: var(--blue);
+    }
+
+    .ask-turn p {
+      margin-bottom: 10px;
+    }
+
+    .ask-turn .chip,
+    .ask-turn .receipt {
+      display: inline-block;
+      margin-bottom: 12px;
+      padding: 3px 10px;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--ink) 6%, transparent);
+      color: var(--muted);
+      font-size: 0.78rem;
+      font-weight: 600;
+    }
+
+    .ask-turn .receipt {
+      color: var(--green);
+    }
+
+    .ask-turn pre {
+      overflow-x: auto;
+      margin: 0 0 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      font-family: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+      line-height: 1.6;
+    }
+
+    .ask-turn .del {
+      color: #e08a76;
+      text-decoration: line-through;
+      text-decoration-color: rgba(224, 138, 118, 0.5);
+    }
+
+    .ask-turn .add {
+      color: #9cb884;
+    }
+
+    .ask-composer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin: 8px 14px 14px;
+      padding: 10px 14px;
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    .ask-composer kbd {
+      padding: 1px 7px;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      font-family: inherit;
+      font-size: 0.8rem;
+    }
+
+    .source-command .prompt {
+      color: rgba(248, 248, 244, 0.45);
+      user-select: none;
+    }
+
+    @media (max-width: 920px) {
+      .ask-layout {
+        grid-template-columns: 1fr;
+        gap: 40px;
+      }
+    }
+
     /* ── Reveal on scroll ─────────────────────────────────── */
     .reveal {
       opacity: 0;
@@ -693,6 +896,7 @@
       .btn,
       .feature-card,
       .new-card,
+      .ask-mock,
       .workspace-shot {
         transition: none;
       }
@@ -733,6 +937,10 @@
         font-size: 0.86rem;
       }
 
+      .nav-links a[href^="#"]:not(.nav-cta) {
+        display: none;
+      }
+
       section {
         padding: 60px 0;
       }
@@ -767,6 +975,7 @@
     </a>
     <div class="nav-links">
       <a href="#surface">Surface</a>
+      <a href="#ask">Ask</a>
       <a href="#whatsnew">What’s new</a>
       <a href="https://github.com/vetcoders/pensieve">GitHub</a>
       <a class="nav-cta" href="#download">Download</a>
@@ -779,9 +988,10 @@
         <p class="eyebrow">Markdown editor for macOS</p>
         <h1>Your notes,<br />kept as source.</h1>
         <p class="hero-lead">
-          Pensieve is a Markdown editor for the Mac: live preview, workspace
-          search, backlinks — and a Word bridge that exports DOCX and brings
-          Word or PDF documents back as editable Markdown.
+          Pensieve is a native Markdown editor for the Mac: live preview,
+          workspace search and backlinks, a Word and PDF bridge — and Ask,
+          an assistant that reads and edits the document you have open,
+          with native Undo.
         </p>
         <div class="cta-row">
           <a class="btn btn-primary"
@@ -790,8 +1000,13 @@
           <a class="btn btn-secondary" href="https://github.com/vetcoders/pensieve/releases/latest">Release notes</a>
         </div>
         <p class="release-note">
-          Version <code id="hero-version">0.6.0</code> · macOS 15+ · Apple silicon
+          Version <code id="hero-version">0.7.1</code> · macOS 15+ · Apple silicon · Notarized
         </p>
+        <ul class="hero-chips" aria-label="Highlights">
+          <li>Plain <code>.md</code> on disk</li>
+          <li>Native AppKit + SwiftUI</li>
+          <li>No account required</li>
+        </ul>
       </div>
 
       <figure class="workspace-shot reveal" aria-label="Pensieve editor window">
@@ -811,12 +1026,12 @@
         <span>GitHub-flavored Markdown, tables, math, and diagrams.</span>
       </div>
       <div class="proof-item reveal">
-        <strong>Table formatter</strong>
-        <span>Markdown tables align and pad themselves as you edit.</span>
+        <strong>Ask, in the document</strong>
+        <span>Reads, searches, and edits the open file — Undo included.</span>
       </div>
       <div class="proof-item reveal">
-        <strong>Reading themes</strong>
-        <span>Swap the preview’s typography and palette per document.</span>
+        <strong>Find &amp; Replace</strong>
+        <span>Match Case and Whole Words, Unicode- and accent-aware.</span>
       </div>
       <div class="proof-item reveal">
         <strong>Word &amp; PDF bridge</strong>
@@ -842,20 +1057,89 @@
         <div class="feature-grid">
           <div class="feature-card reveal">
             <span class="feature-mark fm-md" aria-hidden="true">¶</span>
-            <span><b>Markdown</b><span>Source, split, and preview modes for the same file.</span></span>
+            <span><b>Markdown</b><span>Source, split, and preview modes for the same file — and the file stays plain
+                Markdown.</span></span>
           </div>
           <div class="feature-card reveal">
             <span class="feature-mark fm-search" aria-hidden="true">⌕</span>
-            <span><b>Search &amp; backlinks</b><span>Workspace index with backlinks one gesture away.</span></span>
+            <span><b>Search &amp; backlinks</b><span>A workspace index with backlinks one gesture away. Nested
+                workspaces are indexed once, not twice.</span></span>
           </div>
           <div class="feature-card reveal">
             <span class="feature-mark fm-agent" aria-hidden="true">☰</span>
-            <span><b>Tables &amp; themes</b><span>A table formatter that keeps up, and switchable reading
-                themes.</span></span>
+            <span><b>Tables &amp; themes</b><span>A table formatter that keeps up, and reading themes from
+                Parchment to dark.</span></span>
           </div>
           <div class="feature-card reveal">
             <span class="feature-mark fm-word" aria-hidden="true">⇄</span>
-            <span><b>Word bridge</b><span>DOCX export plus DOCX/PDF import back to Markdown.</span></span>
+            <span><b>Word bridge</b><span>DOCX export plus DOCX/PDF import back to Markdown, tables and code
+                included.</span></span>
+          </div>
+          <div class="feature-card reveal">
+            <span class="feature-mark fm-ask" aria-hidden="true">✦</span>
+            <span><b>Ask</b><span>An assistant scoped to the document or the whole workspace, docked or
+                floating.</span></span>
+          </div>
+          <div class="feature-card reveal">
+            <span class="feature-mark fm-find" aria-hidden="true">Aa</span>
+            <span><b>Find &amp; Replace</b><span>Literal matching with Match Case and Whole Words, on its own row
+                so it fits narrow windows.</span></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="ask-band" id="ask">
+      <div class="section-inner ask-layout">
+        <div class="reveal">
+          <div class="section-label">Ask</div>
+          <h2>An assistant that works on the page, not beside it.</h2>
+          <p class="section-copy">
+            Ask reads the end of a document, pages through search results,
+            and fetches the excerpts it needs instead of swallowing the whole
+            file. Its edits go through the editor, so they land in your
+            Undo history and follow the usual recovery and auto-save rules.
+          </p>
+          <ul class="ask-points">
+            <li><b>Docked or floating.</b> One conversation moves between the
+              document’s dock and a native panel, with Always-on-Top, keeping
+              its draft, attachments, and a live stream.</li>
+            <li><b>Images welcome.</b> Paste, drop, or pick images; they ride
+              with the turn and never leak bytes into your document.</li>
+            <li><b>Bring your own model.</b> A local endpoint on
+              <code>localhost</code> needs no API key; remote endpoints use a
+              key or an account sign-in.</li>
+            <li><b>Workspace scope.</b> Ask can open an indexed document and
+              work on its live buffer, unsaved text included.</li>
+          </ul>
+        </div>
+
+        <div class="ask-mock reveal" role="img"
+          aria-label="Illustration of the Ask panel: a question about a meeting note, a reply that tightens the summary, and an edit applied to the document">
+          <div class="ask-mock-bar">
+            <span class="dot" aria-hidden="true"></span>
+            <span class="ask-scope">Document · <i>standup-notes.md</i></span>
+            <span class="ask-pin">On top</span>
+          </div>
+          <div class="ask-turn">
+            <span class="role">You</span>
+            <p>Tighten the summary to three bullets and keep the action items.</p>
+            <span class="chip">whiteboard.png</span>
+          </div>
+          <div class="ask-turn ask-reply">
+            <span class="role">Ask</span>
+            <p>Done — I rewrote <code>## Summary</code> and left
+              <code>## Action items</code> untouched.</p>
+            <pre><span class="del">- We talked about the release and</span>
+<span class="del">  the landing page for a while</span>
+<span class="add">- 0.7.1 is ready to publish</span>
+<span class="add">- Landing page refreshed</span>
+<span class="add">- Next sync on Thursday</span></pre>
+            <span class="receipt">Edit applied · ⌘Z to undo</span>
+          </div>
+          <div class="ask-composer" aria-hidden="true">
+            <span>Ask about this document…</span>
+            <kbd>↩</kbd>
           </div>
         </div>
       </div>
@@ -864,30 +1148,46 @@
     <section class="whatsnew" id="whatsnew">
       <div class="section-inner">
         <div class="reveal">
-          <div class="section-label" id="release-label">Release 0.6.0</div>
+          <div class="section-label" id="release-label">Release 0.7.1</div>
           <h2>What’s new.</h2>
-          <p class="section-copy github-release-notes" id="github-release-notes">Notarized Developer ID build 0.6.0+44f395c2.
-
-SHA-256: 0f1c997a3afe19b51ec9e752e446082482c2816c8ee944a039d9873ad16e5706</p>
+          <p class="section-copy github-release-notes" id="github-release-notes">The 0.7 line rebuilds Ask around one conversation surface, adds Match Case and Whole Words to Find &amp; Replace, and settles the window chrome on the newest macOS.</p>
         </div>
         <div class="new-grid" id="release-highlights">
           <div class="new-card reveal">
             <span class="tagchip">Ask</span>
-            <h3>Edits the open document</h3>
-            <p>Ask can read, search, and edit the current document, including unsaved changes. Edits go through the
-              editor, with native Undo and Redo. Stop cancels the turn; leaving the document revokes access.</p>
+            <h3>One conversation, docked or floating</h3>
+            <p>A resizable dock that remembers its height, or a native floating panel with Always-on-Top. Moving
+              between them keeps the draft, attachments, and an active stream.</p>
           </div>
           <div class="new-card reveal">
-            <span class="tagchip">Engine</span>
-            <h3>The engine ships inside</h3>
-            <p>Pensieve keeps its own AI engine configuration, credentials, and conversation history. Ask does not need
-              the Codescribe app, its account, or a companion process.</p>
+            <span class="tagchip">Ask</span>
+            <h3>Real Markdown transcripts</h3>
+            <p>Headings, lists, tasks, code, and tables render natively, with role labels, full-source copy, and
+              follow-tail scrolling. Long answers page instead of stalling.</p>
           </div>
           <div class="new-card reveal">
-            <span class="tagchip">Known limits</span>
-            <h3>Still not qualified</h3>
-            <p>Dictation is not part of this release. Whole-document Rewrite has no input chunking or context-budget
-              check. Scroll stability and Ask’s live provider flow are not yet verified on an installed build.</p>
+            <span class="tagchip">Ask</span>
+            <h3>Images and local models</h3>
+            <p>Attach images by paste, drop, or picker. A loopback endpoint with a configured model is ready without
+              an API key, in document and workspace scope.</p>
+          </div>
+          <div class="new-card reveal">
+            <span class="tagchip">Editor</span>
+            <h3>Find &amp; Replace, sharper</h3>
+            <p>Match Case (<code>Aa</code>) and Whole Words (<code>Word</code>) switches. Matching stays literal,
+              keeps accents, and respects Unicode word boundaries.</p>
+          </div>
+          <div class="new-card reveal">
+            <span class="tagchip">macOS</span>
+            <h3>Calm chrome on macOS 26</h3>
+            <p>Compact titlebar controls, an edge-to-edge sidebar, flush Ask corners, and light themes like Parchment
+              without a stark white tab strip.</p>
+          </div>
+          <div class="new-card reveal">
+            <span class="tagchip">Under the hood</span>
+            <h3>Quieter and leaner</h3>
+            <p>Background tabs stop waking preview processes, workspace scans stay bounded, and older search indexes
+              migrate cleanly.</p>
           </div>
         </div>
       </div>
@@ -904,6 +1204,7 @@ SHA-256: 0f1c997a3afe19b51ec9e752e446082482c2816c8ee944a039d9873ad16e5706</p>
             checksum below matches the current build if you want to verify
             the download.
           </p>
+          <pre class="source-command" aria-label="Verify the download"><span class="prompt">$</span> shasum -a 256 ~/Downloads/Pensieve.dmg</pre>
         </div>
         <aside class="download-panel reveal" aria-label="Download details">
           <dl>
@@ -914,7 +1215,7 @@ SHA-256: 0f1c997a3afe19b51ec9e752e446082482c2816c8ee944a039d9873ad16e5706</p>
                    the visible version, these notes, and the checksum from that
                    same latest release when it can reach the GitHub API. -->
               <dt>Version</dt>
-              <dd>0.6.0</dd>
+              <dd>0.7.1</dd>
             </div>
             <div>
               <dt>Platform</dt>
@@ -935,7 +1236,7 @@ SHA-256: 0f1c997a3afe19b51ec9e752e446082482c2816c8ee944a039d9873ad16e5706</p>
                  SHA-256 of the DMG it just notarized (scripts/lib/landing-page.sh).
                  Keep exactly one checksum slot on the page and do not fill it by
                  hand — the release stamps it and then verifies it. -->
-          <div class="sha" id="release-sha"><b>SHA-256</b><br />0f1c997a3afe19b51ec9e752e446082482c2816c8ee944a039d9873ad16e5706</div>
+          <div class="sha" id="release-sha"><b>SHA-256</b><br />RELEASE-0-7-1-SHA256-FILLED-AT-PUBLISH-DO-NOT-SHIP-THIS-LINE</div>
         </aside>
       </div>
     </section>
@@ -947,6 +1248,7 @@ SHA-256: 0f1c997a3afe19b51ec9e752e446082482c2816c8ee944a039d9873ad16e5706</p>
       <span>
         <a href="https://github.com/vetcoders/pensieve">Source</a> ·
         <a href="https://github.com/vetcoders/pensieve/releases">Releases</a> ·
+        <a href="https://github.com/vetcoders/pensieve/blob/main/CHANGELOG.md">Changelog</a> ·
         <a href="https://github.com/vetcoders/pensieve/security">Security</a>
       </span>
     </div>
