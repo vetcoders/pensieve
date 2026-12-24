@@ -4,6 +4,20 @@ import GRDB
 import Synchronization
 import os
 
+/// Shared live root list for GC writers. `Mutex` cannot be copied out of
+/// `IndexDatabase`, so this box is what detached passes capture.
+private final class LiveWorkspaceRootStore: Sendable {
+  private let roots = Mutex<[URL]>([])
+
+  func snapshot() -> [URL] {
+    roots.withLock { $0 }
+  }
+
+  func replace(_ newRoots: [URL]) {
+    roots.withLock { $0 = newRoots }
+  }
+}
+
 @MainActor
 final class IndexDatabase {
   static let shared = IndexDatabase()
@@ -28,7 +42,9 @@ final class IndexDatabase {
   /// Live copy of `activeWorkspaceRootURLs` for GC writers that run off the
   /// main actor. Updated whenever the main-actor roots change so a pass can
   /// revalidate protection at the writer instead of trusting a stale snapshot.
-  private let liveWorkspaceRootURLs = Mutex<[URL]>([])
+  /// Held in a Sendable box because `Mutex` is noncopyable and cannot be
+  /// captured out of `self` into a detached writer.
+  private let liveWorkspaceRootURLs = LiveWorkspaceRootStore()
   private(set) var databaseURL: URL?
   private let configuredDatabaseURL: URL?
   private let searchIndexBatchSize: Int
@@ -1798,7 +1814,7 @@ final class IndexDatabase {
           in: pool,
           databaseURL: databaseURL,
           activeRootURLs: protectedRoots,
-          liveActiveRootURLs: { liveRoots.withLock { $0 } },
+          liveActiveRootURLs: { liveRoots.snapshot() },
           reclaimDiskSpace: false,
           allowFullVacuum: false,
           autoVacuumByteLimit: conversionByteLimit,
@@ -2328,7 +2344,7 @@ final class IndexDatabase {
         in: pool,
         databaseURL: dbURL,
         activeRootURLs: protectedRoots,
-        liveActiveRootURLs: { liveRoots.withLock { $0 } },
+        liveActiveRootURLs: { liveRoots.snapshot() },
         reclaimDiskSpace: reclaimDiskSpace,
         allowFullVacuum: allowFullVacuum,
         autoVacuumByteLimit: conversionLimit,
@@ -2810,7 +2826,7 @@ final class IndexDatabase {
         malloc_zone_pressure_relief(nil, 0)
       }.value
       activeWorkspaceRootURLs = roots
-      liveWorkspaceRootURLs.withLock { $0 = roots }
+      liveWorkspaceRootURLs.replace(roots)
       if automaticWorkspaceGCOnMaintenance, !didRunStartupGarbageCollection {
         didRunStartupGarbageCollection = true
         scheduleIndexWrite(ordering: .independent) { [weak self] in
