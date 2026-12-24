@@ -513,6 +513,103 @@ final class SearchBM25AndGCTests: XCTestCase {
       "controlled VACUUM must reclaim disk space freed by purging legacy BAAI vectors")
   }
 
+  func testWorkspaceGCKeepsMergedRegistryRowBesidePerRootOwner() async throws {
+    let sandbox = try Sandbox()
+    defer { sandbox.cleanup() }
+    let rootA = try sandbox.makeWorkspace(name: "root-a")
+    let rootB = try sandbox.makeWorkspace(name: "root-b")
+    let note = try sandbox.makeDocument(in: rootA, name: "keep.md", body: "keep merged registry")
+
+    let database = IndexDatabase(databaseURL: sandbox.databaseURL)
+    database.open()
+    database.index(document: note, body: "keep merged registry")
+
+    let perRootID = WorkspaceIdentity.make(rootURL: rootA, bookmarkData: nil).workspaceID
+    let mergedID = WorkspaceIdentity.make(roots: [rootA, rootB], bookmarkData: nil).workspaceID
+    XCTAssertNotEqual(perRootID, mergedID)
+
+    let writer = try DatabaseQueue(path: sandbox.databaseURL.path)
+    try await writer.write { db in
+      try db.execute(
+        sql: """
+          INSERT INTO workspaces (workspace_id, canonical_path, first_seen_at, last_seen_at, status)
+          VALUES (?, ?, 10, 40, 'active')
+          """,
+        arguments: [mergedID, rootA.path])
+      try db.execute(
+        sql: """
+          INSERT INTO scan_sessions
+            (workspace_id, started_at, finished_at, trigger, scanner_version)
+          VALUES (?, 10, 20, 'cold', 1)
+          """,
+        arguments: [mergedID])
+    }
+
+    let report = await database.garbageCollectWorkspaces(activeRootURLs: [rootA, rootB])
+    XCTAssertEqual(report.removedDuplicateWorkspaces, 0)
+
+    let remaining = try await writer.read { db in
+      try String.fetchAll(db, sql: "SELECT workspace_id FROM workspaces ORDER BY workspace_id")
+    }
+    XCTAssertTrue(remaining.contains(perRootID))
+    XCTAssertTrue(remaining.contains(mergedID), "merged registry metadata must survive per-root GC")
+    database.closeForTermination()
+  }
+
+  func testWorkspaceGCRevalidatesLiveRootsOpenedAfterThePassWasScheduled() async throws {
+    let sandbox = try Sandbox()
+    defer { sandbox.cleanup() }
+    let rootA = try sandbox.makeWorkspace(name: "root-a")
+    let rootB = try sandbox.makeWorkspace(name: "late-temp")
+    let noteA = try sandbox.makeDocument(in: rootA, name: "a.md", body: "alpha token")
+    let noteB = try sandbox.makeDocument(in: rootB, name: "b.md", body: "bravo token")
+
+    let database = IndexDatabase(databaseURL: sandbox.databaseURL)
+    database.open()
+    database.index(document: noteA, body: "alpha token")
+    database.index(document: noteB, body: "bravo token")
+
+    let identityB = WorkspaceIdentity.make(rootURL: rootB, bookmarkData: nil)
+    _ = await database.upsertWorkspace(
+      identity: identityB, roots: [rootB], documents: [noteB], appState: nil)
+
+    let report = await database.garbageCollectWorkspaces(activeRootURLs: [rootA])
+    XCTAssertEqual(report.removedTemporaryWorkspaces, 0)
+    XCTAssertEqual(
+      database.search(query: "bravo", documents: [noteB]).map(\.document), [noteB],
+      "a root that became live before the GC writer ran must stay searchable")
+    database.closeForTermination()
+  }
+
+  func testDeltaRemovesSearchRowWhenAModifiedFileExceedsTheSizeCap() async throws {
+    let sandbox = try Sandbox()
+    defer { sandbox.cleanup() }
+    let workspace = try sandbox.makeWorkspace(name: "size-cap")
+    let note = try sandbox.makeDocument(in: workspace, name: "note.md", body: "oldmarker stays")
+
+    let database = IndexDatabase(databaseURL: sandbox.databaseURL)
+    database.open()
+    database.index(document: note, body: "oldmarker stays")
+    XCTAssertEqual(database.search(query: "oldmarker", documents: [note]).map(\.document), [note])
+
+    let oversized = String(repeating: "x", count: 8 * 1024 * 1024 + 64)
+    try oversized.write(to: note.url, atomically: true, encoding: .utf8)
+    let didWrite = await database.updateSearchIndexInBackground(
+      upserting: [note], deletingPaths: [])
+    XCTAssertTrue(didWrite)
+    XCTAssertTrue(
+      database.search(query: "oldmarker", documents: [note]).isEmpty,
+      "an oversized replacement must drop the previous search row")
+
+    try "freshmarker returns".write(to: note.url, atomically: true, encoding: .utf8)
+    let restored = await database.updateSearchIndexInBackground(
+      upserting: [note], deletingPaths: [])
+    XCTAssertTrue(restored)
+    XCTAssertEqual(
+      database.search(query: "freshmarker", documents: [note]).map(\.document), [note])
+    database.closeForTermination()
+  }
+
   func testIndexDatabaseSkipsMultiMegabyteDumpFilesFromIngestion() async throws {
     let sandbox = try Sandbox()
     defer { sandbox.cleanup() }

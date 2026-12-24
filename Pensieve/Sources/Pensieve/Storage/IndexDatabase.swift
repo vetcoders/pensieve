@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import GRDB
+import Synchronization
 import os
 
 @MainActor
@@ -24,6 +25,10 @@ final class IndexDatabase {
   private let automaticWorkspaceGCOnMaintenance: Bool
   private var didRunStartupGarbageCollection = false
   private var activeWorkspaceRootURLs: [URL] = []
+  /// Live copy of `activeWorkspaceRootURLs` for GC writers that run off the
+  /// main actor. Updated whenever the main-actor roots change so a pass can
+  /// revalidate protection at the writer instead of trusting a stale snapshot.
+  private let liveWorkspaceRootURLs = Mutex<[URL]>([])
   private(set) var databaseURL: URL?
   private let configuredDatabaseURL: URL?
   private let searchIndexBatchSize: Int
@@ -1748,6 +1753,7 @@ final class IndexDatabase {
     let conversionByteLimit = effectiveAutoVacuumConversionByteLimit
     let runWorkspaceGC = reason == .workspaceClose && automaticWorkspaceGCOnMaintenance
     let protectedRoots = activeWorkspaceRootURLs
+    let liveRoots = liveWorkspaceRootURLs
     let latch = terminationLatch
     if let gate = maintenanceGateOverride { await gate(reason) }
 
@@ -1792,6 +1798,7 @@ final class IndexDatabase {
           in: pool,
           databaseURL: databaseURL,
           activeRootURLs: protectedRoots,
+          liveActiveRootURLs: { liveRoots.withLock { $0 } },
           reclaimDiskSpace: false,
           allowFullVacuum: false,
           autoVacuumByteLimit: conversionByteLimit,
@@ -2314,17 +2321,31 @@ final class IndexDatabase {
     let protectedRoots = activeRootURLs ?? activeWorkspaceRootURLs
     let conversionLimit = effectiveAutoVacuumConversionByteLimit
     let dbURL = databaseURL
+    let liveRoots = liveWorkspaceRootURLs
     let latch = terminationLatch
     return await Task.detached(priority: .utility) {
       Self.collectGarbage(
         in: pool,
         databaseURL: dbURL,
         activeRootURLs: protectedRoots,
+        liveActiveRootURLs: { liveRoots.withLock { $0 } },
         reclaimDiskSpace: reclaimDiskSpace,
         allowFullVacuum: allowFullVacuum,
         autoVacuumByteLimit: conversionLimit,
         latch: latch)
     }.value
+  }
+
+  private nonisolated static func uniqueWorkspaceRoots(_ roots: [URL]) -> [URL] {
+    var seen: Set<String> = []
+    var unique: [URL] = []
+    for root in roots {
+      let key = root.resolvingSymlinksInPath().standardizedFileURL.path
+      if seen.insert(key).inserted {
+        unique.append(root)
+      }
+    }
+    return unique
   }
 
   nonisolated static func canonicalWorkspacePath(_ rawPath: String) -> String {
@@ -2378,19 +2399,24 @@ final class IndexDatabase {
     in pool: DatabasePool,
     databaseURL: URL?,
     activeRootURLs: [URL],
+    liveActiveRootURLs: (@Sendable () -> [URL])? = nil,
     reclaimDiskSpace: Bool,
     allowFullVacuum: Bool,
     autoVacuumByteLimit: Int64,
     latch: TerminationLatch
   ) -> StorageGarbageCollectionReport {
     var report = StorageGarbageCollectionReport()
-    let activeStandardizedPaths = Set(activeRootURLs.map { $0.standardizedFileURL.path })
-    let activeResolvedPaths = Set(
-      activeRootURLs.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
 
     do {
       try pool.write { db in
         try abandonIfClosedForTermination(latch)
+        // Re-read protected roots with the writer in hand. A workspace that
+        // opened after this pass was scheduled must stay searchable.
+        let liveRoots = liveActiveRootURLs?() ?? []
+        let protectedRoots = Self.uniqueWorkspaceRoots(activeRootURLs + liveRoots)
+        let activeStandardizedPaths = Set(protectedRoots.map { $0.standardizedFileURL.path })
+        let activeResolvedPaths = Set(
+          protectedRoots.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
 
         let legacyChunks =
           try Int.fetchOne(
@@ -2494,7 +2520,14 @@ final class IndexDatabase {
             rootURL: URL(fileURLWithPath: resolvedPath), bookmarkData: nil
           ).workspaceID
 
-          let sorted = group.sorted { lhs, rhs in
+          // A multi-root open writes a merged registry row whose canonical_path
+          // is the first sorted root, plus a separate per-root row that owns
+          // the documents. Those two IDs share a path and must not be treated
+          // as aliases of each other.
+          let perRootGroup = group.filter { row in
+            row.workspaceID == expectedResolvedID || row.documentCount > 0
+          }
+          let sorted = perRootGroup.sorted { lhs, rhs in
             let lhsActiveExact = activeStandardizedPaths.contains(lhs.canonicalPath)
             let rhsActiveExact = activeStandardizedPaths.contains(rhs.canonicalPath)
             if lhsActiveExact != rhsActiveExact { return lhsActiveExact }
@@ -2777,11 +2810,11 @@ final class IndexDatabase {
         malloc_zone_pressure_relief(nil, 0)
       }.value
       activeWorkspaceRootURLs = roots
+      liveWorkspaceRootURLs.withLock { $0 = roots }
       if automaticWorkspaceGCOnMaintenance, !didRunStartupGarbageCollection {
         didRunStartupGarbageCollection = true
-        let protectedRoots = roots
         scheduleIndexWrite(ordering: .independent) { [weak self] in
-          _ = await self?.garbageCollectWorkspaces(activeRootURLs: protectedRoots)
+          _ = await self?.garbageCollectWorkspaces()
         }
       }
       return true
@@ -2938,11 +2971,26 @@ final class IndexDatabase {
     // `indexed_at` is the second these reads STARTED, not the commit time — see the
     // stat skip in `prepareWorkspaceWritePlan`.
     let readLowerBound = Int(Date().timeIntervalSince1970)
-    let records = documents.compactMap { documentWriteRecord(from: $0) }
+    var records: [DocumentWriteRecord] = []
+    var oversizedPaths: [String] = []
+    records.reserveCapacity(documents.count)
+    for document in documents {
+      switch documentWriteRecordResult(from: document) {
+      case .record(let record):
+        records.append(record)
+      case .oversized:
+        oversizedPaths.append(document.url.standardizedFileURL.path)
+      case .unreadable:
+        break
+      }
+    }
 
     try pool.write { db in
       try abandonIfClosedForTermination(latch)
       for fullPath in deletingPaths {
+        try deleteDocumentByFullPath(fullPath, in: db)
+      }
+      for fullPath in oversizedPaths {
         try deleteDocumentByFullPath(fullPath, in: db)
       }
 
@@ -3320,20 +3368,39 @@ final class IndexDatabase {
     )
   }
 
+  private enum DocumentWriteRecordResult {
+    case record(DocumentWriteRecord)
+    case oversized
+    case unreadable
+  }
+
   /// Resolves a `DocumentRef` (+ on-disk body) to a `DocumentWriteRecord`. Returns
   /// nil when the body cannot be read (never write a partial record). Use the
   /// `body:` overload when the caller already holds the live text (autosave).
   private nonisolated static func documentWriteRecord(from document: DocumentRef)
     -> DocumentWriteRecord?
   {
+    switch documentWriteRecordResult(from: document) {
+    case .record(let record):
+      return record
+    case .oversized, .unreadable:
+      return nil
+    }
+  }
+
+  /// Distinguishes an intentional size exclusion from a read failure so a delta
+  /// can drop the stale search row for a file that grew past the cap.
+  private nonisolated static func documentWriteRecordResult(from document: DocumentRef)
+    -> DocumentWriteRecordResult
+  {
     let url = document.url.standardizedFileURL
     let values = try? url.resourceValues(forKeys: [.fileSizeKey])
     if let fileSize = values?.fileSize, fileSize > Self.maxIndexedDocumentBytes {
-      return nil
+      return .oversized
     }
-    guard let body = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-    guard body.utf8.count <= Self.maxIndexedDocumentBytes else { return nil }
-    return documentWriteRecord(from: document, body: body)
+    guard let body = try? String(contentsOf: url, encoding: .utf8) else { return .unreadable }
+    guard body.utf8.count <= Self.maxIndexedDocumentBytes else { return .oversized }
+    return .record(documentWriteRecord(from: document, body: body))
   }
 
   private nonisolated static func documentWriteRecord(from document: DocumentRef, body: String)
