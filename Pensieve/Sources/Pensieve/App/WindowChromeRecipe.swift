@@ -1119,6 +1119,7 @@ struct WindowChromeSink: NSViewRepresentable {
     private var pendingPostPassTask: Task<Void, Never>?
     private var pendingBetweenPassTask: Task<Void, Never>?
     private var lastBetweenPassRunAt: ContinuousClock.Instant?
+    private var betweenPassRepairQueued = false
     private var consecutiveBetweenPassCorrections = 0
     private var lastTabStructuralState: TabStructuralState?
     private var lastAssertedWindowID: ObjectIdentifier?
@@ -1159,6 +1160,7 @@ struct WindowChromeSink: NSViewRepresentable {
       observer = nil
       cancelPendingPasses()
       lastBetweenPassRunAt = nil
+      betweenPassRepairQueued = false
       consecutiveBetweenPassCorrections = 0
       lastTabStructuralState = nil
       self.window = window
@@ -1195,36 +1197,65 @@ struct WindowChromeSink: NSViewRepresentable {
       // Coalesce bursts of `NSWindow.didUpdateNotification` (cursor blink, typing,
       // scroll, hover) into at most one pending check per cooldown window instead
       // of walking the toolbar and tab bar view hierarchy on every cycle.
+      betweenPassRepairQueued = true
       guard pendingBetweenPassTask == nil else { return }
+      armBetweenPassRepair()
+    }
 
-      let cooldown =
-        consecutiveBetweenPassCorrections >= 2 ? unconvergedBackoffCooldown : betweenPassCooldown
-      let now = ContinuousClock.now
-      let delay: Duration
-      if let lastRun = lastBetweenPassRunAt {
-        let elapsed = lastRun.duration(to: now)
-        delay =
-          elapsed >= cooldown
-          ? betweenPassInitialDelay : max(betweenPassInitialDelay, cooldown - elapsed)
-      } else {
-        delay = betweenPassInitialDelay
-      }
+    private func currentBetweenPassCooldown() -> Duration {
+      consecutiveBetweenPassCorrections >= 2 ? unconvergedBackoffCooldown : betweenPassCooldown
+    }
 
+    private func remainingBetweenPassDelay() -> Duration {
+      let cooldown = currentBetweenPassCooldown()
+      guard let lastRun = lastBetweenPassRunAt else { return betweenPassInitialDelay }
+      let elapsed = lastRun.duration(to: ContinuousClock.now)
+      if elapsed >= cooldown { return betweenPassInitialDelay }
+      return max(betweenPassInitialDelay, cooldown - elapsed)
+    }
+
+    private func armBetweenPassRepair() {
+      let delay = remainingBetweenPassDelay()
       pendingBetweenPassTask = Task { @MainActor [weak self] in
         if delay > .zero {
           try? await Task.sleep(for: delay)
         }
         guard let self, !Task.isCancelled else { return }
-        self.pendingBetweenPassTask = nil
-        guard let window = self.window else { return }
-        guard !WindowChromeRecipe.isUnselectedTabWindow(window) else { return }
-        guard WindowChromeRecipe.isAssertedToTheSkinsHalf(window, for: self.theme) else {
+        // Re-check at wake. Schedule-time delay is not enough: a repair that
+        // landed while this task was sleeping must still honour the cooldown
+        // instead of re-entering immediately.
+        if let lastRun = self.lastBetweenPassRunAt,
+          lastRun.duration(to: ContinuousClock.now) < self.currentBetweenPassCooldown()
+        {
+          self.pendingBetweenPassTask = nil
+          self.armBetweenPassRepair()
           return
         }
+        guard self.betweenPassRepairQueued else {
+          self.pendingBetweenPassTask = nil
+          return
+        }
+        guard let window = self.window else {
+          self.pendingBetweenPassTask = nil
+          return
+        }
+        guard !WindowChromeRecipe.isUnselectedTabWindow(window) else {
+          self.pendingBetweenPassTask = nil
+          return
+        }
+        guard WindowChromeRecipe.isAssertedToTheSkinsHalf(window, for: self.theme) else {
+          self.pendingBetweenPassTask = nil
+          return
+        }
+        self.betweenPassRepairQueued = false
         self.lastBetweenPassRunAt = ContinuousClock.now
         let corrected = self.betweenPassRepair(window, self.theme)
         self.consecutiveBetweenPassCorrections =
           corrected ? self.consecutiveBetweenPassCorrections + 1 : 0
+        self.pendingBetweenPassTask = nil
+        if self.betweenPassRepairQueued {
+          self.armBetweenPassRepair()
+        }
       }
     }
 
@@ -1265,6 +1296,7 @@ struct WindowChromeSink: NSViewRepresentable {
       pendingPostPassTask = nil
       pendingBetweenPassTask?.cancel()
       pendingBetweenPassTask = nil
+      betweenPassRepairQueued = false
     }
 
     isolated deinit {

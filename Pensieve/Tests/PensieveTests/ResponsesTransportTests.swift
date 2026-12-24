@@ -126,6 +126,22 @@ final class ResponsesTransportTests: XCTestCase {
     XCTAssertEqual(doneStreamed, "Part 1 Part 2")
   }
 
+  func testBufferedSSEWithoutCompletionOrDoneMarkerIsRejected() {
+    let payload = [
+      "event: response.output_text.delta",
+      #"data: {"type":"response.output_text.delta","delta":"partial fragment"}"#,
+      "",
+    ].joined(separator: "\n")
+
+    XCTAssertThrowsError(
+      try ResponsesTransport.parseBufferedResponse(
+        data: Data(payload.utf8),
+        contentType: "text/event-stream")
+    ) { error in
+      XCTAssertEqual(error as? ResponsesTransportError, .closedBeforeCompletion)
+    }
+  }
+
   func testReplayableItemsDropsBareReasoningAndStripsServerIDs() {
     let output: [[String: Any]] = [
       ["type": "reasoning", "id": "rs_bare", "summary": [["type": "summary_text", "text": "x"]]],

@@ -603,10 +603,7 @@ struct AskConversationTranscript: View {
                 },
                 onSaveMessageAsNote: onSaveAsNote.map { save in
                   { turn in
-                    let message = AskSelectedMessage(
-                      id: turn.id,
-                      roleLabel: turn.roleLabel.isEmpty ? "Message" : turn.roleLabel,
-                      text: turn.document.copyableSource)
+                    let message = currentMessage(for: turn)
                     if save([message], model.suggestedTitle) {
                       showFeedback("Saved note")
                     }
@@ -729,8 +726,18 @@ struct AskConversationTranscript: View {
     selection.end()
   }
 
+  private func currentMessage(for turn: AskTranscriptRenderedTurn) -> AskSelectedMessage {
+    if let live = model.selectedMessages(for: [turn.id]).first {
+      return live
+    }
+    return AskSelectedMessage(
+      id: turn.id,
+      roleLabel: turn.roleLabel.isEmpty ? "Message" : turn.roleLabel,
+      text: turn.document.copyableSource)
+  }
+
   private func copySingleTurn(_ turn: AskTranscriptRenderedTurn, format: AskCopyFormat) {
-    let source = turn.document.copyableSource
+    let source = currentMessage(for: turn).text
     let text = format == .markdown ? source : AskMessageCopy.plainText(from: source)
     if AskMessageCopy.writeImmediate(text) {
       copyError = nil

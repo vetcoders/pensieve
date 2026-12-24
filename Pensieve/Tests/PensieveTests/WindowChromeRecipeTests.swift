@@ -1067,12 +1067,17 @@ final class WindowChromeRecipeTests: XCTestCase {
     for _ in 0..<50 {
       NotificationCenter.default.post(name: NSWindow.didUpdateNotification, object: window)
     }
-    try await Task.sleep(for: .milliseconds(60))
+    let firstRepairDeadline = ContinuousClock.now + .seconds(1)
+    while betweenPassCalls < 1, ContinuousClock.now < firstRepairDeadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
     XCTAssertEqual(
       betweenPassCalls, 1,
       "50 rapid didUpdate notifications must coalesce into one between-pass check")
 
     // Notifications arriving inside the cooldown window coalesce into at most one trailing check.
+    // Post immediately after the first repair so a loaded runner cannot sleep past the cooldown
+    // before this assertion.
     for _ in 0..<20 {
       NotificationCenter.default.post(name: NSWindow.didUpdateNotification, object: window)
     }

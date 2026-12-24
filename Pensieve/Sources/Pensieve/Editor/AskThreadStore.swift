@@ -209,9 +209,9 @@ private final class AskHistoryWriter: Sendable {
 
   func delete(id: UUID) throws {
     try state.withLock { current in
+      try history.delete(id: id)
       current.deletedIDs.insert(id)
       current.revisions.removeValue(forKey: id)
-      try history.delete(id: id)
     }
   }
 }

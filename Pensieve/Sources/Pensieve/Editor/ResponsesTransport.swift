@@ -299,6 +299,12 @@ enum ResponsesTransport {
         refusal: extracted.refusal)
     }
 
+    // Buffered SSE must finish the same way interactive Ask does: a completed
+    // response object, or an accepted `[DONE]` marker. Partial deltas at EOF
+    // are an unfinished stream, not a successful autocomplete result.
+    guard accumulator.sawDoneMarker else {
+      throw ResponsesTransportError.closedBeforeCompletion
+    }
     if let doneText = accumulator.doneText, !doneText.isEmpty {
       return ResponsesTextResult(
         text: doneText, responseID: accumulator.responseID, status: nil, refusal: nil)
