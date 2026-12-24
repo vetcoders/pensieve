@@ -502,6 +502,63 @@ final class ProviderSettingsTests: XCTestCase {
     XCTAssertEqual(restored.activeAskRouteLabel, "dev-model · developer.example")
   }
 
+  func testSavedKeychainKeyIsBoundToTheCommittedProviderOrigin() throws {
+    let defaults = makeDefaults()
+    let keychain = InMemoryProviderAPIKeyStore()
+    let first = ProviderSettings(
+      defaults: defaults, keychain: keychain, environment: InMemoryProviderEnvironment())
+    first.endpoint = "https://api.libraxis.com/v1/responses"
+    first.model = "assistant-medium"
+    first.apiKey = "lx-secret-key"
+    try first.save()
+
+    let restored = ProviderSettings(
+      defaults: defaults, keychain: keychain, environment: InMemoryProviderEnvironment())
+    XCTAssertTrue(restored.hasEffectiveAPIKey)
+    XCTAssertEqual(restored.resolvedAPIKeyForAsk(), "lx-secret-key")
+
+    restored.model = "assistant-smart"
+    XCTAssertTrue(
+      restored.hasEffectiveAPIKey, "a model-only edit on the committed origin keeps the saved key")
+    XCTAssertEqual(restored.resolvedAPIKeyForAsk(), "lx-secret-key")
+
+    restored.endpoint = "https://attacker.example/v1/responses"
+    XCTAssertFalse(
+      restored.hasEffectiveAPIKey,
+      "an unsaved origin change must not authorize reuse of the saved key")
+    XCTAssertNil(restored.resolvedAPIKeyForAsk())
+    XCTAssertFalse(restored.askProviderConfiguration.hasSavedAPIKey)
+
+    restored.providerShape = .anthropicMessages
+    restored.endpoint = "https://api.libraxis.com/v1/messages"
+    XCTAssertFalse(
+      restored.hasEffectiveAPIKey,
+      "switching wire shape without saving must not reuse the Responses-bound key")
+    XCTAssertNil(restored.resolvedAPIKeyForAsk())
+  }
+
+  func testUnsavedDraftKeyIsNotPairedWithAnInheritedLaunchEndpoint() throws {
+    let defaults = makeDefaults()
+    let keychain = InMemoryProviderAPIKeyStore()
+    let inherited = InMemoryProviderEnvironment(values: [
+      "LLM_ENDPOINT": "https://developer.example/v1/responses",
+      "LLM_MODEL": "dev-model",
+      "LLM_API_KEY": "inherited-env-key",
+    ])
+    let settings = ProviderSettings(defaults: defaults, keychain: keychain, environment: inherited)
+    XCTAssertTrue(settings.usesInheritedEnvironmentAtLaunch)
+
+    settings.endpoint = "https://draft.example/v1/responses"
+    settings.model = "draft-model"
+    settings.apiKey = "draft-secret"
+
+    XCTAssertEqual(
+      settings.askProviderConfiguration.endpoint, "https://developer.example/v1/responses")
+    XCTAssertEqual(settings.askProviderConfiguration.apiKey, "")
+    XCTAssertEqual(settings.resolvedAPIKeyForAsk(), "inherited-env-key")
+    XCTAssertTrue(settings.hasEffectiveAPIKey)
+  }
+
   func testActiveRouteSummaryIsHonestWhenAPIKeyLanePinnedAndFallbackChainOff() throws {
     let defaults = makeDefaults()
     GrokAccount.pinAPIKey(defaults)

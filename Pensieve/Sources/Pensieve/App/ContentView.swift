@@ -856,6 +856,11 @@ private struct AskSurfaceHost: View {
     panel.nameFieldStringValue = AskMessageCopy.suggestedNoteFilename(title: title)
     panel.prompt = "Save Note"
     guard panel.runModal() == .OK, let url = panel.url else { return false }
+    if destinationBelongsToDirtySession(url) {
+      appState.lastError =
+        "Could not save Ask note: \(url.lastPathComponent) has unsaved edits in an open document."
+      return false
+    }
     do {
       try markdown.write(to: url, atomically: true, encoding: .utf8)
       controller.openFile(url: url)
@@ -863,6 +868,24 @@ private struct AskSurfaceHost: View {
     } catch {
       appState.lastError = "Could not save Ask note: \(error.localizedDescription)"
       return false
+    }
+  }
+
+  /// Note export writes bytes directly. A dirty session that already owns the
+  /// destination would keep its buffer and, with autosave, overwrite the note
+  /// after this function reported success. Compare with the same identity
+  /// stores `saveAs` uses: the current session URL and every open document.
+  private func destinationBelongsToDirtySession(_ url: URL) -> Bool {
+    let destination = BookmarkStore.identityPath(url)
+    if appState.documentSession.isDirty,
+      let current = appState.documentURL,
+      BookmarkStore.identityPath(current) == destination
+    {
+      return true
+    }
+    return DocumentWindowRegistry.shared.openDocuments.contains { descriptor in
+      guard descriptor.isDirty, let fileURL = descriptor.fileURL else { return false }
+      return BookmarkStore.identityPath(fileURL) == destination
     }
   }
 

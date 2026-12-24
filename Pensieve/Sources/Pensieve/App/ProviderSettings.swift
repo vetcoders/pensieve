@@ -250,6 +250,8 @@ final class ProviderSettings: ObservableObject {
   private static let modelDefaultsKey = "Pensieve.completionProvider.model"
   private static let providerShapeDefaultsKey = "Pensieve.completionProvider.shape"
   private static let hasSavedAPIKeyDefaultsKey = "Pensieve.completionProvider.hasSavedAPIKey"
+  private static let savedAPIKeyBindingDefaultsKey =
+    "Pensieve.completionProvider.savedAPIKeyBinding"
   private static let completionEndpointKey = "PENSIEVE_COMPLETION_ENDPOINT"
   private static let completionModelKey = "PENSIEVE_COMPLETION_MODEL"
   private static let completionAPIKey = "PENSIEVE_COMPLETION_API_KEY"
@@ -339,26 +341,23 @@ final class ProviderSettings: ObservableObject {
   /// Respects the launch safety rule: never pairs a saved Keychain key with an
   /// inherited developer environment endpoint/model or a loopback endpoint.
   var hasEffectiveAPIKey: Bool {
-    if !trimmed(apiKey).isEmpty { return true }
+    if canUseDraftAPIKey, !trimmed(apiKey).isEmpty { return true }
     let keySearch =
       activeAPIKeyShape == .anthropicMessages
       ? Self.anthropicAPIKeyEnvironmentKeys + Self.apiKeyEnvironmentKeys
       : Self.apiKeyEnvironmentKeys
     if Self.hasNonEmptyValue(in: keySearch, environment: environment) { return true }
-    let normalized = activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint)
-    guard !Self.isLocalProviderEndpoint(normalized) else { return false }
-    guard !usesInheritedEnvironmentAtLaunch || didSaveExplicitConfiguration else {
-      return false
-    }
-    return hasSavedKeychainAPIKey
+    return canReuseSavedKeychainAPIKey
   }
 
   /// Resolves the API key for an Ask request without ever reflecting the secret into
   /// `self.apiKey`. Respects the launch boundary against pairing a saved Keychain
   /// secret with an inherited developer environment endpoint/model or loopback host.
   func resolvedAPIKeyForAsk() -> String? {
-    let typed = trimmed(apiKey)
-    if !typed.isEmpty { return typed }
+    if canUseDraftAPIKey {
+      let typed = trimmed(apiKey)
+      if !typed.isEmpty { return typed }
+    }
     let keySearch =
       activeAPIKeyShape == .anthropicMessages
       ? Self.anthropicAPIKeyEnvironmentKeys + Self.apiKeyEnvironmentKeys
@@ -366,11 +365,7 @@ final class ProviderSettings: ObservableObject {
     if let envKey = Self.firstNonEmptyValue(for: keySearch, in: environment) {
       return envKey
     }
-    let normalized = activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint)
-    guard !Self.isLocalProviderEndpoint(normalized) else { return nil }
-    guard !usesInheritedEnvironmentAtLaunch || didSaveExplicitConfiguration else {
-      return nil
-    }
+    guard canReuseSavedKeychainAPIKey else { return nil }
     guard let stored = try? keychain.loadAPIKey() else { return nil }
     let cleaned = trimmed(stored)
     return cleaned.isEmpty ? nil : cleaned
@@ -384,7 +379,7 @@ final class ProviderSettings: ObservableObject {
       wire: shape.rawValue,
       endpoint: shape.normalizeEndpoint(activeAPIKeyEndpoint),
       model: activeAPIKeyModel,
-      apiKey: apiKey,
+      apiKey: canUseDraftAPIKey ? apiKey : "",
       hasSavedAPIKey: hasEffectiveAPIKey)
   }
 
@@ -513,6 +508,61 @@ final class ProviderSettings: ObservableObject {
       return .openAIResponses
     }
     return nil
+  }
+
+  /// Draft keys stay local until Save. An inherited launch keeps Ask on the
+  /// inherited endpoint and inherited credentials together.
+  private var canUseDraftAPIKey: Bool {
+    !usesInheritedEnvironmentAtLaunch || didSaveExplicitConfiguration
+  }
+
+  /// Saved Keychain keys authorize reuse only for the origin and wire shape
+  /// committed with that key. A model-only edit on the same origin still works.
+  private var canReuseSavedKeychainAPIKey: Bool {
+    guard hasSavedKeychainAPIKey else { return false }
+    guard canUseDraftAPIKey else { return false }
+    let normalized = activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint)
+    guard !Self.isLocalProviderEndpoint(normalized) else { return false }
+    return draftMatchesCommittedSavedKey()
+  }
+
+  private var committedSavedKeyBinding: String? {
+    if let stored = defaults.string(forKey: Self.savedAPIKeyBindingDefaultsKey), !stored.isEmpty {
+      return stored
+    }
+    guard hasSavedKeychainAPIKey else { return nil }
+    let persistedShape =
+      CompletionProviderShape(
+        rawValue: defaults.string(forKey: Self.providerShapeDefaultsKey) ?? ""
+      ) ?? .openAIResponses
+    let persistedEndpoint = persistedShape.normalizeEndpoint(
+      defaults.string(forKey: Self.endpointDefaultsKey) ?? "")
+    return Self.savedAPIKeyBinding(shape: persistedShape, endpoint: persistedEndpoint)
+  }
+
+  private func draftMatchesCommittedSavedKey() -> Bool {
+    guard let committed = committedSavedKeyBinding else { return false }
+    let draft = Self.savedAPIKeyBinding(
+      shape: activeAPIKeyShape,
+      endpoint: activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint))
+    return draft == committed
+  }
+
+  nonisolated static func savedAPIKeyBinding(
+    shape: CompletionProviderShape, endpoint: String
+  ) -> String? {
+    guard let origin = providerOrigin(for: endpoint) else { return nil }
+    return "\(shape.rawValue)|\(origin)"
+  }
+
+  nonisolated static func providerOrigin(for endpoint: String) -> String? {
+    guard let url = URL(string: endpoint),
+      let scheme = url.scheme?.lowercased(),
+      let host = url.host?.lowercased(),
+      !scheme.isEmpty, !host.isEmpty
+    else { return nil }
+    let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
+    return "\(scheme)://\(host):\(port)"
   }
 
   private var activeAPIKeyEndpoint: String {
@@ -696,6 +746,11 @@ final class ProviderSettings: ObservableObject {
         defaults.set(true, forKey: Self.hasSavedAPIKeyDefaultsKey)
         hasSavedKeychainAPIKey = true
       }
+      if hasSavedKeychainAPIKey,
+        let binding = Self.savedAPIKeyBinding(shape: providerShape, endpoint: endpoint)
+      {
+        defaults.set(binding, forKey: Self.savedAPIKeyBindingDefaultsKey)
+      }
 
       defaults.set(endpoint, forKey: Self.endpointDefaultsKey)
       defaults.set(model, forKey: Self.modelDefaultsKey)
@@ -727,6 +782,7 @@ final class ProviderSettings: ObservableObject {
       try keychain.deleteAPIKey()
       try removeManagedValueIfOwned(forKey: Self.completionAPIKey)
       defaults.set(false, forKey: Self.hasSavedAPIKeyDefaultsKey)
+      defaults.removeObject(forKey: Self.savedAPIKeyBindingDefaultsKey)
       hasSavedKeychainAPIKey = false
       apiKey = ""
       lastError = nil

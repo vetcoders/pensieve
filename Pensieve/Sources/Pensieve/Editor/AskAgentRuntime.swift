@@ -243,7 +243,8 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     let resolvedKey = resolveAPIKey(
       configuredKey: configuration.apiKey,
       endpoint: configuration.endpoint,
-      shape: .anthropicMessages)
+      shape: .anthropicMessages,
+      allowSavedKeychain: configuration.hasSavedAPIKey)
     guard let apiKey = resolvedKey, !apiKey.isEmpty, let url = URL(string: configuration.endpoint),
       let scheme = url.scheme?.lowercased(), ["https", "http"].contains(scheme),
       url.host != nil, !configuration.model.isEmpty
@@ -526,7 +527,8 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
   private func resolveAPIKey(
     configuredKey: String,
     endpoint: String,
-    shape: CompletionProviderShape
+    shape: CompletionProviderShape,
+    allowSavedKeychain: Bool
   ) -> String? {
     let trimmed = configuredKey.trimmingCharacters(in: .whitespacesAndNewlines)
     if !trimmed.isEmpty { return trimmed }
@@ -537,6 +539,7 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     if let envKey = ProviderSettings.firstNonEmptyValue(for: envKeys, in: environment) {
       return envKey
     }
+    guard allowSavedKeychain else { return nil }
     guard !ProviderSettings.isLocalProviderEndpoint(endpoint) else { return nil }
     if let saved = try? apiKeyStore.loadAPIKey()?
       .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -607,7 +610,8 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     let resolvedKey = resolveAPIKey(
       configuredKey: config.apiKey,
       endpoint: config.endpoint,
-      shape: .openAIResponses)
+      shape: .openAIResponses,
+      allowSavedKeychain: config.hasSavedAPIKey)
     let request = ResponsesTransport.makeAPIKeyRequest(
       endpoint: url,
       apiKey: resolvedKey,
