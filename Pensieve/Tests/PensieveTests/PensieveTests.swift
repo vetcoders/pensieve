@@ -5324,6 +5324,111 @@ final class PensieveSmokeTests: XCTestCase {
     XCTAssertTrue(state.lastError?.contains("Could not discard the recovery copy") == true)
   }
 
+  /// Backlog 35. Phase 2 applies the deferred Discards one window at a time. When
+  /// the SECOND window's recovery retirement fails, the pass stops and closes
+  /// nothing — but the FIRST window had already been applied: its draft deleted,
+  /// its buffer marked clean, still on screen showing the text the user meant to
+  /// throw away. No crash protection, no unsaved marker, and a retry closed it
+  /// without asking. A stopped pass must leave no window clean over a deleted
+  /// draft: every window it touched is back to dirty, with its draft on disk.
+  @MainActor
+  func testClearOpenFilesRetirementFailureInTheSecondWindowRestoresTheFirst() throws {
+    let folder = FileManager.default.temporaryDirectory
+      .appendingPathComponent("PensieveClearPartialApply-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+
+    var closedWindows: [NSWindow] = []
+    let registry = Self.makeCrossWindowRegistry { closedWindows.append($0) }
+    let firstWindow = Self.makeControllerlessWindow()
+    let secondWindow = Self.makeControllerlessWindow()
+    defer {
+      firstWindow.close()
+      secondWindow.close()
+    }
+
+    // Window A: untitled, dirty, Discard — its retirement SUCCEEDS.
+    let firstRecovery = RecoveryStore(
+      directoryURL: folder.appendingPathComponent("RecoveryA", isDirectory: true))
+    let firstState = AppState()
+    let firstStore = makeTestDocumentStore(
+      recoveryStore: firstRecovery,
+      dirtySessionPrompt: { _ in .discard })
+    let firstController = AppController(
+      appState: firstState,
+      folderManager: FolderManager(metadataStore: temporaryMetadataStore()),
+      documentStore: firstStore,
+      documentWindowRegistry: registry
+    )
+    XCTAssertTrue(firstController.createUntitledDocument())
+    firstState.activeDocumentText = "first window work"
+    firstState.activeDocumentDirty = true
+    XCTAssertTrue(
+      firstStore.savePendingChangesOnClose(appState: firstState, releasesDraftClaim: false))
+    let firstDraft = try XCTUnwrap(firstRecovery.loadDrafts().first)
+    let firstIdentity = try XCTUnwrap(firstState.windowModel.documentIdentity)
+
+    // Window B: untitled, dirty, Discard — its retirement FAILS.
+    let secondRecovery = RecoveryStore(
+      directoryURL: folder.appendingPathComponent("RecoveryB", isDirectory: true),
+      removeItem: { url in
+        if url.pathExtension == "md" {
+          throw CocoaError(.fileWriteNoPermission)
+        }
+        try FileManager.default.removeItem(at: url)
+      })
+    let secondState = AppState()
+    let secondStore = makeTestDocumentStore(
+      recoveryStore: secondRecovery,
+      dirtySessionPrompt: { _ in .discard })
+    let secondController = AppController(
+      appState: secondState,
+      folderManager: FolderManager(metadataStore: temporaryMetadataStore()),
+      documentStore: secondStore,
+      documentWindowRegistry: registry
+    )
+    XCTAssertTrue(secondController.createUntitledDocument())
+    secondState.activeDocumentText = "second window work"
+    secondState.activeDocumentDirty = true
+    XCTAssertTrue(
+      secondStore.savePendingChangesOnClose(appState: secondState, releasesDraftClaim: false))
+    let secondDraft = try XCTUnwrap(secondRecovery.loadDrafts().first)
+    let secondIdentity = try XCTUnwrap(secondState.windowModel.documentIdentity)
+
+    // Attach order is apply order: A is applied before B fails.
+    XCTAssertTrue(
+      registry.attach(
+        firstWindow, identity: firstIdentity, documentID: nil,
+        title: "Untitled.md", isDirty: true, hasEditableBuffer: true))
+    XCTAssertTrue(
+      registry.attach(
+        secondWindow, identity: secondIdentity, documentID: nil,
+        title: "Untitled 2.md", isDirty: true, hasEditableBuffer: true))
+    registry.registerController(firstController, for: firstWindow)
+    registry.registerController(secondController, for: secondWindow)
+
+    firstController.clearOpenFiles()
+
+    XCTAssertTrue(closedWindows.isEmpty, "a stopped pass must close nothing")
+    XCTAssertTrue(
+      firstState.activeDocumentDirty,
+      "the window applied before the failure was left clean over discarded text")
+    XCTAssertEqual(firstState.activeDocumentText, "first window work")
+    let restored = firstRecovery.loadDrafts()
+    XCTAssertEqual(
+      restored.map(\.id), [firstDraft.id],
+      "the window applied before the failure lost its recovery draft")
+    XCTAssertEqual(restored.first?.text, "first window work")
+    XCTAssertTrue(firstRecovery.isDraftOpen(id: firstDraft.id))
+    XCTAssertTrue(secondState.activeDocumentDirty)
+    XCTAssertEqual(secondRecovery.loadDrafts().map(\.id), [secondDraft.id])
+
+    // The retry asks again instead of silently closing the restored window.
+    XCTAssertEqual(
+      firstStore.closeDecision(appState: firstState), .confirm(.saveAsUntitled),
+      "the restored window no longer asks before it closes")
+  }
+
   /// Case 5 — the test the "keep Save in phase 1" decision rests on. A Discard
   /// window is confirmed FIRST (its Discard deferred), then both durable writes
   /// for a pathed window fail: the original and RecoveryStore. That double

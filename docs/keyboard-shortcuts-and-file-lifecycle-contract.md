@@ -648,7 +648,10 @@ Final recovery contract (Monika + Maciej, 10.08.2026 — decisions 1–6 and 10:
   write leave both the buffer and recovery item intact. If the filesystem
   refuses to retire the recovery payload after Don't Save, document/tab close
   and Clear Open Files veto teardown: the buffer stays dirty and the item remains
-  claimed for a safe retry. Global quit alone may continue after the explicit
+  claimed for a safe retry. Clear Open Files also undoes the Don't Save
+  decisions it had already applied to earlier windows in that pass: those
+  windows stay on screen, so each becomes dirty again with its recovery item
+  re-written under the same ID. Global quit alone may continue after the explicit
   **Quit Anyway** confirmation; it then retains the claimed payload through
   process exit and warns that the copy may return in Recovered Drafts on relaunch.
 - **An untouched empty draft closes silently.** A draft asks where to save only

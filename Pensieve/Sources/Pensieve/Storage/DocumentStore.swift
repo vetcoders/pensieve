@@ -4878,6 +4878,29 @@ final class DocumentStore {
       onRecoveryRetirementFailure: onRecoveryRetirementFailure)
   }
 
+  /// Undoes an APPLIED deferred Discard whose pass then stopped before closing
+  /// anything ("Clear Open Files" whose later recovery retirement failed). The
+  /// window stays on screen holding the text, so it must not stay clean over a
+  /// deleted draft: that drops its crash protection and lets the next close
+  /// skip the question. Marks the buffer dirty again and re-writes its draft
+  /// under the same recovery ID; a draft that cannot be written latches the data
+  /// loss through `persistRecoverySnapshot`, so the window still says the work
+  /// is unsaved. `.settled` is a no-op.
+  func revertAppliedDeferredDiscard(
+    _ resolution: DirtySessionResolution,
+    appState: AppState
+  ) {
+    self.appState = appState
+    switch resolution {
+    case .settled:
+      return
+    case .discardUntitled, .discardPathedEdit:
+      guard appState.documentSession.hasEditableBuffer else { return }
+      appState.documentSession.isDirty = true
+      persistRecoverySnapshot(appState: appState, clearsErrorsOnSuccess: false)
+    }
+  }
+
   /// Settles the current buffer before something replaces it WITHIN this window:
   /// a document switch or a new document. Single-window path — decide and apply
   /// run back to back, because nothing later in such a pass can still cancel it.
