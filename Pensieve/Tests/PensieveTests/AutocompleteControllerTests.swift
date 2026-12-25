@@ -77,7 +77,9 @@ final class AutocompleteControllerTests: XCTestCase {
 
     await staleGate.open()
     await waitUntil { staleReturned.value == 1 }
-    await drainMainQueue()
+    // Both requests OVER — the stale one included, whatever it would have done
+    // on its last hop — not merely one main-queue turn later.
+    await waitUntil { controller.settledRequestCount == 2 }
 
     XCTAssertEqual(controller.suggestion, " fresh")
     XCTAssertNotEqual(controller.suggestion, " stale")
@@ -796,11 +798,11 @@ final class AutocompleteControllerTests: XCTestCase {
     XCTAssertTrue(surface.textView.hasMarkedText())
     XCTAssertEqual(surface.textView.selectedRange().length, 0)
 
-    // Condition, then drain: the ghost renders from a `.receive(on: .main)` sink,
-    // so once the suggestion is published its render block is already queued
-    // and one more main-queue turn has run it — no duration involved.
+    // The request is OVER (its last main-actor hop has run), then drain: the
+    // ghost renders from a `.receive(on: .main)` sink, so the render block was
+    // queued during that hop and one more main-queue turn has run it.
     surface.autocompleteController.textDidChange(prefix: "hello")
-    await waitUntil { surface.autocompleteController.suggestion != nil }
+    await waitUntil { surface.autocompleteController.settledRequestCount == 1 }
     await drainMainQueue()
 
     XCTAssertEqual(surface.autocompleteController.suggestion, " world")
