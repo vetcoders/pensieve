@@ -4110,7 +4110,11 @@ final class DocumentStore {
     }
   }
 
-  private func attemptSaveToURL(appState: AppState, url: URL) -> FileDestinationSaveAttempt {
+  /// `mayCreateTarget: false` is the update-only form used by Save to Original:
+  /// it neither creates folders nor publishes a file where none exists.
+  private func attemptSaveToURL(
+    appState: AppState, url: URL, mayCreateTarget: Bool = true
+  ) -> FileDestinationSaveAttempt {
     self.appState = appState
     cancelOwnDebouncesOnSessionChange(appState: appState)
 
@@ -4120,9 +4124,13 @@ final class DocumentStore {
     let recoveryID = appState.documentSession.recoveryID
 
     do {
-      try FileManager.default.createDirectory(
-        at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-      try writeDocument(appState.documentSession.text, targetURL)
+      if mayCreateTarget {
+        try FileManager.default.createDirectory(
+          at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try writeDocument(appState.documentSession.text, targetURL)
+      } else {
+        try replaceExistingDocument(appState.documentSession.text, targetURL)
+      }
       selfWriteObserver(targetURL)
       let ref = documentRef(for: targetURL, appState: appState)
       let bookmarkFailure = registerSavedDocument(
@@ -4556,8 +4564,23 @@ final class DocumentStore {
       return .failed
     }
 
+    // The `.source` sidecar is a path written by an EARLIER process, and nothing
+    // has checked it since. If the original was moved or deleted in between, a
+    // creating write would put a NEW file (and its folders) under the old path
+    // and report success — two versions drifting apart with nothing on screen to
+    // say so. Save to Original therefore only ever UPDATES the original: a
+    // missing one is a failed write, which falls back to the same recovery
+    // record below and leaves Save As… for the user to pick the destination.
+    // The check is the readable fast path; the non-creating writer
+    // (`replaceExistingItem`) keeps the promise if the file goes in between.
     let originalFailure: String
-    switch attemptSaveToURL(appState: appState, url: sourceURL) {
+    let attempt =
+      FileManager.default.fileExists(atPath: sourceURL.path)
+      ? attemptSaveToURL(appState: appState, url: sourceURL, mayCreateTarget: false)
+      : .failed(
+        "Could not save to \(sourceURL.lastPathComponent): the original is no longer on disk"
+          + " at its old location. Use Save As… to choose where to keep this text.")
+    switch attempt {
     case .saved:
       return .original
     case .notApplicable:

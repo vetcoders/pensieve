@@ -627,8 +627,11 @@ Final recovery contract (Monika + Maciej, 10.08.2026 — decisions 1–6 and 10:
 - **Opening recovery never overwrites the original.** It opens a dirty recovered
   buffer, displays the original path, and waits for an explicit decision:
   **Save to Original / Save As… / Don't Save / Cancel**. Cmd+S on that buffer
-  means Save to Original; Save As writes only the chosen destination. If Save
-  to Original fails, Pensieve immediately refreshes that buffer's existing
+  means Save to Original; Save As writes only the chosen destination. Save to
+  Original only UPDATES the original: the `.source` path was recorded by an
+  earlier process, so if no file is there any more (moved or deleted) it creates
+  neither the file nor its folders and counts as a failed write, leaving Save
+  As… to choose the destination. If Save to Original fails, Pensieve immediately refreshes that buffer's existing
   recovery item with the latest bytes while preserving the same recovery ID and
   original-path association. The buffer remains dirty and the original remains
   stale. Later edits keep updating that same item without clearing the honest

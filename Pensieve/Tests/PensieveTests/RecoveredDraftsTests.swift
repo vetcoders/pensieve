@@ -285,6 +285,91 @@ final class RecoveredDraftsTests: XCTestCase {
     XCTAssertFalse(appState.documentSession.hasEditableBuffer)
   }
 
+  /// Backlog 33. The `.source` sidecar is a path written by an EARLIER process.
+  /// If the original was moved since, Save to Original used to create a fresh
+  /// file under the old path and report success: two versions diverging with
+  /// nothing on screen to say so. The write must not create anything there; the
+  /// text stays in the same recovery record and the buffer stays dirty.
+  @MainActor
+  func testSaveToOriginalAfterTheOriginalWasMovedCreatesNothingAtTheOldPath() throws {
+    let folder = try makeTemporaryFolder()
+    let sourceURL = folder.appendingPathComponent("umowa.md")
+    try "original on disk".write(to: sourceURL, atomically: true, encoding: .utf8)
+    let store = try makeRecoveryStore(in: folder)
+    let draft = try store.saveDraft(
+      id: nil,
+      title: "umowa.md",
+      text: "recovered unsaved revision",
+      sourceURL: sourceURL)
+    store.markDraftClosed(id: draft.id)
+    let movedURL = folder.appendingPathComponent("archive", isDirectory: true)
+      .appendingPathComponent("umowa.md")
+    try FileManager.default.createDirectory(
+      at: movedURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try FileManager.default.moveItem(at: sourceURL, to: movedURL)
+    let documentStore = makeTestDocumentStore(
+      indexDatabase: temporaryIndexDatabase(in: folder), recoveryStore: store)
+    let appState = AppState()
+    XCTAssertTrue(documentStore.openRecoveredDraft(draft, into: appState))
+
+    documentStore.save(appState: appState)
+    XCTAssertFalse(
+      documentStore.finishClose(
+        decision: .confirm(.saveRecoveredFile),
+        response: .save,
+        appState: appState),
+      "a close whose Save to Original could not reach the original must stay open")
+
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: sourceURL.path),
+      "Save to Original recreated the moved file under its old path")
+    XCTAssertEqual(try String(contentsOf: movedURL, encoding: .utf8), "original on disk")
+    let drafts = store.loadDrafts()
+    XCTAssertEqual(drafts.map(\.id), [draft.id])
+    XCTAssertEqual(drafts.first?.text, "recovered unsaved revision")
+    XCTAssertTrue(appState.documentSession.isDirty)
+    XCTAssertEqual(appState.documentSession.recoverySourceURL, sourceURL.standardizedFileURL)
+    XCTAssertNil(appState.unresolvedDataLoss)
+    XCTAssertTrue(appState.currentError?.message.contains("no longer on disk") == true)
+    XCTAssertTrue(appState.currentError?.message.contains("recovery copy is safe") == true)
+  }
+
+  /// Backlog 33, the deleted variant: the original AND its folder are gone.
+  /// The creating writer used to rebuild the folder too.
+  @MainActor
+  func testSaveToOriginalAfterTheOriginalWasDeletedRecreatesNeitherFileNorFolder() throws {
+    let folder = try makeTemporaryFolder()
+    let sourceFolder = folder.appendingPathComponent("projects", isDirectory: true)
+    try FileManager.default.createDirectory(at: sourceFolder, withIntermediateDirectories: true)
+    let sourceURL = sourceFolder.appendingPathComponent("umowa.md")
+    try "original on disk".write(to: sourceURL, atomically: true, encoding: .utf8)
+    let store = try makeRecoveryStore(in: folder)
+    let draft = try store.saveDraft(
+      id: nil,
+      title: "umowa.md",
+      text: "recovered unsaved revision",
+      sourceURL: sourceURL)
+    store.markDraftClosed(id: draft.id)
+    try FileManager.default.removeItem(at: sourceFolder)
+    let documentStore = makeTestDocumentStore(
+      indexDatabase: temporaryIndexDatabase(in: folder),
+      recoveryStore: store,
+      dirtySessionPrompt: { _ in .save })
+    let appState = AppState()
+    XCTAssertTrue(documentStore.openRecoveredDraft(draft, into: appState))
+
+    XCTAssertNil(
+      documentStore.confirmDirtySessionForExternalClose(appState: appState),
+      "a multi-window pass must abort when Save to Original cannot reach the original")
+
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: sourceFolder.path),
+      "Save to Original rebuilt the deleted folder under the old path")
+    XCTAssertEqual(store.loadDrafts().map(\.id), [draft.id])
+    XCTAssertTrue(appState.documentSession.isDirty)
+    XCTAssertTrue(appState.currentError?.message.contains("no longer on disk") == true)
+  }
+
   @MainActor
   func testFailedCmdSSaveToOriginalRefreshesTheSameDraftAndLaterSuccessRetiresIt()
     async throws
