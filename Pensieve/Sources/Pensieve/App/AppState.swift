@@ -420,13 +420,25 @@ final class AppState {
 
   /// A durable write for this buffer landed, so nothing is at risk any more.
   ///
-  /// The ONLY thing that retires the latch. It is deliberately not reachable
-  /// from `lastError = nil`: the failure is resolved by the content reaching
-  /// disk, never by some unrelated operation reporting its own success.
+  /// One of exactly two things that retire the latch, the other being a
+  /// conscious discard (`resolveDataLossByConsciousDiscard`). It is deliberately
+  /// not reachable from `lastError = nil`: the failure is resolved by the content
+  /// reaching disk or by the user's decision about it, never by some unrelated
+  /// operation reporting its own success.
   func resolveError() {
     windowModel.unresolvedDataLoss = nil
     windowModel.dataLossBannerDismissed = false
     windowModel.statusError = nil
+  }
+
+  /// The user consciously discarded this buffer (Don't Save), and its recovery
+  /// copy is gone with it. The text the latch was warning about is the text
+  /// they chose to throw away, so the loss is resolved — but only the latch.
+  /// Unlike `resolveError()` the status line stays: nothing was written, and a
+  /// message about some other condition is still true.
+  func resolveDataLossByConsciousDiscard() {
+    windowModel.unresolvedDataLoss = nil
+    windowModel.dataLossBannerDismissed = false
   }
 
   /// The user clicking the banner's dismiss button.

@@ -4629,6 +4629,10 @@ final class DocumentStore {
         "Could not discard the recovery copy. The document will stay open so you can retry."
       return false
     }
+    // Every conscious-discard route funnels through here, so this is where a
+    // data-loss latch for the discarded text retires. See
+    // `AppState.resolveDataLossByConsciousDiscard`.
+    appState.resolveDataLossByConsciousDiscard()
     return true
   }
 

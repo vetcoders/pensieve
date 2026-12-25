@@ -760,11 +760,15 @@ Three rules follow, and each is pinned:
    — dismissal included. A genuinely different failure arriving while the first
    is still unresolved also re-arms.
 
-**What retires the latch.** Only `AppState.resolveError()`, called where a
-durable write for that buffer actually lands: a successful original-file save,
-`saveAs`, or recovery write. When the original stays stale but recovery lands,
-the data-loss latch is retired and replaced by a status that explicitly says
-the original was not overwritten.
+**What retires the latch.** Two things, both about the buffer itself.
+`AppState.resolveError()`, called where a durable write for that buffer actually
+lands: a successful original-file save, `saveAs`, or recovery write. When the
+original stays stale but recovery lands, the data-loss latch is retired and
+replaced by a status that explicitly says the original was not overwritten.
+And `AppState.resolveDataLossByConsciousDiscard()`, called once a conscious
+Don't Save has retired the buffer's recovery copy: the text at risk is the text
+the user chose to throw away. It clears only the latch; the status line stays,
+because nothing was written and an unrelated message is still true.
 
 Tests. `WindowErrorChromeRenderTests` drives a real window hosting the real
 `ContentView` and measures the live layout, so "the banner is mounted" is read
