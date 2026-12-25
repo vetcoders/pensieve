@@ -333,4 +333,125 @@ final class UndoModelSyncTests: XCTestCase {
     XCTAssertEqual(rig.surface.textStorage.string, "hello world?")
     XCTAssertEqual(rig.appState.documentSession.text, "hello world?")
   }
+
+  // MARK: - Undoable model edits (agent edit, preview task toggle)
+
+  /// The rig plus a real `AppController`, wired to the editor exactly as
+  /// `EditorView` wires it: the typed-change binding forgets a pending marker,
+  /// the buffer replacement consumes it.
+  private func makeControllerRig() throws -> (Rig, AppController) {
+    let rig = try makeRig(autoSave: false)
+    let support = rig.fileURL.deletingLastPathComponent()
+    let bookmarks = BookmarkStore(defaults: makeEphemeralDefaults(prefix: "PensieveUndoSync"))
+    let controller = AppController(
+      appState: rig.appState,
+      folderManager: FolderManager(
+        metadataStore: WorkspaceMetadataStore(
+          metadataURL: support.appendingPathComponent("workspace.json")),
+        indexDatabase: IndexDatabase(
+          databaseURL: support.appendingPathComponent("fm-\(UUID().uuidString).db")),
+        bookmarkStore: bookmarks,
+        workspaceSubstrate: WorkspaceSubstrate(
+          store: WorkspaceCacheStore(
+            baseDirectory: support.appendingPathComponent("WorkspaceCache", isDirectory: true)))),
+      documentStore: rig.store,
+      indexDatabase: IndexDatabase(databaseURL: support.appendingPathComponent("ctl.db")))
+    controller.hostWindowProvider = { rig.window }
+    let wired = rig.surface.onTextChanged
+    rig.surface.onTextChanged = { text in
+      controller.forgetUndoableModelEdit()
+      wired?(text)
+    }
+    rig.surface.consumesUndoableTextEdit = { text in
+      controller.consumeUndoableModelEdit(
+        text: text, documentID: rig.appState.documentSession.askThreadID)
+    }
+    return (rig, controller)
+  }
+
+  private func agentEdit(_ replacement: String, _ rig: Rig, _ controller: AppController) {
+    let manager = rig.surface.textView.undoManager
+    manager?.beginUndoGrouping()
+    XCTAssertTrue(
+      controller.applyAgentDocumentEdit(
+        id: rig.appState.documentSession.askThreadID,
+        expected: rig.appState.documentSession.text, replacement: replacement))
+    manager?.endUndoGrouping()
+  }
+
+  /// Type, toggle a task from the preview (an undoable model edit), and undo
+  /// twice: the toggle comes off, then the typing. It used to stop after one —
+  /// the replacement that applied the toggle had dropped the typing history.
+  func testTypingHistorySurvivesAnUndoableModelEdit() throws {
+    let (rig, controller) = try makeControllerRig()
+    type("!", rig)
+    agentEdit("hello world! [x]", rig, controller)
+    renderPass(rig)
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world! [x]")
+
+    send("undo:", rig)
+    renderPass(rig)
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world!")
+    send("undo:", rig)
+    renderPass(rig)
+
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world")
+  }
+
+  /// …and both come back with redo, in order.
+  func testRedoReplaysTypingAndTheUndoableModelEdit() throws {
+    let (rig, controller) = try makeControllerRig()
+    type("!", rig)
+    agentEdit("hello world! [x]", rig, controller)
+    renderPass(rig)
+    send("undo:", rig)
+    renderPass(rig)
+    send("undo:", rig)
+    renderPass(rig)
+
+    send("redo:", rig)
+    renderPass(rig)
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world!")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world!")
+    send("redo:", rig)
+    renderPass(rig)
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world! [x]")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world! [x]")
+  }
+
+  /// The marker belongs to that one replacement: a document switch landing
+  /// before the render must still drop the history.
+  func testAnUndoableModelEditFollowedBySwitchBeforeRenderDropsTheHistory() throws {
+    let (rig, controller) = try makeControllerRig()
+    let other = rig.fileURL.deletingLastPathComponent().appendingPathComponent("other.md")
+    type("!", rig)
+    agentEdit("hello world! [x]", rig, controller)
+    switchModel(to: "other text here", file: other.standardizedFileURL, rig)
+
+    send("undo:", rig)
+    renderPass(rig)
+    send("undo:", rig)
+
+    XCTAssertEqual(rig.surface.textStorage.string, "other text here")
+    XCTAssertEqual(rig.appState.documentSession.text, "other text here")
+  }
+
+  /// Two ⌘Z before SwiftUI gets to render between them: the second one must not
+  /// replay the typing entry onto the text the first one has not yet put back.
+  func testTwoUndosBeforeARenderLeaveCoherentText() throws {
+    let (rig, controller) = try makeControllerRig()
+    type("!", rig)
+    agentEdit("hello world! [x]", rig, controller)
+    renderPass(rig)
+
+    send("undo:", rig)
+    send("undo:", rig)
+    renderPass(rig)
+
+    XCTAssertEqual(rig.surface.textStorage.string, rig.appState.documentSession.text)
+    XCTAssertTrue(
+      ["hello world", "hello world!"].contains(rig.appState.documentSession.text),
+      "two undos produced \(rig.appState.documentSession.text)")
+  }
 }

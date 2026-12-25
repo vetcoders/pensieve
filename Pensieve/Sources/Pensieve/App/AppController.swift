@@ -2144,6 +2144,23 @@ final class AppController: ObservableObject {
       actionName: "Toggle Task")
   }
 
+  /// The document and text an undoable model edit (below, and its undo/redo)
+  /// has just put into the model. The editor asks once, when it pushes that text
+  /// into its buffer, so it can keep its undo history for this replacement and
+  /// drop it for every other one. One-shot: consumed by the next buffer
+  /// replacement whatever it is, and forgotten by the next typed change.
+  private var pendingUndoableModelEdit: (documentID: UUID, text: String)?
+
+  func consumeUndoableModelEdit(text: String, documentID: UUID) -> Bool {
+    defer { pendingUndoableModelEdit = nil }
+    guard let pending = pendingUndoableModelEdit else { return false }
+    return pending.documentID == documentID && pending.text == text
+  }
+
+  func forgetUndoableModelEdit() {
+    pendingUndoableModelEdit = nil
+  }
+
   @discardableResult
   func applyAgentDocumentEdit(
     id: UUID, expected: String, replacement: String, actionName: String = "Agent Edit"
@@ -2162,6 +2179,7 @@ final class AppController: ObservableObject {
       }
     }
     undo.setActionName(actionName)
+    pendingUndoableModelEdit = (documentID: id, text: replacement)
     appState.documentSession.text = replacement
     appState.documentSession.isDirty = true
     documentDidChange()

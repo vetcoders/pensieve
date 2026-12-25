@@ -798,11 +798,14 @@ final class AutocompleteControllerTests: XCTestCase {
     XCTAssertTrue(surface.textView.hasMarkedText())
     XCTAssertEqual(surface.textView.selectedRange().length, 0)
 
-    // The request is OVER (its last main-actor hop has run), then drain: the
-    // ghost renders from a `.receive(on: .main)` sink, so the render block was
-    // queued during that hop and one more main-queue turn has run it.
+    // The request is OVER (its last main-actor hop has run), then drain twice:
+    // the ghost render is two main-queue hops after the publication — the
+    // `.receive(on: .main)` sink, which queues `scheduleAutocompleteRender`'s own
+    // `main.async`. Each drain runs everything queued before it, so the second
+    // one runs the render block the first one let the sink enqueue.
     surface.autocompleteController.textDidChange(prefix: "hello")
     await waitUntil { surface.autocompleteController.settledRequestCount == 1 }
+    await drainMainQueue()
     await drainMainQueue()
 
     XCTAssertEqual(surface.autocompleteController.suggestion, " world")

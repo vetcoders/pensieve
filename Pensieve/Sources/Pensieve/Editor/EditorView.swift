@@ -61,6 +61,10 @@ struct EditorView: View {
         },
         onRewritePreviewChanged: { preview in
           appState.aiRewritePreview = preview
+        },
+        consumeUndoableModelEdit: { text in
+          controller.consumeUndoableModelEdit(
+            text: text, documentID: appState.documentSession.askThreadID)
         }
       )
       .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -149,7 +153,12 @@ struct EditorView: View {
   private var documentText: Binding<String> {
     Binding(
       get: { appState.documentSession.text },
-      set: { appState.documentSession.text = $0 }
+      set: {
+        // A typed change ends whatever undoable model edit was pending; its
+        // marker must not survive to an unrelated later replacement.
+        controller.forgetUndoableModelEdit()
+        appState.documentSession.text = $0
+      }
     )
   }
 
@@ -202,6 +211,11 @@ struct EditorRepresentable: NSViewRepresentable {
   var onSelectionChanged: @MainActor (Int, Int) -> Void = { _, _ in }
   var onAutocompleteErrorChanged: @MainActor (String?) -> Void = { _ in }
   var onRewritePreviewChanged: @MainActor (AIRewritePreview?) -> Void = { _ in }
+  /// Asked when the model's text replaces the buffer: was that text put there by
+  /// an undoable model edit (see `AppController.consumeUndoableModelEdit`)? Then
+  /// the editor's own undo history stays. No-op default (`false`): every other
+  /// replacement drops it.
+  var consumeUndoableModelEdit: @MainActor (String) -> Bool = { _ in false }
 
   init(
     text: Binding<String>,
@@ -232,7 +246,8 @@ struct EditorRepresentable: NSViewRepresentable {
     },
     onSelectionChanged: @escaping @MainActor (Int, Int) -> Void = { _, _ in },
     onAutocompleteErrorChanged: @escaping @MainActor (String?) -> Void = { _ in },
-    onRewritePreviewChanged: @escaping @MainActor (AIRewritePreview?) -> Void = { _ in }
+    onRewritePreviewChanged: @escaping @MainActor (AIRewritePreview?) -> Void = { _ in },
+    consumeUndoableModelEdit: @escaping @MainActor (String) -> Bool = { _ in false }
   ) {
     self._text = text
     self.editorMode = editorMode
@@ -260,6 +275,7 @@ struct EditorRepresentable: NSViewRepresentable {
     self.onCloseFindBar = onCloseFindBar
     self.onFindStateChanged = onFindStateChanged
     self.onSelectionChanged = onSelectionChanged
+    self.consumeUndoableModelEdit = consumeUndoableModelEdit
     self.onAutocompleteErrorChanged = onAutocompleteErrorChanged
     self.onRewritePreviewChanged = onRewritePreviewChanged
   }
@@ -281,6 +297,9 @@ struct EditorRepresentable: NSViewRepresentable {
       self.text = newText
       self.isDirty = true
       self.onDocumentChanged()
+    }
+    surface.consumesUndoableTextEdit = { text in
+      self.consumeUndoableModelEdit(text)
     }
     surface.onCloseFindBar = {
       self.onCloseFindBar()
@@ -510,6 +529,9 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   let autocompleteController: AutocompleteController
 
   var onTextChanged: ((String) -> Void)?
+  /// See `EditorRepresentable.consumeUndoableModelEdit`. `nil` ⇒ every model
+  /// replacement of the buffer drops the text undo history.
+  var consumesUndoableTextEdit: ((String) -> Bool)?
   var onCloseFindBar: (() -> Void)?
   var onFindStateChanged: ((Int, Int?, DocumentFindStatus) -> Void)?
   /// Reports (caret UTF-16 offset, selection UTF-16 length) for the status bar.
@@ -949,11 +971,18 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
       // and scrolls there (the "screen goes wild on every letter" regression).
       let savedSelection = textView.selectedRange()
       let savedOrigin = scrollView.contentView.bounds.origin
-      // The undo history describes the text being thrown away. Left in place,
-      // ⌘Z would replay its ranges onto this text — and since undo now reaches
-      // the model (`editorDidUndoOrRedo`), the damage would be saved. Only this
-      // path is a replacement; an echo of the editor's own text never gets here.
-      textView.discardTextUndoHistory()
+      // A replacement that cannot itself be undone — another document, a reload
+      // from disk, any other wholesale swap — leaves the undo history describing
+      // text that is gone: ⌘Z would replay its ranges onto this text, and since
+      // undo now reaches the model (`editorDidUndoOrRedo`) the damage would be
+      // saved. So it is dropped. An undoable model edit (agent or preview-task
+      // edit, and its undo/redo) sits ON that history instead: its own entry
+      // restores the text the typing entries below it were recorded on, so they
+      // stay. The marker is one-shot, consumed here either way. An echo of the
+      // editor's own text never gets to this branch at all.
+      if consumesUndoableTextEdit?(text) != true {
+        textView.discardTextUndoHistory()
+      }
       textStorage.replaceCharacters(
         in: NSRange(location: 0, length: textStorage.length), with: text)
       // The buffer now holds these exact code units. Recorded AFTER the mutation,
