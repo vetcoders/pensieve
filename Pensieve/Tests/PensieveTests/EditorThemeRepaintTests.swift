@@ -570,9 +570,13 @@ final class EditorThemeRepaintTests: XCTestCase {
   /// cache by design; the pin then re-warms it and keeps going.
   @MainActor
   func testFenceCacheMatchesAFreshScanAcrossARandomEditStream() {
-    let section = "## Section 🙂\n\nprose line with ąę and 👩‍👩‍👧\n\n```swift\nlet x = 1\n```\n\n"
+    // Each section has one LONG prose line: deleting most of it without touching
+    // a fence is what folds a pending shift while the text shrinks past it.
+    let longLine = String(repeating: "long words ", count: 28)
+    let section =
+      "## Section 🙂\n\n\(longLine)ąę 👩‍👩‍👧\n\n```swift\nlet x = 1\n```\n\n"
     let (content, storage) = makeStorage(
-      text: String(repeating: section, count: 400), skin: .parchment)
+      text: String(repeating: section, count: 200) + "tail paragraph\n", skin: .parchment)
     content.visibleRangeProvider = { NSRange(location: 0, length: 400) }
     content.scheduleRethemeChunk = { _, _ in }
     defer { content.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler }
@@ -596,7 +600,13 @@ final class EditorThemeRepaintTests: XCTestCase {
       let length = ns.length
       var range: NSRange
       var replacement: String
-      switch next(6) {
+      // Re-warming goes through the retheme's viewport-first path, which only
+      // large documents take; keep the document comfortably above that budget.
+      let refill = length < 3 * MarkdownTextStorage.synchronousRethemeCharacterBudget / 2
+      switch refill ? -1 : next(8) {
+      case -1:  // a big paste of whole sections
+        range = NSRange(location: next(length + 1), length: 0)
+        replacement = String(repeating: section, count: 50)
       case 0, 1:  // keystroke or paste somewhere
         range = NSRange(location: next(length + 1), length: 0)
         replacement = pastes[next(pastes.count)]
@@ -614,6 +624,20 @@ final class EditorThemeRepaintTests: XCTestCase {
         let location = next(length)
         range = NSRange(location: location, length: min(length - location, next(300)))
         replacement = ""
+      case 5:  // type in the last paragraph, after the last block
+        range = NSRange(location: max(0, length - 3), length: 0)
+        replacement = pastes[next(pastes.count)]
+      case 6:  // delete most of the long line in front of the last block
+        let lastFence = ns.range(of: "```swift", options: .backwards)
+        guard lastFence.location != NSNotFound else { continue }
+        let long = ns.range(
+          of: "long words", options: .backwards,
+          range: NSRange(location: 0, length: lastFence.location))
+        guard long.location != NSNotFound else { continue }
+        let line = ns.lineRange(for: long)
+        guard line.length > 4 else { continue }
+        range = NSRange(location: line.location + 1, length: line.length - 3)
+        replacement = ""
       default:  // revert the previous edit, as an undo would
         guard let (undoRange, undoText) = inverse else { continue }
         range = undoRange
@@ -627,7 +651,12 @@ final class EditorThemeRepaintTests: XCTestCase {
       inverse = (
         NSRange(location: range.location, length: (replacement as NSString).length), removed
       )
-      if content.cachedFenceLineRanges == nil { warm() }
+      if content.cachedFenceLineRanges == nil {
+        warm()
+        guard content.cachedFenceLineRanges != nil else {
+          return XCTFail("the cache could not be re-warmed after edit \(step)")
+        }
+      }
       guard
         content.cachedFenceLineRanges == Self.scanFenceLines(in: storage.string as NSString)
       else {
