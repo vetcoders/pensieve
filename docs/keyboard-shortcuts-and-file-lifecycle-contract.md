@@ -647,7 +647,11 @@ Final recovery contract (Monika + Maciej, 10.08.2026 — decisions 1–6 and 10:
   identical rewrite by another program; the recovery item survives it. Records
   written before identities existed (no attribute) keep the existence check
   only. The guarantee holds on APFS and HFS+; on exFAT, FAT and SMB the file
-  number may be synthetic, so the check there is weaker. If Save to Original fails, Pensieve immediately refreshes that buffer's existing
+  number may be synthetic, so the check there is weaker. The volume's device
+  number can also change when an external disk is reconnected; the original
+  then no longer matches and Save to Original refuses, which is the safe side.
+  An in-app move or rename carries the identity over only when the file moved
+  is the buffer's known original. If Save to Original fails, Pensieve immediately refreshes that buffer's existing
   recovery item with the latest bytes while preserving the same recovery ID and
   original-path association. The buffer remains dirty and the original remains
   stale. Later edits keep updating that same item without clearing the honest

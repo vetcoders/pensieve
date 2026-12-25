@@ -367,11 +367,15 @@ final class FolderManager {
       return false
     }
 
+    // Read BEFORE the move: whether the file being moved is the buffer's
+    // original can only be asked while it still sits at its old path.
+    let movedIdentity = OriginalFileIdentity.current(at: source)
     do {
       try FileManager.default.moveItem(at: source, to: target)
       noteSelfWrite(at: source)
       noteSelfWrite(at: target)
-      replaceReferences(from: source, to: target, into: appState)
+      replaceReferences(
+        from: source, to: target, movedIdentity: movedIdentity, into: appState)
       refresh(into: appState)
       appState.lastError = nil
       return true
@@ -470,11 +474,15 @@ final class FolderManager {
     )
     guard source != target else { return true }
 
+    // Read BEFORE the move: whether the file being moved is the buffer's
+    // original can only be asked while it still sits at its old path.
+    let movedIdentity = OriginalFileIdentity.current(at: source)
     do {
       try FileManager.default.moveItem(at: source, to: target)
       noteSelfWrite(at: source)
       noteSelfWrite(at: target)
-      replaceReferences(from: source, to: target, into: appState)
+      replaceReferences(
+        from: source, to: target, movedIdentity: movedIdentity, into: appState)
       refresh(into: appState)
       appState.lastError = nil
       return true
@@ -485,7 +493,10 @@ final class FolderManager {
     }
   }
 
-  private func replaceReferences(from source: URL, to target: URL, into appState: AppState) {
+  private func replaceReferences(
+    from source: URL, to target: URL, movedIdentity: OriginalFileIdentity,
+    into appState: AppState
+  ) {
     let sourceURL = source.standardizedFileURL
     let targetURL = target.standardizedFileURL
     let sourcePath = sourceURL.path
@@ -497,10 +508,17 @@ final class FolderManager {
       appState.selectedDocumentID = targetURL
       appState.documentSession.document = appState.makeDocumentRef(for: targetURL)
       // A move within a volume keeps the file; across volumes it is a copy
-      // with a new file number. Either way the file at the target is this
-      // buffer's original now.
-      appState.documentSession.refreshOriginalIdentity(
-        OriginalFileIdentity.current(at: targetURL))
+      // with a new file number. Only when the file that was moved IS the
+      // buffer's original does the target's identity become the original's.
+      // If another program had replaced it before the move, the moved file is
+      // a stranger, and adopting its identity would let a later Save to
+      // Original overwrite it; the known identity stays and refuses instead.
+      if case .known = movedIdentity,
+        movedIdentity == appState.documentSession.originalIdentity
+      {
+        appState.documentSession.refreshOriginalIdentity(
+          OriginalFileIdentity.current(at: targetURL))
+      }
     }
   }
 
@@ -3542,7 +3560,13 @@ final class DocumentStore {
   private let replaceExistingDocument: (String, URL) throws -> Void
   /// Save to Original's writer: `replaceExistingDocument` plus, on the shipped
   /// path, a check that the file it displaced is the expected original.
-  private let replaceOriginalDocument: (String, URL, RecoverySourceFileID?) throws -> Void
+  private let replaceOriginalDocument:
+    (String, URL, RecoverySourceFileID?) throws -> RecoverySourceFileID?
+  /// The unattended writer as the save paths call it: the shipped path reports
+  /// the identity of the file it published, read from the temporary file
+  /// BEFORE the swap; an injected writer reports nothing (`nil`).
+  private let replaceExistingDocumentReportingIdentity:
+    (String, URL) throws -> RecoverySourceFileID?
   private let indexDocument: @MainActor (DocumentRef, String, AppState?) -> Void
   private let dirtySessionPrompt: @MainActor (DocumentSession) -> SaveChangesResponse
   private let savePanelURLProvider: @MainActor (AppState) -> URL?
@@ -3586,10 +3610,20 @@ final class DocumentStore {
     // An injected writer keeps intercepting this write too, exactly like
     // `replaceExistingDocument`; only the shipped path verifies the swap.
     if let injected = replaceExistingDocument ?? writeDocument {
-      self.replaceOriginalDocument = { text, url, _ in try injected(text, url) }
+      self.replaceOriginalDocument = { text, url, _ in
+        try injected(text, url)
+        return nil
+      }
+      self.replaceExistingDocumentReportingIdentity = { text, url in
+        try injected(text, url)
+        return nil
+      }
     } else {
       self.replaceOriginalDocument = { text, url, expected in
         try Self.replaceExistingItem(text, at: url, expectedIdentity: expected)
+      }
+      self.replaceExistingDocumentReportingIdentity = { text, url in
+        try Self.replaceExistingItem(text, at: url)
       }
     }
     self.indexDocument =
@@ -4163,19 +4197,25 @@ final class DocumentStore {
       appState.documentSession.url ?? appState.documentSession.recoverySourceURL
 
     do {
+      var publishedIdentity: RecoverySourceFileID?
       if mayCreateTarget {
         try FileManager.default.createDirectory(
           at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try writeDocument(appState.documentSession.text, targetURL)
       } else {
-        try replaceOriginalDocument(appState.documentSession.text, targetURL, expectedOriginal)
+        publishedIdentity = try replaceOriginalDocument(
+          appState.documentSession.text, targetURL, expectedOriginal)
       }
       selfWriteObserver(targetURL)
       // Our own write is now the original. Same file as before (Save to
       // Original, Save As over itself): refresh, never erasing a known value.
       // A different file (Save As elsewhere): the old identity describes
       // nothing any more.
-      let written = OriginalFileIdentity.current(at: targetURL)
+      // The swap path knows what it published; only the creating writer has
+      // to read it back from the path.
+      let written =
+        publishedIdentity.map(OriginalFileIdentity.known)
+        ?? OriginalFileIdentity.current(at: targetURL)
       if previousOriginalURL?.standardizedFileURL == targetURL.standardizedFileURL {
         appState.documentSession.refreshOriginalIdentity(written)
       } else {
@@ -5089,16 +5129,21 @@ final class DocumentStore {
     let stashedRecoveryID = appState.documentSession.recoveryID
 
     do {
+      var publishedIdentity: RecoverySourceFileID?
       switch trigger {
       case .explicit:
         try writeDocument(appState.documentSession.text, url)
       case .unattended:
-        try replaceExistingDocument(appState.documentSession.text, url)
+        publishedIdentity = try replaceExistingDocumentReportingIdentity(
+          appState.documentSession.text, url)
       }
       selfWriteObserver(url)
       // An atomic write publishes a NEW file at the path; it is still this
-      // buffer's original, so its identity follows.
-      appState.documentSession.refreshOriginalIdentity(OriginalFileIdentity.current(at: url))
+      // buffer's original, so its identity follows — taken from the swap when
+      // the writer reported it, read back from the path otherwise.
+      appState.documentSession.refreshOriginalIdentity(
+        publishedIdentity.map(OriginalFileIdentity.known)
+          ?? OriginalFileIdentity.current(at: url))
       let bookmarkFailure = registerSavedDocument(
         ref, previousID: appState.documentSession.id, appState: appState)
       appState.documentSession.document = ref
@@ -5207,9 +5252,10 @@ final class DocumentStore {
   /// requires BOTH to exist, so a vanished target fails with `ENOENT` and
   /// nothing is created. The bytes land whole or not at all, exactly as the
   /// atomic write they replace.
+  @discardableResult
   nonisolated static func replaceExistingItem(
     _ text: String, at url: URL, expectedIdentity: RecoverySourceFileID? = nil
-  ) throws {
+  ) throws -> RecoverySourceFileID? {
     try replaceExistingItem(
       text,
       at: url,
@@ -5227,12 +5273,17 @@ final class DocumentStore {
   /// holds whatever was displaced, and if that is not the expected original
   /// the swap is undone. If undoing it fails, the displaced bytes stay where
   /// they are and are never deleted.
+  ///
+  /// Returns the identity of the file it published, read from the temporary
+  /// file before the swap (the swap moves that very file into place), or `nil`
+  /// on the no-swap fallback, where the caller reads it back.
+  @discardableResult
   nonisolated static func replaceExistingItem(
     _ text: String,
     at url: URL,
     expectedIdentity: RecoverySourceFileID? = nil,
     metadataCopier: (URL, URL) throws -> Void
-  ) throws {
+  ) throws -> RecoverySourceFileID? {
     let temporaryURL = url.deletingLastPathComponent()
       .appendingPathComponent(".pensieve-save-\(UUID().uuidString)")
     // A directory that has gone with the file fails here, which is the same
@@ -5272,6 +5323,7 @@ final class DocumentStore {
         [.modificationDate: newModificationDate], ofItemAtPath: temporaryURL.path)
     }
 
+    let publishedIdentity = RecoverySourceFileID.current(at: temporaryURL)
     var failure: Int32 = 0
     let swapped = temporaryURL.withUnsafeFileSystemRepresentation { source in
       url.withUnsafeFileSystemRepresentation { target in
@@ -5287,7 +5339,7 @@ final class DocumentStore {
     if swapped == 0 {
       guard let expectedIdentity,
         RecoverySourceFileID.current(at: temporaryURL) != expectedIdentity
-      else { return }
+      else { return publishedIdentity }
       // The swap displaced a stranger. Swap back; on success the temporary path
       // holds our own bytes again and may go.
       let restored = swapPaths(temporaryURL, url)
@@ -5313,6 +5365,7 @@ final class DocumentStore {
         throw DocumentWriteError.targetIsADifferentFile(url)
       }
       _ = try FileManager.default.replaceItemAt(url, withItemAt: temporaryURL)
+      return nil
     default:
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure))
     }
