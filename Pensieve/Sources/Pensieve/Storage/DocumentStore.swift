@@ -4668,7 +4668,7 @@ final class DocumentStore {
     guard let armedDocument = appState.documentSession.document else {
       // An UNTITLED session has nothing of its own armed here: `scheduleIndex` is only ever called
       // with a document, and every path that drops a session's document (`loadClean`, `select(nil)`,
-      // `restoreRecoveredDraft`) already cancelled this window's debounce on the way. So the only
+      // `openRecoveredDraft`) already cancelled this window's debounce on the way. So the only
       // debounce this branch could ever cancel belongs to ANOTHER window — typing in an untitled
       // draft would drop a neighbour's pending index write, which for an ad-hoc document is the
       // permanent loss of searchability the flush-over-cancel rule exists to prevent.

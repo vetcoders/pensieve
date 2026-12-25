@@ -2632,7 +2632,7 @@ final class TerminationQuiescenceTests: XCTestCase {
   /// `scheduleIndexUpdate` bailed out of a session with no document by calling `cancelIndex()` — but
   /// an untitled session can never own the armed index debounce: `scheduleIndex` is only ever called
   /// WITH a document, and every path that drops a session's document (`loadClean`, `select(nil)`,
-  /// `restoreRecoveredDraft`) already cancels this window's debounce on the way out. So the only
+  /// `openRecoveredDraft`) already cancels this window's debounce on the way out. So the only
   /// debounce that call could reach belonged to somebody else, and typing one character into an
   /// untitled draft dropped a neighbouring window's pending index write. For an ad-hoc document that
   /// is permanent: no workspace signature ⇒ no cold-open self-heal, so the stale row is never
