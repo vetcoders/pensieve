@@ -124,10 +124,10 @@ final class IndexDatabaseExternalContentFtsTests: XCTestCase {
 
   // MARK: - (4) No double body
 
-  /// The external-content `document_fts` (columnsize=0) must NOT create the
-  /// `_content` shadow table (where a CONTENTFUL FTS5 stores the full body) nor
-  /// `_docsize` — proof the body is no longer duplicated. Contrast: a contentful
-  /// FTS5 creates BOTH (verified out-of-band against sqlite3).
+  /// The contentless `document_fts` (`content=''`, `contentless_delete=1`) must NOT create the
+  /// `_content` shadow table (where a CONTENTFUL FTS5 stores the full body), while retaining
+  /// `_docsize` (compact token counts per column) so `bm25()` scores in O(1) without re-tokenizing
+  /// document bodies on every query.
   func testExternalContentFtsStoresNoBody() throws {
     let base = try makeBase()
     defer { try? FileManager.default.removeItem(at: base) }
@@ -147,10 +147,10 @@ final class IndexDatabaseExternalContentFtsTests: XCTestCase {
     }
     XCTAssertFalse(
       tables.contains("document_fts_content"),
-      "external-content FTS must NOT have a `_content` shadow table (that holds the body)")
-    XCTAssertFalse(
+      "contentless FTS must NOT have a `_content` shadow table (that holds the body)")
+    XCTAssertTrue(
       tables.contains("document_fts_docsize"),
-      "columnsize=0 must suppress the `_docsize` shadow table")
+      "columnsize=1 retains `_docsize` token counts so BM25 avoids re-tokenizing bodies on read")
     XCTAssertTrue(
       tables.contains("document_fts_data") && tables.contains("document_fts_idx"),
       "the inverted-index shadow tables must exist")

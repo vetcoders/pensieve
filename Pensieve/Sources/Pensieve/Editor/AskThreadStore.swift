@@ -66,6 +66,33 @@ final class AskThreadStore: ObservableObject {
     return flushHistory()
   }
 
+  /// Cancels any active stream or pending write for `id` and removes the
+  /// conversation from memory and SQLite history.
+  @discardableResult
+  func deleteThread(id: UUID) -> Bool {
+    pendingSaves[id]?.cancel()
+    pendingSaves.removeValue(forKey: id)
+    if let thread = threads.removeValue(forKey: id) {
+      thread.onChange = nil
+      thread.cancel()
+    }
+    createdAt.removeValue(forKey: id)
+    refusedHistoryIDs.remove(id)
+    saveRevisions.removeValue(forKey: id)
+    appliedRevisions.removeValue(forKey: id)
+    historyRecords.removeAll { $0.id == id }
+    objectWillChange.send()
+    guard let writer else { return true }
+    do {
+      try writer.delete(id: id)
+      return true
+    } catch {
+      reportHistoryError(error)
+      refreshHistory()
+      return false
+    }
+  }
+
   /// The panel owner flushes before shutdown; coalescing avoids synchronous
   /// SQLite writes for every keystroke or individual streaming token.
   @discardableResult
@@ -163,6 +190,7 @@ private final class AskHistoryWriter: Sendable {
   }
   private struct State: Sendable {
     var revisions: [UUID: Int] = [:]
+    var deletedIDs: Set<UUID> = []
   }
   private let history: AskHistoryStore
   private let state = Mutex(State())
@@ -171,10 +199,19 @@ private final class AskHistoryWriter: Sendable {
 
   func save(_ record: AskHistoryRecord, revision: Int) throws -> Update? {
     try state.withLock { current in
+      guard !current.deletedIDs.contains(record.id) else { return nil }
       guard revision > (current.revisions[record.id] ?? 0) else { return nil }
       try history.save(record)
       current.revisions[record.id] = revision
       return Update(revision: revision, record: record)
+    }
+  }
+
+  func delete(id: UUID) throws {
+    try state.withLock { current in
+      try history.delete(id: id)
+      current.deletedIDs.insert(id)
+      current.revisions.removeValue(forKey: id)
     }
   }
 }

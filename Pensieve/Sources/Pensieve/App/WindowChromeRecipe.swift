@@ -251,24 +251,51 @@ enum WindowChromeRecipe {
   /// `VibrantDark`. An ancestor declaration is therefore not a fix here, which is
   /// the difference from the toolbar — there AppKit offered a supported lever,
   /// and for the tab bar it offers none.
+  private static let tabBarClass: AnyClass? = NSClassFromString("NSTabBar")
+  private static let tabBarLookupMaxDepth = 3
+  private static let tabBarSelfSelectingMaxDepth = 5
+
+  private static func isTabBarView(_ view: NSView) -> Bool {
+    if let tabBarClass {
+      return view.isKind(of: tabBarClass)
+    }
+    return String(describing: type(of: view)) == "NSTabBar"
+  }
+
+  private static func findTabBarView(in view: NSView, depth: Int = 0) -> NSView? {
+    if isTabBarView(view) { return view }
+    guard depth < tabBarLookupMaxDepth else { return nil }
+    for subview in view.subviews {
+      if let found = findTabBarView(in: subview, depth: depth + 1) {
+        return found
+      }
+    }
+    return nil
+  }
+
   static func tabBarSelfSelectingViews(in window: NSWindow) -> [NSView] {
-    guard window.tabGroup?.isTabBarVisible == true else { return [] }
+    guard window.styleMask.contains(.titled),
+      window.tabGroup?.isTabBarVisible == true
+    else { return [] }
 
     var found: [NSView] = []
-    func collect(from view: NSView) {
+    func collect(from view: NSView, depth: Int) {
       if view.appearance != nil { found.append(view) }
-      for subview in view.subviews { collect(from: subview) }
+      guard depth < tabBarSelfSelectingMaxDepth else { return }
+      for subview in view.subviews {
+        collect(from: subview, depth: depth + 1)
+      }
     }
-    for controller in window.titlebarAccessoryViewControllers {
-      guard hostsTabBar(controller.view) else { continue }
-      collect(from: controller.view)
+    for controller in window.titlebarAccessoryViewControllers
+    where controller.layoutAttribute == .bottom && !controller.view.isHidden {
+      guard let tabBarView = findTabBarView(in: controller.view) else { continue }
+      collect(from: tabBarView, depth: 0)
     }
     return found
   }
 
   private static func hostsTabBar(_ view: NSView) -> Bool {
-    if String(describing: type(of: view)) == "NSTabBar" { return true }
-    return view.subviews.contains(where: hostsTabBar)
+    findTabBarView(in: view) != nil
   }
 
   // MARK: - Which affordance asked for a close
@@ -390,7 +417,8 @@ enum WindowChromeRecipe {
     for view in tabBarViews ?? tabBarSelfSelectingViews(in: window) {
       guard appearancePolarity(view.appearance) != polarity else { continue }
       guard
-        let wanted = matchingAppearance(for: polarity, preservingVibrancyOf: view.appearance)
+        let wanted = matchingAppearance(for: polarity, preservingVibrancyOf: view.appearance),
+        view.appearance?.name != wanted.name
       else { continue }
       view.appearance = wanted
       corrected = true
@@ -1069,9 +1097,58 @@ struct WindowChromeSink: NSViewRepresentable {
   /// back out by a notification that fires between passes.
   @MainActor
   final class Coordinator {
+    @MainActor
+    private struct TabStructuralState: Equatable {
+      let isTabBarVisible: Bool
+      let windowCount: Int
+      let selectedWindowID: ObjectIdentifier?
+      let toolbarItemCount: Int
+
+      init(window: NSWindow) {
+        let tabGroup = window.tabGroup
+        self.isTabBarVisible = tabGroup?.isTabBarVisible ?? false
+        self.windowCount = tabGroup?.windows.count ?? 0
+        self.selectedWindowID = tabGroup?.selectedWindow.map(ObjectIdentifier.init)
+        self.toolbarItemCount = window.toolbar?.items.count ?? 0
+      }
+    }
+
     var theme: PensieveTheme = .default
     private weak var window: NSWindow?
     private var observer: NSObjectProtocol?
+    private var pendingPostPassTask: Task<Void, Never>?
+    private var pendingBetweenPassTask: Task<Void, Never>?
+    private var lastBetweenPassRunAt: ContinuousClock.Instant?
+    private var consecutiveBetweenPassCorrections = 0
+    private var lastTabStructuralState: TabStructuralState?
+    private var lastAssertedWindowID: ObjectIdentifier?
+    private var lastAssertedTheme: PensieveTheme?
+
+    private let betweenPassInitialDelay: Duration
+    private let betweenPassCooldown: Duration
+    private let unconvergedBackoffCooldown: Duration
+    private let betweenPassRepair: @MainActor (NSWindow, PensieveTheme) -> Bool
+    private let fullChromeAssert: @MainActor (NSWindow, PensieveTheme) -> Bool
+
+    init(
+      betweenPassInitialDelay: Duration = .milliseconds(20),
+      betweenPassCooldown: Duration = .milliseconds(150),
+      unconvergedBackoffCooldown: Duration = .seconds(1),
+      betweenPassRepair: @escaping @MainActor (NSWindow, PensieveTheme) -> Bool = {
+        window, theme in
+        WindowChromeRecipe.assertBetweenPassChrome(on: window, for: theme)
+      },
+      fullChromeAssert: @escaping @MainActor (NSWindow, PensieveTheme) -> Bool = {
+        window, theme in
+        WindowChromeRecipe.assertWindowChrome(on: window, for: theme)
+      }
+    ) {
+      self.betweenPassInitialDelay = betweenPassInitialDelay
+      self.betweenPassCooldown = betweenPassCooldown
+      self.unconvergedBackoffCooldown = unconvergedBackoffCooldown
+      self.betweenPassRepair = betweenPassRepair
+      self.fullChromeAssert = fullChromeAssert
+    }
 
     func observe(_ candidate: NSWindow?) {
       let window = candidate.flatMap {
@@ -1080,33 +1157,141 @@ struct WindowChromeSink: NSViewRepresentable {
       guard self.window !== window else { return }
       if let observer { NotificationCenter.default.removeObserver(observer) }
       observer = nil
+      cancelPendingPasses()
+      lastBetweenPassRunAt = nil
+      consecutiveBetweenPassCorrections = 0
+      lastTabStructuralState = nil
       self.window = window
       guard let window else { return }
       observer = NotificationCenter.default.addObserver(
         forName: NSWindow.didUpdateNotification, object: window, queue: .main
       ) { [weak self] _ in
         MainActor.assumeIsolated {
-          guard let self, let window = self.window else { return }
-          guard !WindowChromeRecipe.isUnselectedTabWindow(window) else { return }
-          // Cheap polarity gate before the chip/tab walk. A window still on
-          // the outgoing half after a live flip must not be painted from this
-          // notification — `assertBetweenPassChrome` repeats the same guard,
-          // and this keeps `didUpdate` from even entering the repair.
-          guard WindowChromeRecipe.isAssertedToTheSkinsHalf(window, for: self.theme) else {
-            return
-          }
-          WindowChromeRecipe.assertBetweenPassChrome(on: window, for: self.theme)
+          self?.handleWindowDidUpdate()
         }
+      }
+    }
+
+    func handleWindowDidUpdate() {
+      guard let window else { return }
+      guard !WindowChromeRecipe.isUnselectedTabWindow(window) else { return }
+      // Cheap polarity gate before scheduling the chip/tab walk. A window still on
+      // the outgoing half after a live flip must not be painted from this
+      // notification — `assertBetweenPassChrome` repeats the same guard,
+      // and this keeps `didUpdate` from even scheduling a repair.
+      guard WindowChromeRecipe.isAssertedToTheSkinsHalf(window, for: theme) else {
+        return
+      }
+      scheduleCoalescedBetweenPassRepair(for: window)
+    }
+
+    private func scheduleCoalescedBetweenPassRepair(for window: NSWindow) {
+      let structuralState = TabStructuralState(window: window)
+      if structuralState != lastTabStructuralState {
+        lastTabStructuralState = structuralState
+        consecutiveBetweenPassCorrections = 0
+      }
+
+      // Coalesce bursts of `NSWindow.didUpdateNotification` (cursor blink, typing,
+      // scroll, hover) into at most one pending check per cooldown window instead
+      // of walking the toolbar and tab bar view hierarchy on every cycle.
+      guard pendingBetweenPassTask == nil else { return }
+      armBetweenPassRepair()
+    }
+
+    private func currentBetweenPassCooldown() -> Duration {
+      consecutiveBetweenPassCorrections >= 2 ? unconvergedBackoffCooldown : betweenPassCooldown
+    }
+
+    private func remainingBetweenPassDelay() -> Duration {
+      let cooldown = currentBetweenPassCooldown()
+      guard let lastRun = lastBetweenPassRunAt else { return betweenPassInitialDelay }
+      let elapsed = lastRun.duration(to: ContinuousClock.now)
+      if elapsed >= cooldown { return betweenPassInitialDelay }
+      return max(betweenPassInitialDelay, cooldown - elapsed)
+    }
+
+    private func armBetweenPassRepair() {
+      let delay = remainingBetweenPassDelay()
+      pendingBetweenPassTask = Task { @MainActor [weak self] in
+        if delay > .zero {
+          try? await Task.sleep(for: delay)
+        }
+        guard let self, !Task.isCancelled else { return }
+        // Keep this task pending until the wake decision finishes. Clearing it
+        // first lets a `didUpdate` that arrives during the repair schedule a
+        // second pass, and a loaded runner can then observe that pass inside
+        // the cooldown assertion.
+        if let lastRun = self.lastBetweenPassRunAt,
+          lastRun.duration(to: ContinuousClock.now) < self.currentBetweenPassCooldown()
+        {
+          self.pendingBetweenPassTask = nil
+          self.armBetweenPassRepair()
+          return
+        }
+        guard let window = self.window else {
+          self.pendingBetweenPassTask = nil
+          return
+        }
+        guard !WindowChromeRecipe.isUnselectedTabWindow(window) else {
+          self.pendingBetweenPassTask = nil
+          return
+        }
+        guard WindowChromeRecipe.isAssertedToTheSkinsHalf(window, for: self.theme) else {
+          self.pendingBetweenPassTask = nil
+          return
+        }
+        self.lastBetweenPassRunAt = ContinuousClock.now
+        let corrected = self.betweenPassRepair(window, self.theme)
+        self.consecutiveBetweenPassCorrections =
+          corrected ? self.consecutiveBetweenPassCorrections + 1 : 0
+        self.pendingBetweenPassTask = nil
+      }
+    }
+
+    func configurePass(for candidate: NSWindow?, theme: PensieveTheme) {
+      let previousWindow = window
+      let previousTheme = self.theme
+      self.theme = theme
+      observe(candidate)
+      guard let window else { return }
+      let windowID = ObjectIdentifier(window)
+      let needsPass =
+        previousWindow !== window || previousTheme != theme || lastAssertedWindowID != windowID
+        || lastAssertedTheme != theme
+      guard needsPass else { return }
+      assertChromeAndSchedulePostPass()
+    }
+
+    func assertChromeAndSchedulePostPass() {
+      assertChrome()
+      pendingPostPassTask?.cancel()
+      pendingPostPassTask = Task { @MainActor [weak self] in
+        await Task.yield()
+        guard let self, !Task.isCancelled else { return }
+        self.pendingPostPassTask = nil
+        self.assertChrome()
       }
     }
 
     func assertChrome() {
       guard let window else { return }
-      WindowChromeRecipe.assertWindowChrome(on: window, for: theme)
+      lastAssertedWindowID = ObjectIdentifier(window)
+      lastAssertedTheme = theme
+      _ = fullChromeAssert(window, theme)
+    }
+
+    private func cancelPendingPasses() {
+      pendingPostPassTask?.cancel()
+      pendingPostPassTask = nil
+      pendingBetweenPassTask?.cancel()
+      pendingBetweenPassTask = nil
     }
 
     isolated deinit {
       if let observer { NotificationCenter.default.removeObserver(observer) }
+      pendingPostPassTask?.cancel()
+      pendingBetweenPassTask?.cancel()
     }
   }
 
@@ -1140,22 +1325,12 @@ struct WindowChromeSink: NSViewRepresentable {
 
   private func configure(_ view: SinkView, coordinator: Coordinator) {
     // Reinstalled on every pass so the callback closes over THIS pass's theme.
-    coordinator.theme = theme
+    let currentTheme = theme
     view.onWindowChanged = { [weak view] in
       guard let view else { return }
-      coordinator.observe(view.window)
-      coordinator.assertChrome()
+      coordinator.configurePass(for: view.window, theme: currentTheme)
     }
-    coordinator.observe(view.window)
-    coordinator.assertChrome()
-    // The first update lands before the bridge has built the toolbar items, and
-    // a skin switch's re-bridge lands after this body ran; one turn later both
-    // are settled.
-    DispatchQueue.main.async { [weak view] in
-      guard let view else { return }
-      coordinator.observe(view.window)
-      coordinator.assertChrome()
-    }
+    coordinator.configurePass(for: view.window, theme: currentTheme)
   }
 }
 

@@ -90,6 +90,16 @@ final class AskConversationModel: ObservableObject {
   func parseCount(for id: String) -> Int { parseInvocations[id] ?? 0 }
   func document(for id: String) -> AskMarkdownDocument? { documents[id] }
 
+  /// Full ordered turn IDs across the entire thread, including turns outside
+  /// the 120-turn viewport window. Used by Select All and Shift+Click ranges.
+  var allTurnIDs: [String] { turns.map(\.id) }
+
+  /// All canonical messages in conversation order, including turns outside the
+  /// viewport page or above the 64 KiB inline preview cap.
+  func allMessages() -> [AskSelectedMessage] {
+    turns.map { AskSelectedMessage(id: $0.id, roleLabel: $0.roleLabel, text: $0.text) }
+  }
+
   /// Export from current thread text, not a parsed/coalesced snapshot or its
   /// oversized-message excerpt. Filtering preserves the conversation order.
   func selectedMessages(for ids: Set<String>) -> [AskSelectedMessage] {
@@ -98,6 +108,18 @@ final class AskConversationModel: ObservableObject {
       return AskSelectedMessage(id: turn.id, roleLabel: turn.roleLabel, text: turn.text)
     }
   }
+
+  /// Concise thread title derived from the first user/dictation prompt.
+  var suggestedTitle: String? {
+    guard
+      let prompt = turns.first(where: { $0.roleLabel == "You" || $0.roleLabel == "Dictation" })?
+        .text
+    else { return nil }
+    let compact = prompt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    guard !compact.isEmpty else { return nil }
+    return compact.count > 64 ? String(compact.prefix(64)) + "…" : compact
+  }
+
   /// Total parsed documents currently retained (bounded by the budget).
   var retainedDocumentCount: Int { documents.count }
 
@@ -436,7 +458,8 @@ final class AskConversationModel: ObservableObject {
         disposition: disposition,
         sharesListSelection: disposition.sharesListSelectionOverlay,
         excerpt: excerpt,
-        roleLabel: turn.roleLabel)
+        roleLabel: turn.roleLabel,
+        revision: turn.revision)
     }
     snapshot = AskTranscriptSnapshot(
       turns: rendered,
@@ -504,8 +527,8 @@ struct AskScrollIntentRouter: Equatable, Sendable {
 }
 
 /// The scrollable transcript slot: the bounded snapshot plus follow-tail
-/// wiring, errors and activity. A turn whose first parse has not landed yet
-/// shows its plain text; nothing here parses or does I/O.
+/// wiring, viewport-anchored `Jump to latest`, message selection & copy
+/// toolbar, errors and activity. Nothing here parses or does I/O.
 struct AskConversationTranscript: View {
   @ObservedObject var model: AskConversationModel
   @EnvironmentObject private var themeManager: ThemeManager
@@ -513,8 +536,11 @@ struct AskConversationTranscript: View {
   var providerError: String?
   var activity: String?
   var identifierPrefix: String
+  var onSaveAsNote: (([AskSelectedMessage], String?) -> Bool)? = nil
+  var onJumpOverlayFrame: (@MainActor (CGRect) -> Void)? = nil
 
   private let liveEdgeID = "pensieve.ask.liveEdge"
+  private let viewportSpaceName = "pensieve.ask.transcript.viewport"
   /// The one horizontal inset of the transcript column; the markdown layout
   /// width is the slot width minus exactly this, so the readable column and
   /// the code/table viewports always see real geometry.
@@ -524,11 +550,35 @@ struct AskConversationTranscript: View {
   @State private var copyTask: Task<Void, Never>?
   @State private var isCopying = false
   @State private var copyError: String?
+  @State private var feedbackMessage: String?
+  @State private var feedbackGeneration = 0
 
   var body: some View {
     GeometryReader { outer in
       VStack(spacing: 4) {
-        selectionToolbar
+        AskTranscriptToolbar(
+          selectionActive: selection.isActive,
+          selectedCount: selection.ids.count,
+          totalTurnCount: model.snapshot.totalCount,
+          allSelected: selection.isAllSelected(in: model.allTurnIDs),
+          isCopying: isCopying,
+          feedbackMessage: feedbackMessage,
+          availableWidth: outer.size.width,
+          identifierPrefix: identifierPrefix,
+          tokens: themeManager.skin.tokens,
+          canSaveAsNote: onSaveAsNote != nil,
+          onBeginSelection: {
+            selection.begin()
+            // Streaming must not move the messages the user is selecting.
+            model.userScrollBegan()
+          },
+          onToggleSelectAll: toggleSelectAll,
+          onCopySelected: { copySelectedMessages(format: .markdown) },
+          onCopySelectedPlain: { copySelectedMessages(format: .plainText) },
+          onCopyThread: copyWholeThread,
+          onSaveAsNote: saveMessagesAsNote,
+          onDone: endSelection
+        )
         ScrollViewReader { proxy in
           ScrollView {
             VStack(alignment: .leading, spacing: 6) {
@@ -538,15 +588,35 @@ struct AskConversationTranscript: View {
                 containerWidth: max(0, outer.size.width - Self.horizontalPadding * 2),
                 revealedTurnIDs: model.revealedTurnIDs,
                 onRevealEarlier: { model.revealEarlier() },
-                onJumpToLatest: { model.jumpToLatest() },
                 onRevealTurn: { id in model.revealTurn(id) },
                 selectsMessages: selection.isActive,
                 selectedMessageIDs: selection.ids,
                 onSelectMessage: { id, extending in
-                  selection.toggle(id, in: model.snapshot.turns.map(\.id), extending: extending)
+                  selection.toggle(id, in: model.allTurnIDs, extending: extending)
+                },
+                onBeginSelectionWithMessage: { id in
+                  selection.selectSingle(id, in: model.allTurnIDs)
+                  model.userScrollBegan()
+                },
+                onCopyMessage: { turn, format in
+                  copySingleTurn(turn, format: format)
+                },
+                onSaveMessageAsNote: onSaveAsNote.map { save in
+                  { turn in
+                    let message = currentMessage(for: turn)
+                    if save([message], model.suggestedTitle) {
+                      showFeedback("Saved note")
+                    }
+                  }
                 }
               )
-              footer
+              AskTranscriptFooter(
+                copyError: copyError,
+                error: error,
+                providerError: providerError,
+                activity: activity,
+                identifierPrefix: identifierPrefix
+              )
               Color.clear
                 .frame(height: 1)
                 .id(liveEdgeID)
@@ -554,6 +624,27 @@ struct AskConversationTranscript: View {
             .padding(.horizontal, Self.horizontalPadding)
             .padding(.vertical, 4)
           }
+          // Anchored OUTSIDE the scrolling content so Jump to latest always
+          // floats above the bottom edge of the visible transcript viewport.
+          .overlay(alignment: .bottom) {
+            if model.snapshot.showsJumpToLatest {
+              AskJumpToLatestButton(
+                title: model.snapshot.jumpTitle,
+                tokens: themeManager.skin.tokens,
+                identifier: "\(identifierPrefix).jumpToLatest",
+                action: { model.jumpToLatest() }
+              )
+              .padding(.bottom, 10)
+              .onGeometryChange(
+                for: CGRect.self,
+                of: { proxy in proxy.frame(in: .named(viewportSpaceName)) },
+                action: { _, frame in onJumpOverlayFrame?(frame) }
+              )
+              .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+          }
+          .coordinateSpace(.named(viewportSpaceName))
+          .animation(.snappy(duration: 0.18), value: model.snapshot.showsJumpToLatest)
           .onChange(of: model.snapshot.scrollRequests) { _, _ in
             proxy.scrollTo(liveEdgeID, anchor: .bottom)
           }
@@ -579,10 +670,25 @@ struct AskConversationTranscript: View {
           }
         }
       }
+      .background {
+        if selection.isActive {
+          AskSelectionKeyBridge(
+            isSelectionActive: selection.isActive,
+            hasSelectedMessages: !selection.ids.isEmpty,
+            hasSelectableMessages: model.snapshot.totalCount > 0,
+            onAction: handleKeyboardShortcut)
+        }
+      }
     }
-    .onChange(of: model.snapshot.turns.map(\.id)) { _, _ in
+    .onChange(of: model.allTurnIDs) { _, allIDs in
       guard selection.isActive else { return }
-      selection.retain(Set(model.selectedMessages(for: selection.ids).map(\.id)))
+      selection.retain(Set(allIDs))
+    }
+    .task(id: feedbackGeneration) {
+      guard feedbackGeneration > 0 else { return }
+      try? await Task.sleep(for: .milliseconds(2000))
+      guard !Task.isCancelled else { return }
+      feedbackMessage = nil
     }
     .onDisappear {
       copyTask?.cancel()
@@ -592,62 +698,112 @@ struct AskConversationTranscript: View {
     .accessibilityIdentifier("\(identifierPrefix).turns")
   }
 
-  private var selectionToolbar: some View {
-    HStack(spacing: 12) {
-      if selection.isActive {
-        Button(isCopying ? "Copying…" : "Copy selected · \(selection.ids.count)") {
-          copySelectedMessages()
-        }
-        .disabled(selection.ids.isEmpty || isCopying)
-        .accessibilityIdentifier("\(identifierPrefix).copySelected")
-        Text("Shift-click to select a range")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-        Spacer(minLength: 0)
-        Button("Done") {
-          copyTask?.cancel()
-          copyTask = nil
-          isCopying = false
-          copyError = nil
-          selection.end()
-        }
-        .accessibilityIdentifier("\(identifierPrefix).selectionDone")
-      } else {
-        Spacer(minLength: 0)
-        Button {
-          selection.begin()
-          // Streaming must not move the messages the user is selecting.
-          model.userScrollBegan()
-        } label: {
-          Label("Select messages", systemImage: "checkmark.circle")
-        }
-        .accessibilityIdentifier("\(identifierPrefix).selectMessages")
-      }
+  private func handleKeyboardShortcut(_ action: AskKeyboardShortcutAction) {
+    switch action {
+    case .copySelected:
+      copySelectedMessages(format: .markdown)
+    case .selectAll:
+      selection.selectAll(model.allTurnIDs)
+    case .cancelSelection:
+      endSelection()
     }
-    .buttonStyle(.plain)
-    .font(.system(size: 11, weight: .medium))
-    .padding(.horizontal, Self.horizontalPadding)
-    .padding(.top, 2)
   }
 
-  private func copySelectedMessages() {
+  private func toggleSelectAll() {
+    let all = model.allTurnIDs
+    if selection.isAllSelected(in: all) {
+      selection.clearSelection()
+    } else {
+      selection.selectAll(all)
+    }
+  }
+
+  private func endSelection() {
+    copyTask?.cancel()
+    copyTask = nil
+    isCopying = false
+    copyError = nil
+    selection.end()
+  }
+
+  private func currentMessage(for turn: AskTranscriptRenderedTurn) -> AskSelectedMessage {
+    if let live = model.selectedMessages(for: [turn.id]).first {
+      return live
+    }
+    return AskSelectedMessage(
+      id: turn.id,
+      roleLabel: turn.roleLabel.isEmpty ? "Message" : turn.roleLabel,
+      text: turn.document.copyableSource)
+  }
+
+  private func copySingleTurn(_ turn: AskTranscriptRenderedTurn, format: AskCopyFormat) {
+    let source = currentMessage(for: turn).text
+    let text = format == .markdown ? source : AskMessageCopy.plainText(from: source)
+    if AskMessageCopy.writeImmediate(text) {
+      copyError = nil
+      showFeedback(format == .markdown ? "Copied" : "Copied plain text")
+    }
+  }
+
+  private func copySelectedMessages(format: AskCopyFormat) {
     let messages = model.selectedMessages(for: selection.ids)
     guard !messages.isEmpty, !isCopying else { return }
+    copyMessagesAsync(messages, format: format, labelCount: messages.count)
+  }
+
+  private func copyWholeThread() {
+    let messages = model.allMessages()
+    guard !messages.isEmpty, !isCopying else { return }
+    copyMessagesAsync(messages, format: .markdown, labelCount: messages.count, wholeThread: true)
+  }
+
+  private func copyMessagesAsync(
+    _ messages: [AskSelectedMessage],
+    format: AskCopyFormat,
+    labelCount: Int,
+    wholeThread: Bool = false
+  ) {
     let pasteboard = NSPasteboard.general
     let changeCount = pasteboard.changeCount
     isCopying = true
     copyError = nil
     copyTask = Task { @MainActor in
       let text = await Task.detached(priority: .userInitiated) {
-        AskMessageCopy.source(messages)
+        switch format {
+        case .markdown:
+          return AskMessageCopy.source(messages)
+        case .plainText:
+          return AskMessageCopy.plainSource(messages)
+        }
       }.value
       guard !Task.isCancelled else { return }
-      if !AskMessageCopy.write(text, to: pasteboard, expecting: changeCount) {
+      if AskMessageCopy.write(text, to: pasteboard, expecting: changeCount) {
+        if wholeThread {
+          showFeedback("Copied thread · \(labelCount) \(labelCount == 1 ? "message" : "messages")")
+        } else {
+          showFeedback("Copied \(labelCount) \(labelCount == 1 ? "message" : "messages")")
+        }
+      } else {
         copyError = "Clipboard changed. Copy the selected messages again."
       }
       isCopying = false
       copyTask = nil
     }
+  }
+
+  private func saveMessagesAsNote() {
+    guard let onSaveAsNote else { return }
+    let messages =
+      selection.isActive ? model.selectedMessages(for: selection.ids) : model.allMessages()
+    guard !messages.isEmpty else { return }
+    if onSaveAsNote(messages, model.suggestedTitle) {
+      showFeedback("Saved note")
+    }
+  }
+
+  private func showFeedback(_ message: String) {
+    feedbackMessage = message
+    feedbackGeneration += 1
   }
 
   private func apply(_ intent: AskScrollIntent) {
@@ -658,40 +814,352 @@ struct AskConversationTranscript: View {
       model.userScrollEnded(isAtLiveEdge: isAtLiveEdge)
     }
   }
+}
 
-  @ViewBuilder
-  private var footer: some View {
-    if let copyError {
-      Text(copyError)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .accessibilityIdentifier("\(identifierPrefix).copyError")
-    }
-    if let error {
-      Text(error)
-        .font(.system(size: 10.5))
-        .foregroundStyle(.red)
-        .accessibilityIdentifier("\(identifierPrefix).error")
-    }
-    if let providerError {
-      Text(providerError)
-        .font(.system(size: 10.5))
-        .foregroundStyle(.red)
-        .accessibilityIdentifier("\(identifierPrefix).providerError")
-    }
-    if let activity {
-      HStack {
-        Text(activity).font(.caption).foregroundStyle(.secondary)
-        Spacer()
+private struct AskTranscriptToolbar: View {
+  let selectionActive: Bool
+  let selectedCount: Int
+  let totalTurnCount: Int
+  let allSelected: Bool
+  let isCopying: Bool
+  let feedbackMessage: String?
+  let availableWidth: CGFloat
+  let identifierPrefix: String
+  let tokens: ThemeTokens
+  let canSaveAsNote: Bool
+  let onBeginSelection: () -> Void
+  let onToggleSelectAll: () -> Void
+  let onCopySelected: () -> Void
+  let onCopySelectedPlain: () -> Void
+  let onCopyThread: () -> Void
+  let onSaveAsNote: () -> Void
+  let onDone: () -> Void
+
+  var body: some View {
+    HStack(spacing: 10) {
+      if selectionActive {
+        Button(allSelected ? "Deselect all" : "Select all (\(totalTurnCount))") {
+          onToggleSelectAll()
+        }
+        .disabled(totalTurnCount == 0)
+        .accessibilityIdentifier("\(identifierPrefix).selectAll")
+
+        Button(isCopying ? "Copying…" : "Copy selected · \(selectedCount)") {
+          onCopySelected()
+        }
+        .foregroundStyle(
+          selectedCount > 0 ? Color(nsColor: tokens.legibleAccent) : Color.secondary
+        )
+        .disabled(selectedCount == 0 || isCopying)
+        .help("Copy selected messages as Markdown (⌘C)")
+        .accessibilityIdentifier("\(identifierPrefix).copySelected")
+
+        if availableWidth >= 460 {
+          Button("Plain") {
+            onCopySelectedPlain()
+          }
+          .foregroundStyle(.secondary)
+          .disabled(selectedCount == 0 || isCopying)
+          .help("Copy selected messages as plain text")
+          .accessibilityIdentifier("\(identifierPrefix).copySelectedPlain")
+        }
+
+        if canSaveAsNote {
+          Button {
+            onSaveAsNote()
+          } label: {
+            Label("Save as note", systemImage: "doc.badge.plus")
+          }
+          .disabled(selectedCount == 0)
+          .help("Save selected messages as a Markdown note")
+          .accessibilityIdentifier("\(identifierPrefix).saveAsNote")
+        }
+
+        if availableWidth >= 600 {
+          Text("Shift-click range")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+
+        Spacer(minLength: 0)
+
+        if let feedbackMessage {
+          feedbackBadge(feedbackMessage)
+        }
+
+        Button("Done", action: onDone)
+          .help("Exit selection mode (Esc)")
+          .accessibilityIdentifier("\(identifierPrefix).selectionDone")
+      } else {
+        if let feedbackMessage {
+          feedbackBadge(feedbackMessage)
+        }
+        Spacer(minLength: 0)
+        if totalTurnCount > 0 {
+          Button(action: onCopyThread) {
+            Label("Copy thread", systemImage: "doc.on.doc")
+          }
+          .disabled(isCopying)
+          .help("Copy the entire conversation as Markdown")
+          .accessibilityIdentifier("\(identifierPrefix).copyThread")
+
+          if canSaveAsNote {
+            Button(action: onSaveAsNote) {
+              Label("Save as note", systemImage: "doc.badge.plus")
+            }
+            .help("Save the entire conversation as a Markdown note")
+            .accessibilityIdentifier("\(identifierPrefix).saveAsNote")
+          }
+        }
+        Button(action: onBeginSelection) {
+          Label("Select messages", systemImage: "checkmark.circle")
+        }
+        .accessibilityIdentifier("\(identifierPrefix).selectMessages")
       }
-      .accessibilityIdentifier("\(identifierPrefix).activity")
+    }
+    .buttonStyle(.plain)
+    .font(.system(size: 11, weight: .medium))
+    .padding(.horizontal, AskConversationTranscript.horizontalPadding)
+    .padding(.top, 2)
+  }
+
+  private func feedbackBadge(_ message: String) -> some View {
+    Label(message, systemImage: "checkmark.circle.fill")
+      .font(.system(size: 10.5, weight: .medium))
+      .foregroundStyle(Color(nsColor: tokens.legibleAccent))
+      .lineLimit(1)
+      .accessibilityIdentifier("\(identifierPrefix).copyFeedback")
+  }
+}
+
+private struct AskTranscriptFooter: View {
+  let copyError: String?
+  let error: String?
+  let providerError: String?
+  let activity: String?
+  let identifierPrefix: String
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      if let copyError {
+        Text(copyError)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .accessibilityIdentifier("\(identifierPrefix).copyError")
+      }
+      if let error {
+        Text(error)
+          .font(.system(size: 10.5))
+          .foregroundStyle(.red)
+          .accessibilityIdentifier("\(identifierPrefix).error")
+      }
+      if let providerError {
+        Text(providerError)
+          .font(.system(size: 10.5))
+          .foregroundStyle(.red)
+          .accessibilityIdentifier("\(identifierPrefix).providerError")
+      }
+      if let activity {
+        HStack {
+          Text(activity).font(.caption).foregroundStyle(.secondary)
+          Spacer()
+        }
+        .accessibilityIdentifier("\(identifierPrefix).activity")
+      }
     }
   }
 }
 
-/// The composer slot shared by both scopes: attachment chips, the draft
-/// editor with attachment paste routing, the attach control, and Send/Stop.
-/// Stop cancels the turn; it never hides the surface.
+/// Viewport-pinned Jump to latest pill. Uses Liquid Glass on macOS 26+ when
+/// transparency is allowed, falling back cleanly to the theme surface on
+/// macOS 15 or when Reduce Transparency is active.
+struct AskJumpToLatestButton: View {
+  let title: String
+  let tokens: ThemeTokens
+  let identifier: String
+  let action: () -> Void
+  @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+  var body: some View {
+    Button(action: action) {
+      Label(title, systemImage: "arrow.down")
+        .font(.system(size: 11.5, weight: .semibold))
+        .foregroundStyle(Color(nsColor: tokens.text.nsColor))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .modifier(AskJumpPillSurface(tokens: tokens, reduceTransparency: reduceTransparency))
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(title)
+    .accessibilityIdentifier(identifier)
+  }
+}
+
+private struct AskJumpPillSurface: ViewModifier {
+  let tokens: ThemeTokens
+  let reduceTransparency: Bool
+
+  func body(content: Content) -> some View {
+    #if compiler(>=6.2)
+      if #available(macOS 26, *), !reduceTransparency {
+        content
+          .glassEffect(.regular.interactive(), in: .capsule)
+      } else {
+        fallback(content)
+      }
+    #else
+      fallback(content)
+    #endif
+  }
+
+  private func fallback(_ content: Content) -> some View {
+    content
+      .background {
+        Capsule()
+          .fill(Color(nsColor: tokens.source.nsColor))
+      }
+      .overlay {
+        Capsule()
+          .strokeBorder(Color(nsColor: tokens.border.nsColor).opacity(0.85), lineWidth: 1)
+      }
+      .shadow(color: Color.black.opacity(0.18), radius: 6, y: 2)
+  }
+}
+
+/// Narrow AppKit key-event bridge active ONLY during message selection mode.
+/// Routes `⌘C`, `⌘A`, and `Esc` through `AskKeyboardShortcutPolicy` so neither
+/// `AskDraftEditor` nor the main Markdown editor nor an active text selection
+/// inside `AskProseTextView` is ever hijacked.
+private struct AskSelectionKeyBridge: NSViewRepresentable {
+  let isSelectionActive: Bool
+  let hasSelectedMessages: Bool
+  let hasSelectableMessages: Bool
+  let onAction: (AskKeyboardShortcutAction) -> Void
+
+  func makeCoordinator() -> Coordinator { Coordinator() }
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView(frame: .zero)
+    context.coordinator.hostView = view
+    context.coordinator.update(self)
+    context.coordinator.installMonitorIfNeeded()
+    return view
+  }
+
+  func updateNSView(_ nsView: NSView, context: Context) {
+    context.coordinator.hostView = nsView
+    context.coordinator.update(self)
+    context.coordinator.installMonitorIfNeeded()
+  }
+
+  static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+    coordinator.teardown()
+  }
+
+  @MainActor
+  final class Coordinator {
+    weak var hostView: NSView?
+    private var monitor: Any?
+    private var isSelectionActive = false
+    private var hasSelectedMessages = false
+    private var hasSelectableMessages = false
+    private var onAction: ((AskKeyboardShortcutAction) -> Void)?
+
+    func update(_ parent: AskSelectionKeyBridge) {
+      isSelectionActive = parent.isSelectionActive
+      hasSelectedMessages = parent.hasSelectedMessages
+      hasSelectableMessages = parent.hasSelectableMessages
+      onAction = parent.onAction
+    }
+
+    func installMonitorIfNeeded() {
+      guard monitor == nil else { return }
+      monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        guard let self else { return event }
+        return self.handle(event)
+      }
+    }
+
+    func teardown() {
+      if let monitor {
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
+      }
+      onAction = nil
+      hostView = nil
+    }
+
+    isolated deinit {
+      if let monitor {
+        NSEvent.removeMonitor(monitor)
+      }
+    }
+
+    private func handle(_ event: NSEvent) -> NSEvent? {
+      guard let hostView, let window = hostView.window, event.window === window else {
+        return event
+      }
+      let firstResponder = window.firstResponder
+      let isTextInput: Bool
+      let hasActiveTextSelection: Bool
+      if let textView = firstResponder as? NSTextView {
+        isTextInput = textView.isEditable
+        hasActiveTextSelection = textView.selectedRange().length > 0
+      } else {
+        isTextInput = false
+        hasActiveTextSelection = false
+      }
+
+      let isInsideAsk: Bool
+      if window is NonActivatingTaflaPanel {
+        isInsideAsk = true
+      } else if let responderView = firstResponder as? NSView {
+        if let hostingRoot = askSurfaceHostingRoot(from: hostView) {
+          isInsideAsk = responderView.isDescendant(of: hostingRoot)
+        } else {
+          isInsideAsk = true
+        }
+      } else {
+        // Window itself is first responder (no text editor active).
+        isInsideAsk = true
+      }
+
+      let context = AskKeyboardShortcutPolicy.Context(
+        isSelectionActive: isSelectionActive,
+        hasSelectedMessages: hasSelectedMessages,
+        hasSelectableMessages: hasSelectableMessages,
+        isTextInputFirstResponder: isTextInput,
+        hasActiveTextSelection: hasActiveTextSelection,
+        isResponderInsideAsk: isInsideAsk)
+
+      guard
+        let action = AskKeyboardShortcutPolicy.resolve(
+          charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
+          keyCode: event.keyCode,
+          modifiers: event.modifierFlags,
+          context: context)
+      else {
+        return event
+      }
+      onAction?(action)
+      return nil
+    }
+
+    private func askSurfaceHostingRoot(from view: NSView) -> NSView? {
+      var cursor: NSView? = view
+      while let current = cursor {
+        if current is AskDockAnchorView { return current }
+        cursor = current.superview
+      }
+      return view.window?.contentView
+    }
+  }
+}
+
+/// The composer slot shared by both scopes: attachment chips, the naturally
+/// growing draft editor with attachment paste routing, the attach control,
+/// and Send/Stop. Stop cancels the turn; it never hides the surface.
 struct AskConversationComposer: View {
   @ObservedObject var store: AskAttachmentStore
   @Binding var draft: String
@@ -728,7 +1196,7 @@ struct AskConversationComposer: View {
             Text(placeholder)
               .font(.callout)
               .foregroundStyle(.tertiary)
-              .padding(.top, 1)
+              .padding(.top, 2)
               .padding(.leading, 5)
               .allowsHitTesting(false)
               .accessibilityHidden(true)
@@ -745,7 +1213,8 @@ struct AskConversationComposer: View {
           )
           .font(.callout)
           .scrollContentBackground(.hidden)
-          .frame(maxHeight: .infinity)
+          .frame(minHeight: AskDraftEditor.minHeight, maxHeight: AskDraftEditor.maxHeight)
+          .fixedSize(horizontal: false, vertical: true)
           .disabled(isBusy)
           .accessibilityLabel(placeholder)
         }
@@ -822,16 +1291,138 @@ struct AskConversationComposer: View {
   }
 }
 
-/// Scope switcher, provider menu and readiness chip — the ONE header row the
-/// assembled surface carries, so document and workspace Ask no longer stack
-/// two competing headers. All three read the same account truth as the
-/// status bar and Settings ▸ AI.
+/// Pure formatter for the D5 active target label (`model · host` for API-key
+/// endpoints, or `Grok` / `Codex` / `On-device` for account / local MLX lanes).
+enum AskTargetLabel {
+  static func format(
+    provider: AskProvider,
+    model: String,
+    endpoint: String
+  ) -> String {
+    switch provider {
+    case .grok:
+      return "Grok"
+    case .codex:
+      return "Codex"
+    case .onDevice:
+      return "On-device"
+    case .apiKey:
+      let cleanModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+      let host = hostDisplay(from: endpoint)
+      switch (cleanModel.isEmpty, host) {
+      case (false, let host?):
+        return "\(cleanModel) · \(host)"
+      case (false, nil):
+        return cleanModel
+      case (true, let host?):
+        return host
+      case (true, nil):
+        return "Not configured"
+      }
+    }
+  }
+
+  static func hostDisplay(from endpoint: String) -> String? {
+    let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, let url = URL(string: trimmed), let host = url.host, !host.isEmpty
+    else { return nil }
+    let scheme = url.scheme?.lowercased()
+    if let port = url.port {
+      let isDefaultPort =
+        (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+      if !isDefaultPort {
+        return "\(host):\(port)"
+      }
+    }
+    return host
+  }
+}
+
+/// Pure formatting helpers for Ask thread history items and context-drift
+/// detection so the header chrome stays clean and directly unit-testable.
+enum AskHistoryPresentation {
+  static func title(for record: AskHistoryRecord, maxLength: Int = 48) -> String {
+    guard
+      let firstPrompt = record.turns.first(where: {
+        $0.role == .user || $0.role == .dictation
+      })?.text
+    else { return "New conversation" }
+    let compact = firstPrompt.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    guard !compact.isEmpty else { return "New conversation" }
+    guard compact.count > maxLength else { return compact }
+    return String(compact.prefix(max(1, maxLength - 1))) + "…"
+  }
+
+  static func turnCountLabel(for count: Int) -> String {
+    switch count {
+    case 0: return "Empty"
+    case 1: return "1 turn"
+    default: return "\(count) turns"
+    }
+  }
+
+  static func relativeTimestamp(for date: Date, relativeTo now: Date = Date()) -> String {
+    let delta = now.timeIntervalSince(date)
+    if abs(delta) < 60 {
+      return "Just now"
+    }
+    if abs(delta) < 7 * 86_400 {
+      let formatter = RelativeDateTimeFormatter()
+      formatter.unitsStyle = .abbreviated
+      return formatter.localizedString(for: date, relativeTo: now)
+    }
+    return date.formatted(date: .abbreviated, time: .shortened)
+  }
+
+  static func menuLabel(for record: AskHistoryRecord, relativeTo now: Date = Date()) -> String {
+    let heading = title(for: record)
+    let turns = turnCountLabel(for: record.turns.count)
+    let when = relativeTimestamp(for: record.updatedAt, relativeTo: now)
+    return "\(heading) — \(turns) · \(when)"
+  }
+}
+
+enum AskContextMembership {
+  /// Returns the display name of the active editor file when it is NOT covered
+  /// by the thread's immutable context, or `nil` when the file is in context
+  /// (or no editable buffer is open).
+  static func activeFileOutsideContext(
+    context: AskContext,
+    hasEditableBuffer: Bool,
+    activeDocument: DocumentRef?,
+    activeDraftID: UUID?,
+    activeTitle: String
+  ) -> String? {
+    guard hasEditableBuffer else { return nil }
+    if let activeDocument {
+      let activeURL = AskContext.canonicalURL(activeDocument.url)
+      if context.files.contains(where: { $0.url.path == activeURL.path }) {
+        return nil
+      }
+      if context.roots.contains(where: { WorkspaceScanner.contains(activeURL, in: $0) }) {
+        return nil
+      }
+      return activeDocument.url.lastPathComponent
+    }
+    if let activeDraftID, context.draftID == activeDraftID {
+      return nil
+    }
+    let trimmed = activeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? "Untitled" : trimmed
+  }
+}
+
+/// Provider menu, active target (`model · host`) label, and readiness chip —
+/// the ONE header row the assembled surface carries.
 struct AskProviderHeader: View {
   @ObservedObject var grokAccount: GrokAccount
   @ObservedObject var codexAccount: CodexAccount
   var apiKey: String
   var apiKeyProvider: CompletionProviderShape
   var readinessContext: AskEndpointContext?
+  var activeProvider: AskProvider? = nil
+  var model: String = ""
+  var endpoint: String = ""
   var isStreaming: Bool
   var compact: Bool = false
   var openProviderSettings: @MainActor () -> Void = {
@@ -840,14 +1431,23 @@ struct AskProviderHeader: View {
   @EnvironmentObject private var themeManager: ThemeManager
 
   private var provider: AskProvider {
+    if let activeProvider { return activeProvider }
     if grokAccount.snapshot.askUsesGrok {
       return grokAccount.snapshot.askProvider(apiKey: apiKey)
     }
     return codexAccount.snapshot.askProvider(apiKey: apiKey)
   }
 
+  private var targetLabel: String {
+    let resolvedModel = model.isEmpty ? (readinessContext?.model ?? "") : model
+    let resolvedEndpoint = endpoint.isEmpty ? (readinessContext?.endpoint ?? "") : endpoint
+    return AskTargetLabel.format(
+      provider: provider, model: resolvedModel, endpoint: resolvedEndpoint)
+  }
+
   var body: some View {
     providerMenu
+    targetChip
     readinessChip
   }
 
@@ -855,7 +1455,9 @@ struct AskProviderHeader: View {
     let grok = grokAccount.snapshot
     let codex = codexAccount.snapshot
     let menuTitle =
-      grok.askUsesGrok ? "Grok" : (codex.askUsesCodex ? "Codex" : apiKeyProvider.displayName)
+      provider == .onDevice
+      ? "On-device"
+      : (grok.askUsesGrok ? "Grok" : (codex.askUsesCodex ? "Codex" : apiKeyProvider.displayName))
     return Menu {
       Button {
         Task {
@@ -905,6 +1507,32 @@ struct AskProviderHeader: View {
     .disabled(isStreaming)
     .help("Choose which provider answers Ask")
     .accessibilityIdentifier("pensieve.ask.provider")
+  }
+
+  private var targetChip: some View {
+    let tooltip: String
+    if case .apiKey = provider {
+      let m = model.isEmpty ? (readinessContext?.model ?? "") : model
+      let e = endpoint.isEmpty ? (readinessContext?.endpoint ?? "") : endpoint
+      tooltip = "Active target: \(m) (\(e))"
+    } else {
+      tooltip = "Active target: \(targetLabel)"
+    }
+    return Text(targetLabel)
+      .font(.system(size: 10.5, design: .monospaced))
+      .foregroundStyle(.secondary)
+      .lineLimit(1)
+      .truncationMode(.middle)
+      .frame(maxWidth: compact ? 150 : 240, alignment: .leading)
+      .padding(.horizontal, 6)
+      .padding(.vertical, 2)
+      .background {
+        RoundedRectangle(cornerRadius: 5, style: .continuous)
+          .fill(.quaternary.opacity(0.45))
+      }
+      .help(tooltip)
+      .accessibilityLabel("Target \(targetLabel)")
+      .accessibilityIdentifier("pensieve.ask.target")
   }
 
   @ViewBuilder

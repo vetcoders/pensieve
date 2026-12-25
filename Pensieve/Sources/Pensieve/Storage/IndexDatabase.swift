@@ -1,14 +1,50 @@
 import Darwin
 import Foundation
 import GRDB
+import Synchronization
 import os
+
+/// Shared live root list for GC writers. `Mutex` cannot be copied out of
+/// `IndexDatabase`, so this box is what detached passes capture.
+private final class LiveWorkspaceRootStore: Sendable {
+  private let roots = Mutex<[URL]>([])
+
+  func snapshot() -> [URL] {
+    roots.withLock { $0 }
+  }
+
+  func replace(_ newRoots: [URL]) {
+    roots.withLock { $0 = newRoots }
+  }
+}
 
 @MainActor
 final class IndexDatabase {
   static let shared = IndexDatabase()
 
+  struct StorageGarbageCollectionReport: Sendable, Equatable {
+    var purgedLegacyChunks: Int = 0
+    var purgedLegacyStates: Int = 0
+    var removedOrphanChunks: Int = 0
+    var removedMissingWorkspaces: Int = 0
+    var removedTemporaryWorkspaces: Int = 0
+    var removedDuplicateWorkspaces: Int = 0
+    var reclaimedFreePages: Bool = false
+    var performedFullVacuum: Bool = false
+  }
+
+  private nonisolated static let legacyPurgedEmbeddingModels: [String] = ["BAAI/bge-small-en-v1.5"]
+
   private var databasePool: DatabasePool?
-  private var semanticBackfillTask: Task<Void, Never>?
+  private let automaticWorkspaceGCOnMaintenance: Bool
+  private var didRunStartupGarbageCollection = false
+  private var activeWorkspaceRootURLs: [URL] = []
+  /// Live copy of `activeWorkspaceRootURLs` for GC writers that run off the
+  /// main actor. Updated whenever the main-actor roots change so a pass can
+  /// revalidate protection at the writer instead of trusting a stale snapshot.
+  /// Held in a Sendable box because `Mutex` is noncopyable and cannot be
+  /// captured out of `self` into a detached writer.
+  private let liveWorkspaceRootURLs = LiveWorkspaceRootStore()
   private(set) var databaseURL: URL?
   private let configuredDatabaseURL: URL?
   private let searchIndexBatchSize: Int
@@ -231,12 +267,15 @@ final class IndexDatabase {
     databaseURL: URL? = nil,
     searchIndexBatchSize: Int = 32,
     didInsertSearchIndexBatch: (@Sendable (Int) -> Void)? = nil,
-    didOpenBacklinkRead: (@Sendable () -> Void)? = nil
+    didOpenBacklinkRead: (@Sendable () -> Void)? = nil,
+    automaticWorkspaceGCOnMaintenance: Bool? = nil
   ) {
     self.configuredDatabaseURL = databaseURL
     self.searchIndexBatchSize = max(1, searchIndexBatchSize)
     self.didInsertSearchIndexBatch = didInsertSearchIndexBatch
     self.didOpenBacklinkRead = didOpenBacklinkRead
+    self.automaticWorkspaceGCOnMaintenance =
+      automaticWorkspaceGCOnMaintenance ?? !AppSupportLocation.isRunningTests()
   }
 
   // MARK: - Termination latch
@@ -283,7 +322,6 @@ final class IndexDatabase {
     // Set in the same one-way step, so "the funnel is closed" and "an accepted write must stop
     // building" can never disagree. See `terminationLatch`.
     terminationLatch.close()
-    semanticBackfillTask?.cancel()
     pendingIndexBatchTruncationRetry?.cancel()
     pendingIndexBatchTruncationRetry = nil
     // Past the latch nothing is owed: `scheduleIndexBatchMaintenance()` refuses anyway, so a
@@ -553,6 +591,136 @@ final class IndexDatabase {
           BEGIN
               DELETE FROM document_embedding_state WHERE document_id = NEW.id;
           END;
+          """)
+    }
+    migrator.registerMigration("b2_v4_embedding_state_dedup") { db in
+      try db.execute(
+        sql: """
+          ALTER TABLE document_embedding_state ADD COLUMN content_hash TEXT;
+          ALTER TABLE document_embedding_state ADD COLUMN document_mtime INTEGER;
+          ALTER TABLE document_embedding_state ADD COLUMN status TEXT NOT NULL DEFAULT 'indexed';
+          """)
+    }
+    migrator.registerMigration("b2_v5_purge_legacy_mlx_embeddings") { db in
+      let legacyModels = Self.legacyPurgedEmbeddingModels
+      if !legacyModels.isEmpty {
+        let placeholders = Array(repeating: "?", count: legacyModels.count).joined(separator: ", ")
+        let arguments = StatementArguments(legacyModels)
+        try db.execute(
+          sql: "DELETE FROM document_chunks WHERE embedding_model IN (\(placeholders))",
+          arguments: arguments)
+        try db.execute(
+          sql: "DELETE FROM document_embedding_state WHERE embedding_model IN (\(placeholders))",
+          arguments: arguments)
+      }
+      try db.execute(
+        sql: """
+          CREATE INDEX IF NOT EXISTS idx_document_chunks_model
+          ON document_chunks(embedding_model)
+          """)
+      try db.execute(
+        sql: """
+          CREATE INDEX IF NOT EXISTS idx_document_chunks_updated
+          ON document_chunks(updated_at)
+          """)
+    }
+    migrator.registerMigration("b2_v6_canonical_folded_bm25_fts") { db in
+      // 1. Purge all vector embeddings (legacy MLX BGE and Apple NL) and embedding state.
+      // Preserves `document_chunks` scaffolding rows with NULL embeddings and `documents_bd_chunks`.
+      try db.execute(
+        sql: """
+          DELETE FROM document_chunks
+          WHERE embedding IS NOT NULL OR embedding_model IS NOT NULL
+          """)
+      try db.execute(sql: "DELETE FROM document_embedding_state")
+      try db.execute(sql: "DROP TRIGGER IF EXISTS documents_au_invalidate_embeddings")
+
+      // 2. Retire the old triggers and `columnsize=0` external-content FTS table before altering
+      // `documents` so the headings backfill below never fires stale FTS update triggers.
+      try db.execute(sql: "DROP TRIGGER IF EXISTS documents_ai")
+      try db.execute(sql: "DROP TRIGGER IF EXISTS documents_ad")
+      try db.execute(sql: "DROP TRIGGER IF EXISTS documents_au")
+      try db.execute(sql: "DROP TABLE IF EXISTS document_fts")
+
+      // 3. Store extracted Markdown headings (ignoring code fences/frontmatter) for weighted BM25.
+      try db.execute(sql: "ALTER TABLE documents ADD COLUMN headings TEXT NOT NULL DEFAULT ''")
+      var lastID: Int64 = 0
+      while true {
+        let rows = try Row.fetchAll(
+          db,
+          sql: "SELECT id, body FROM documents WHERE id > ? ORDER BY id LIMIT 500",
+          arguments: [lastID])
+        guard !rows.isEmpty else { break }
+        for row in rows {
+          let id: Int64 = row["id"]
+          let body: String = row["body"]
+          lastID = id
+          let headings = SearchQueryEngine.extractMarkdownHeadings(from: body)
+          if !headings.isEmpty {
+            try db.execute(
+              sql: "UPDATE documents SET headings = ? WHERE id = ?",
+              arguments: [headings, id])
+          }
+        }
+      }
+
+      // 4. Create contentless FTS5 (`content=''`, `contentless_delete=1`, `columnsize=1`) with
+      // `unicode61 remove_diacritics 2` and SQL stroke folding (`ł/Ł -> l`, `ø/Ø -> o`, `đ/Đ -> d`).
+      // Keeps zero duplicated body (`_content` does not exist) while `_docsize` makes BM25 O(1).
+      try db.execute(
+        sql: """
+          CREATE VIRTUAL TABLE document_fts USING fts5(
+              title,
+              path,
+              headings,
+              body,
+              content='',
+              contentless_delete=1,
+              tokenize='unicode61 remove_diacritics 2'
+          )
+          """)
+      let foldTitleNew = SearchQueryEngine.sqlStrokeFoldExpression("new.title")
+      let foldPathNew = SearchQueryEngine.sqlStrokeFoldExpression("new.path")
+      let foldHeadingsNew = SearchQueryEngine.sqlStrokeFoldExpression("new.headings")
+      let foldBodyNew = SearchQueryEngine.sqlStrokeFoldExpression("new.body")
+      try db.execute(
+        sql: """
+          CREATE TRIGGER documents_ai AFTER INSERT ON documents BEGIN
+              INSERT INTO document_fts(rowid, title, path, headings, body)
+              VALUES (new.id, \(foldTitleNew), \(foldPathNew), \(foldHeadingsNew), \(foldBodyNew));
+          END
+          """)
+      try db.execute(
+        sql: """
+          CREATE TRIGGER documents_ad AFTER DELETE ON documents BEGIN
+              DELETE FROM document_fts WHERE rowid = old.id;
+          END
+          """)
+      try db.execute(
+        sql: """
+          CREATE TRIGGER documents_au
+          AFTER UPDATE OF title, path, headings, body ON documents
+          WHEN old.title IS NOT new.title
+            OR old.path IS NOT new.path
+            OR old.headings IS NOT new.headings
+            OR old.body IS NOT new.body
+          BEGIN
+              DELETE FROM document_fts WHERE rowid = old.id;
+              INSERT INTO document_fts(rowid, title, path, headings, body)
+              VALUES (new.id, \(foldTitleNew), \(foldPathNew), \(foldHeadingsNew), \(foldBodyNew));
+          END
+          """)
+
+      // 5. Populate the canonical-folded BM25 inverted index from every existing document row.
+      let foldTitle = SearchQueryEngine.sqlStrokeFoldExpression("title")
+      let foldPath = SearchQueryEngine.sqlStrokeFoldExpression("path")
+      let foldHeadings = SearchQueryEngine.sqlStrokeFoldExpression("headings")
+      let foldBody = SearchQueryEngine.sqlStrokeFoldExpression("body")
+      try db.execute(
+        sql: """
+          INSERT INTO document_fts(rowid, title, path, headings, body)
+          SELECT id, \(foldTitle), \(foldPath), \(foldHeadings), \(foldBody)
+          FROM documents
           """)
     }
     return migrator
@@ -977,7 +1145,6 @@ final class IndexDatabase {
         // on it through `drainPendingIndexWrites()`, which tracks it, rather than through
         // `waitForPendingReindex()`, which no longer does.
         await self.scheduleIndexBatchMaintenance()
-        await self.startSemanticBackfill(documents: documents, pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         Self.logAbandonedWriteAfterTermination("reindexInBackground")
@@ -1305,7 +1472,6 @@ final class IndexDatabase {
         // inside `performMaintenanceInBackground` keeps this to a no-op until the log actually grows.
         // Armed rather than awaited — see `scheduleIndexBatchMaintenance()`.
         await self.scheduleIndexBatchMaintenance()
-        await self.startSemanticBackfill(documents: documents, pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         Self.logAbandonedWriteAfterTermination("updateSearchIndexInBackground")
@@ -1601,6 +1767,10 @@ final class IndexDatabase {
     let attemptConversion = reason == .workspaceClose && !didAttemptAutoVacuumConversion
     if attemptConversion { didAttemptAutoVacuumConversion = true }
     let conversionByteLimit = effectiveAutoVacuumConversionByteLimit
+    let runWorkspaceGC = reason == .workspaceClose && automaticWorkspaceGCOnMaintenance
+    let protectedRoots = activeWorkspaceRootURLs
+    let liveRoots = liveWorkspaceRootURLs
+    let latch = terminationLatch
     if let gate = maintenanceGateOverride { await gate(reason) }
 
     if !reason.mayExcludeReaders {
@@ -1638,6 +1808,17 @@ final class IndexDatabase {
         conversion = Self.convertToIncrementalAutoVacuumIfNeeded(
           pool: pool, databaseURL: databaseURL, byteLimit: conversionByteLimit,
           exclusionRemainsWarranted: exclusionRemainsWarranted)
+      }
+      if runWorkspaceGC, exclusionRemainsWarranted?() ?? true {
+        _ = Self.collectGarbage(
+          in: pool,
+          databaseURL: databaseURL,
+          activeRootURLs: protectedRoots,
+          liveActiveRootURLs: { liveRoots.snapshot() },
+          reclaimDiskSpace: false,
+          allowFullVacuum: false,
+          autoVacuumByteLimit: conversionByteLimit,
+          latch: latch)
       }
       let conversionDeferredByOpen = conversion == .deferredByOpen
       // Revalidation, second reading: immediately before the lock, which is what shrinks the
@@ -1876,9 +2057,26 @@ final class IndexDatabase {
       // back. Measuring `index.db` alone let a small main file next to a multi-gigabyte WAL sail
       // past a limit that exists precisely to bound the rewrite cost and the ~2× peak disk usage.
       let logicalSize = fileSize(at: databaseURL) + walFileSize(for: databaseURL)
-      guard logicalSize <= byteLimit else {
-        NSLog("Pensieve index too large for auto_vacuum conversion; keeping WAL checkpoints only")
-        return .notOwed
+      if logicalSize > byteLimit {
+        // After purging multi-gigabyte legacy embedding rows (b2_v5), a huge legacy file can be
+        // mostly dead freelist pages while its LIVE bytes fit comfortably under `byteLimit`.
+        // Rewriting only live bytes is fast and immediately returns gigabytes to the filesystem.
+        let (freelistPages, pageSize) = try pool.read { db in
+          (
+            try Int64.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0,
+            try Int64.fetchOne(db, sql: "PRAGMA page_size") ?? 4096
+          )
+        }
+        let mainBytes = fileSize(at: databaseURL)
+        let freelistBytes = freelistPages * pageSize
+        let liveBytes = max(0, mainBytes - freelistBytes) + walFileSize(for: databaseURL)
+        let dominatedByFreelist =
+          freelistPages >= Int64(freelistCompactionThresholdPages)
+          && freelistBytes * 2 >= mainBytes
+        guard dominatedByFreelist && liveBytes <= byteLimit else {
+          NSLog("Pensieve index too large for auto_vacuum conversion; keeping WAL checkpoints only")
+          return .notOwed
+        }
       }
       // `writeWithoutTransaction` rather than `pool.vacuum()` — the same call GRDB's own `vacuum()`
       // makes — so the last reading of the predicate happens with the writer in hand instead of
@@ -2075,7 +2273,6 @@ final class IndexDatabase {
         // takes. The WAL-size throttle keeps a small save free: it stats one file and returns.
         // Armed rather than awaited — see `scheduleIndexBatchMaintenance()`.
         await self.scheduleIndexBatchMaintenance()
-        await self.startSemanticBackfill(documents: [document], pool: pool)
         return true
       } catch is IndexWriteAbandonedAfterTermination {
         // R17 routing: an abandonment is a decision the quit made, not an error the user can act on,
@@ -2120,95 +2317,315 @@ final class IndexDatabase {
     }
   }
 
-  /// Embed the current indexed body. A concurrent save or deletion supersedes this work.
-  func indexDocumentEmbeddings(
-    workspaceID: String, relativePath: String, markdown: String,
-    provider: any DocumentEmbeddingProviding
-  ) async throws {
-    guard let pool = await ensureOpenInBackground(into: nil) else { return }
-    let latch = terminationLatch
-    try await SemanticChunkIndex.update(
-      workspaceID: workspaceID, path: relativePath, markdown: markdown,
-      provider: provider, pool: pool,
-      checkWrite: { try Self.abandonIfClosedForTermination(latch) })
-  }
+  // MARK: - Workspace garbage collection & legacy embedding cleanup
 
-  func semanticSearch(
-    queryVector: [Float], documents: [DocumentRef], limit: Int = 20,
-    minimumSimilarity: Float = 0.25
-  ) throws -> [WorkspaceSearchResult] {
-    guard !documents.isEmpty, let query = SemanticChunkIndex.Vector(queryVector),
-      let pool = ensureOpen(into: nil)
-    else { return [] }
-    return try Self.rankSemanticMatches(
-      queryVector: query, documents: documents, limit: limit,
-      minimumSimilarity: minimumSimilarity, model: nil, pool: pool)
-  }
-
-  func hybridSearchInBackground(
-    query: String, documents: [DocumentRef], limit: Int = 20,
-    embeddingProvider: (any DocumentEmbeddingProviding)? = nil
-  ) async -> [WorkspaceSearchResult] {
-    let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, !documents.isEmpty, limit > 0 else { return [] }
-
-    async let lexical = searchInBackground(query: trimmed, documents: documents, limit: limit)
-    guard let provider = embeddingProvider,
-      let vector = try? await provider.embed(trimmed), !Task.isCancelled,
-      let queryVector = SemanticChunkIndex.Vector(vector),
-      let pool = await ensureOpenInBackground(into: nil)
-    else { return await lexical }
-
-    let model = provider.model
-    let semantic = try? await Task.detached(priority: .userInitiated) {
-      try Self.rankSemanticMatches(
-        queryVector: queryVector, documents: documents, limit: limit,
-        minimumSimilarity: 0.25, model: model, pool: pool)
-    }.value
-    startSemanticBackfill(documents: documents, provider: provider, pool: pool)
-    guard let semantic, !semantic.isEmpty else { return await lexical }
-    return SemanticChunkIndex.fuse(lexical: await lexical, semantic: semantic, limit: limit)
-  }
-
-  private nonisolated static func rankSemanticMatches(
-    queryVector: SemanticChunkIndex.Vector, documents: [DocumentRef], limit: Int,
-    minimumSimilarity: Float, model: String?, pool: DatabasePool
-  ) throws -> [WorkspaceSearchResult] {
-    try SemanticChunkIndex.search(
-      query: queryVector, documents: documents, limit: limit, minimumSimilarity: minimumSimilarity,
-      model: model, scope: semanticScope(for: documents), pool: pool)
-  }
-
-  private nonisolated static func semanticScope(for documents: [DocumentRef])
-    -> (predicate: String, arguments: StatementArguments)
-  {
-    let scope = searchScope(for: documents)
-    return scopePredicate(rootScopes: Array(scope.rootScopes), includeAdHoc: scope.includeAdHoc)
-  }
-
-  /// Writes prime the index, and Ask backfills any remaining FTS-only documents (including
-  /// cached workspaces opened without a reindex). A single utility pass keeps XPC outside SQLite.
-  private func startSemanticBackfill(
-    documents: [DocumentRef],
-    provider: (any DocumentEmbeddingProviding)? = DefaultMLXEmbeddingProvider.ifAvailable(),
-    pool: DatabasePool
-  ) {
-    guard !documents.isEmpty, let provider, semanticBackfillTask == nil,
-      !terminationLatch.isClosedForTermination
-    else { return }
-    let latch = terminationLatch
-    semanticBackfillTask = Task.detached(priority: .utility) { [weak self] in
-      try? await SemanticChunkIndex.backfill(
-        documents: documents, provider: provider, scope: Self.semanticScope(for: documents),
-        pool: pool,
-        checkWrite: { try Self.abandonIfClosedForTermination(latch) })
-      await self?.finishSemanticBackfill()
+  /// Purges any residual legacy vector embeddings, removes missing, out-of-scope temporary
+  /// (`/tmp`, `/var/folders`), and duplicate canonical-path workspaces, and optionally reclaims
+  /// freed disk space via `incremental_vacuum` or a bounded `VACUUM`.
+  @discardableResult
+  func garbageCollectWorkspaces(
+    activeRootURLs: [URL]? = nil,
+    reclaimDiskSpace: Bool = true,
+    allowFullVacuum: Bool = true
+  ) async -> StorageGarbageCollectionReport {
+    guard !isRefusedAfterTermination("garbageCollectWorkspaces") else {
+      return StorageGarbageCollectionReport()
     }
+    guard let pool = await ensureOpenInBackground(into: nil) else {
+      return StorageGarbageCollectionReport()
+    }
+    let protectedRoots = activeRootURLs ?? activeWorkspaceRootURLs
+    let conversionLimit = effectiveAutoVacuumConversionByteLimit
+    let dbURL = databaseURL
+    let liveRoots = liveWorkspaceRootURLs
+    let latch = terminationLatch
+    return await Task.detached(priority: .utility) {
+      Self.collectGarbage(
+        in: pool,
+        databaseURL: dbURL,
+        activeRootURLs: protectedRoots,
+        liveActiveRootURLs: { liveRoots.snapshot() },
+        reclaimDiskSpace: reclaimDiskSpace,
+        allowFullVacuum: allowFullVacuum,
+        autoVacuumByteLimit: conversionLimit,
+        latch: latch)
+    }.value
   }
 
-  private func finishSemanticBackfill() {
-    semanticBackfillTask = nil
-    scheduleIndexBatchMaintenance()
+  private nonisolated static func uniqueWorkspaceRoots(_ roots: [URL]) -> [URL] {
+    var seen: Set<String> = []
+    var unique: [URL] = []
+    for root in roots {
+      let key = root.resolvingSymlinksInPath().standardizedFileURL.path
+      if seen.insert(key).inserted {
+        unique.append(root)
+      }
+    }
+    return unique
+  }
+
+  nonisolated static func canonicalWorkspacePath(_ rawPath: String) -> String {
+    guard !rawPath.isEmpty else { return "" }
+    return URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+  }
+
+  nonisolated static func isTemporaryWorkspacePath(_ rawPath: String) -> Bool {
+    guard !rawPath.isEmpty else { return false }
+    let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+    let resolved = URL(fileURLWithPath: rawPath).resolvingSymlinksInPath().standardizedFileURL.path
+    let systemTempStd = FileManager.default.temporaryDirectory.standardizedFileURL.path
+    let systemTempResolved = FileManager.default.temporaryDirectory
+      .resolvingSymlinksInPath().standardizedFileURL.path
+    let prefixes = [
+      "/tmp",
+      "/private/tmp",
+      "/var/folders",
+      "/private/var/folders",
+      systemTempStd,
+      systemTempResolved,
+    ]
+    for candidate in [standardized, resolved] {
+      for prefix in prefixes where !prefix.isEmpty {
+        let trimmedPrefix = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
+        if candidate == trimmedPrefix || candidate.hasPrefix(trimmedPrefix + "/") {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  private nonisolated static func directoryExists(
+    atPath path: String, fileManager: FileManager = .default
+  ) -> Bool {
+    guard !path.isEmpty else { return false }
+    var isDirectory: ObjCBool = false
+    return fileManager.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+  }
+
+  private struct WorkspaceGCRow {
+    let workspaceID: String
+    let canonicalPath: String
+    let resolvedPath: String
+    let lastSeenAt: Int
+    let documentCount: Int
+  }
+
+  private nonisolated static func collectGarbage(
+    in pool: DatabasePool,
+    databaseURL: URL?,
+    activeRootURLs: [URL],
+    liveActiveRootURLs: (@Sendable () -> [URL])? = nil,
+    reclaimDiskSpace: Bool,
+    allowFullVacuum: Bool,
+    autoVacuumByteLimit: Int64,
+    latch: TerminationLatch
+  ) -> StorageGarbageCollectionReport {
+    var report = StorageGarbageCollectionReport()
+
+    do {
+      try pool.write { db in
+        try abandonIfClosedForTermination(latch)
+        // Re-read protected roots with the writer in hand. A workspace that
+        // opened after this pass was scheduled must stay searchable.
+        let liveRoots = liveActiveRootURLs?() ?? []
+        let protectedRoots = Self.uniqueWorkspaceRoots(activeRootURLs + liveRoots)
+        let activeStandardizedPaths = Set(protectedRoots.map { $0.standardizedFileURL.path })
+        let activeResolvedPaths = Set(
+          protectedRoots.map { $0.resolvingSymlinksInPath().standardizedFileURL.path })
+
+        let legacyChunks =
+          try Int.fetchOne(
+            db,
+            sql: """
+              SELECT COUNT(*) FROM document_chunks
+              WHERE embedding IS NOT NULL OR embedding_model IS NOT NULL
+              """) ?? 0
+        let legacyStates =
+          try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM document_embedding_state") ?? 0
+        if legacyChunks > 0 {
+          try db.execute(
+            sql: """
+              DELETE FROM document_chunks
+              WHERE embedding IS NOT NULL OR embedding_model IS NOT NULL
+              """)
+          report.purgedLegacyChunks = legacyChunks
+        }
+        if legacyStates > 0 {
+          try db.execute(sql: "DELETE FROM document_embedding_state")
+          report.purgedLegacyStates = legacyStates
+        }
+
+        let orphanChunks =
+          try Int.fetchOne(
+            db,
+            sql: """
+              SELECT COUNT(*) FROM document_chunks
+              WHERE document_id NOT IN (SELECT id FROM documents)
+              """) ?? 0
+        if orphanChunks > 0 {
+          try db.execute(
+            sql: """
+              DELETE FROM document_chunks
+              WHERE document_id NOT IN (SELECT id FROM documents)
+              """)
+          report.removedOrphanChunks = orphanChunks
+        }
+        try db.execute(
+          sql: """
+            DELETE FROM document_embedding_state
+            WHERE document_id NOT IN (SELECT id FROM documents)
+            """)
+
+        let rows = try Row.fetchAll(
+          db,
+          sql: """
+            SELECT w.workspace_id, w.canonical_path, w.last_seen_at,
+                   COUNT(d.id) AS doc_count
+            FROM workspaces w
+            LEFT JOIN documents d ON d.workspace_id = w.workspace_id
+            WHERE w.workspace_id != ?
+            GROUP BY w.workspace_id
+            """,
+          arguments: [Self.adHocWorkspaceID])
+
+        var workspacesToRemove: [String] = []
+        var survivingByResolvedPath: [String: [WorkspaceGCRow]] = [:]
+
+        for row in rows {
+          let workspaceID: String = row["workspace_id"]
+          let canonicalPath: String = row["canonical_path"]
+          let lastSeenAt: Int = row["last_seen_at"]
+          let documentCount: Int = row["doc_count"]
+          let resolvedPath = canonicalWorkspacePath(canonicalPath)
+
+          if canonicalPath.isEmpty || resolvedPath.isEmpty {
+            workspacesToRemove.append(workspaceID)
+            report.removedMissingWorkspaces += 1
+            continue
+          }
+
+          let isActive =
+            activeResolvedPaths.contains(resolvedPath)
+            || activeStandardizedPaths.contains(canonicalPath)
+          if !isActive && !directoryExists(atPath: resolvedPath) {
+            workspacesToRemove.append(workspaceID)
+            report.removedMissingWorkspaces += 1
+            continue
+          }
+          if !isActive
+            && (isTemporaryWorkspacePath(canonicalPath) || isTemporaryWorkspacePath(resolvedPath))
+          {
+            workspacesToRemove.append(workspaceID)
+            report.removedTemporaryWorkspaces += 1
+            continue
+          }
+
+          survivingByResolvedPath[resolvedPath, default: []].append(
+            WorkspaceGCRow(
+              workspaceID: workspaceID,
+              canonicalPath: canonicalPath,
+              resolvedPath: resolvedPath,
+              lastSeenAt: lastSeenAt,
+              documentCount: documentCount
+            ))
+        }
+
+        for (resolvedPath, group) in survivingByResolvedPath {
+          let expectedResolvedID = WorkspaceIdentity.make(
+            rootURL: URL(fileURLWithPath: resolvedPath), bookmarkData: nil
+          ).workspaceID
+
+          // A multi-root open writes a merged registry row whose canonical_path
+          // is the first sorted root, plus a separate per-root row that owns
+          // the documents. Those two IDs share a path and must not be treated
+          // as aliases of each other.
+          let perRootGroup = group.filter { row in
+            row.workspaceID == expectedResolvedID || row.documentCount > 0
+          }
+          let sorted = perRootGroup.sorted { lhs, rhs in
+            let lhsActiveExact = activeStandardizedPaths.contains(lhs.canonicalPath)
+            let rhsActiveExact = activeStandardizedPaths.contains(rhs.canonicalPath)
+            if lhsActiveExact != rhsActiveExact { return lhsActiveExact }
+
+            let lhsCanonicalMatch =
+              lhs.canonicalPath == resolvedPath && lhs.workspaceID == expectedResolvedID
+            let rhsCanonicalMatch =
+              rhs.canonicalPath == resolvedPath && rhs.workspaceID == expectedResolvedID
+            if lhsCanonicalMatch != rhsCanonicalMatch { return lhsCanonicalMatch }
+
+            let lhsIDMatch = lhs.workspaceID == expectedResolvedID
+            let rhsIDMatch = rhs.workspaceID == expectedResolvedID
+            if lhsIDMatch != rhsIDMatch { return lhsIDMatch }
+
+            if lhs.lastSeenAt != rhs.lastSeenAt { return lhs.lastSeenAt > rhs.lastSeenAt }
+            if lhs.documentCount != rhs.documentCount {
+              return lhs.documentCount > rhs.documentCount
+            }
+            return lhs.workspaceID < rhs.workspaceID
+          }
+
+          if sorted.count > 1 {
+            for duplicate in sorted.dropFirst() {
+              workspacesToRemove.append(duplicate.workspaceID)
+              report.removedDuplicateWorkspaces += 1
+            }
+          }
+        }
+
+        for workspaceID in workspacesToRemove {
+          try abandonIfClosedForTermination(latch)
+          try db.execute(
+            sql: "DELETE FROM documents WHERE workspace_id = ?", arguments: [workspaceID])
+          try db.execute(
+            sql: "DELETE FROM scan_sessions WHERE workspace_id = ?", arguments: [workspaceID])
+          try db.execute(
+            sql: "DELETE FROM workspace_stats WHERE workspace_id = ?", arguments: [workspaceID])
+          try db.execute(
+            sql: "DELETE FROM workspaces WHERE workspace_id = ?", arguments: [workspaceID])
+        }
+      }
+
+      if reclaimDiskSpace, !latch.isClosedForTermination {
+        let (mode, freelistPages, pageCount, pageSize) = try pool.read { db in
+          (
+            try Int.fetchOne(db, sql: "PRAGMA auto_vacuum") ?? 0,
+            try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0,
+            try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0,
+            try Int64.fetchOne(db, sql: "PRAGMA page_size") ?? 4096
+          )
+        }
+        if mode == 2, freelistPages >= freelistCompactionThresholdPages {
+          try pool.writeWithoutTransaction { db in
+            try reclaimFreePages(in: db, pageBudget: nil)
+            _ = try? truncateWalWithoutWaitingForReaders(db)
+          }
+          report.reclaimedFreePages = true
+        } else if allowFullVacuum, mode != 2, freelistPages >= freelistCompactionThresholdPages {
+          let totalPages = max(1, pageCount)
+          let freelistRatio = Double(freelistPages) / Double(totalPages)
+          let liveBytes =
+            Int64(max(0, totalPages - freelistPages)) * pageSize
+            + (databaseURL.map { walFileSize(for: $0) } ?? 0)
+          let freelistExceededThreshold =
+            freelistRatio >= 0.35 || Int64(freelistPages) * pageSize >= 32 * 1024 * 1024
+          if freelistExceededThreshold, liveBytes <= autoVacuumByteLimit {
+            try pool.writeWithoutTransaction { db in
+              try db.execute(sql: "VACUUM")
+              _ = try? truncateWalWithoutWaitingForReaders(db)
+            }
+            report.performedFullVacuum = true
+            report.reclaimedFreePages = true
+          }
+        }
+      }
+    } catch is IndexWriteAbandonedAfterTermination {
+      Self.logAbandonedWriteAfterTermination("garbageCollectWorkspaces")
+    } catch {
+      NSLog("Pensieve workspace garbage collection failed: %@", error.localizedDescription)
+    }
+
+    return report
   }
 
   func backlinksInBackground(
@@ -2408,7 +2825,14 @@ final class IndexDatabase {
         }
         malloc_zone_pressure_relief(nil, 0)
       }.value
-      startSemanticBackfill(documents: documents, pool: pool)
+      activeWorkspaceRootURLs = roots
+      liveWorkspaceRootURLs.replace(roots)
+      if automaticWorkspaceGCOnMaintenance, !didRunStartupGarbageCollection {
+        didRunStartupGarbageCollection = true
+        scheduleIndexWrite(ordering: .independent) { [weak self] in
+          _ = await self?.garbageCollectWorkspaces()
+        }
+      }
       return true
     } catch is IndexWriteAbandonedAfterTermination {
       Self.logAbandonedWriteAfterTermination("upsertWorkspace")
@@ -2563,11 +2987,26 @@ final class IndexDatabase {
     // `indexed_at` is the second these reads STARTED, not the commit time — see the
     // stat skip in `prepareWorkspaceWritePlan`.
     let readLowerBound = Int(Date().timeIntervalSince1970)
-    let records = documents.compactMap { documentWriteRecord(from: $0) }
+    var records: [DocumentWriteRecord] = []
+    var oversizedPaths: [String] = []
+    records.reserveCapacity(documents.count)
+    for document in documents {
+      switch documentWriteRecordResult(from: document) {
+      case .record(let record):
+        records.append(record)
+      case .oversized:
+        oversizedPaths.append(document.url.standardizedFileURL.path)
+      case .unreadable:
+        break
+      }
+    }
 
     try pool.write { db in
       try abandonIfClosedForTermination(latch)
       for fullPath in deletingPaths {
+        try deleteDocumentByFullPath(fullPath, in: db)
+      }
+      for fullPath in oversizedPaths {
         try deleteDocumentByFullPath(fullPath, in: db)
       }
 
@@ -2706,6 +3145,10 @@ final class IndexDatabase {
   /// `PreparedWorkspaceWritePlan.records` before remaining candidates defer body
   /// loading to per-record `autoreleasepool` reads during the write pass.
   private nonisolated static let maxInlineWritePlanBodyBytes = 4 * 1024 * 1024
+
+  /// Hard cap on individual file size ingested into `documents` / FTS5 so multi-gigabyte
+  /// `.txt` logs or generated dumps cannot bloat `index.db`.
+  private nonisolated static let maxIndexedDocumentBytes = 8 * 1024 * 1024
 
   private struct PreparedWorkspaceWritePlan: Sendable {
     var records: [DocumentWriteRecord]
@@ -2887,10 +3330,14 @@ final class IndexDatabase {
           return
         }
 
+        if let fileSize = values?.fileSize, fileSize > Self.maxIndexedDocumentBytes {
+          return
+        }
         guard let body = try? String(contentsOf: meta.url, encoding: .utf8) else { return }
         let modifiedAt =
           values?.contentModificationDate?.timeIntervalSince1970 ?? now
         let size = values?.fileSize ?? body.utf8.count
+        guard size <= Self.maxIndexedDocumentBytes else { return }
         let docTitle = title(fromMarkdown: body, fallback: meta.document.title)
         let keepInline = inlineBodyBytes + size <= Self.maxInlineWritePlanBodyBytes
         if keepInline {
@@ -2937,15 +3384,39 @@ final class IndexDatabase {
     )
   }
 
+  private enum DocumentWriteRecordResult {
+    case record(DocumentWriteRecord)
+    case oversized
+    case unreadable
+  }
+
   /// Resolves a `DocumentRef` (+ on-disk body) to a `DocumentWriteRecord`. Returns
   /// nil when the body cannot be read (never write a partial record). Use the
   /// `body:` overload when the caller already holds the live text (autosave).
   private nonisolated static func documentWriteRecord(from document: DocumentRef)
     -> DocumentWriteRecord?
   {
+    switch documentWriteRecordResult(from: document) {
+    case .record(let record):
+      return record
+    case .oversized, .unreadable:
+      return nil
+    }
+  }
+
+  /// Distinguishes an intentional size exclusion from a read failure so a delta
+  /// can drop the stale search row for a file that grew past the cap.
+  private nonisolated static func documentWriteRecordResult(from document: DocumentRef)
+    -> DocumentWriteRecordResult
+  {
     let url = document.url.standardizedFileURL
-    guard let body = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-    return documentWriteRecord(from: document, body: body)
+    let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+    if let fileSize = values?.fileSize, fileSize > Self.maxIndexedDocumentBytes {
+      return .oversized
+    }
+    guard let body = try? String(contentsOf: url, encoding: .utf8) else { return .unreadable }
+    guard body.utf8.count <= Self.maxIndexedDocumentBytes else { return .oversized }
+    return .record(documentWriteRecord(from: document, body: body))
   }
 
   private nonisolated static func documentWriteRecord(from document: DocumentRef, body: String)
@@ -3055,13 +3526,15 @@ final class IndexDatabase {
     throws
   {
     guard let body = record.inlineBody ?? record.resolvedBody() else { return }
+    let headings = SearchQueryEngine.extractMarkdownHeadings(from: body)
     try db.execute(
       sql: """
         INSERT INTO documents
-            (workspace_id, path, title, body, mtime, size, is_ad_hoc, indexed_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (workspace_id, path, title, headings, body, mtime, size, is_ad_hoc, indexed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(workspace_id, path) DO UPDATE SET
             title = excluded.title,
+            headings = excluded.headings,
             body = excluded.body,
             mtime = excluded.mtime,
             size = excluded.size,
@@ -3072,6 +3545,7 @@ final class IndexDatabase {
         record.workspaceID,
         record.path,
         record.title,
+        headings,
         body,
         record.mtime,
         record.size,
@@ -3127,13 +3601,15 @@ final class IndexDatabase {
         guard let body = record.resolvedBody() else { return false }
         let changed = try !existingDocumentMatches(record, withBody: body, in: db)
         guard changed else { return false }
+        let headings = SearchQueryEngine.extractMarkdownHeadings(from: body)
         try db.execute(
           sql: """
             INSERT INTO documents
-                (workspace_id, path, title, body, mtime, size, is_ad_hoc, indexed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (workspace_id, path, title, headings, body, mtime, size, is_ad_hoc, indexed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(workspace_id, path) DO UPDATE SET
                 title = excluded.title,
+                headings = excluded.headings,
                 body = excluded.body,
                 mtime = excluded.mtime,
                 size = excluded.size,
@@ -3144,6 +3620,7 @@ final class IndexDatabase {
             workspaceID,
             record.path,
             record.title,
+            headings,
             body,
             record.mtime,
             record.size,
@@ -3191,15 +3668,7 @@ final class IndexDatabase {
   }
 
   private nonisolated static func title(fromMarkdown body: String, fallback: String) -> String {
-    for line in body.split(whereSeparator: \.isNewline) {
-      let trimmed = line.trimmingCharacters(in: .whitespaces)
-      guard trimmed.hasPrefix("# ") else { continue }
-      let title = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
-      if !title.isEmpty {
-        return title
-      }
-    }
-    return fallback
+    SearchQueryEngine.extractTitle(fromMarkdown: body, fallback: fallback)
   }
 
   private nonisolated static func performSearch(
@@ -3208,6 +3677,7 @@ final class IndexDatabase {
     limit: Int,
     pool: DatabasePool
   ) throws -> [WorkspaceSearchResult] {
+    guard limit > 0 else { return [] }
     let documentsByPath = Dictionary(
       documents.map { ($0.url.standardizedFileURL.path, $0) },
       uniquingKeysWith: { first, _ in first }
@@ -3228,27 +3698,74 @@ final class IndexDatabase {
     let includeAdHoc = scope.includeAdHoc
     guard !rootScopes.isEmpty || includeAdHoc else { return [] }
 
+    let plan = SearchQueryEngine.makeQueryPlan(for: query)
     let records = try fetchRecords(
-      matching: query, rootScopes: Array(rootScopes), includeAdHoc: includeAdHoc,
-      limit: max(limit * 3, limit), pool: pool)
-    let results = records.compactMap { record -> WorkspaceSearchResult? in
-      guard let document = documentsByPath[record.path] else { return nil }
-      return makeResult(record: record, document: document, query: query)
+      plan: plan, rootScopes: Array(rootScopes), includeAdHoc: includeAdHoc,
+      limit: limit, pool: pool)
+
+    struct RankedCandidate {
+      let record: SearchDocumentRecord
+      let document: DocumentRef
+      let scored: SearchQueryEngine.ScoredMatch
+      let updatedAt: Date
     }
+
+    var ranked: [RankedCandidate] = []
+    ranked.reserveCapacity(records.count)
+    for record in records {
+      guard let document = documentsByPath[record.path] else { continue }
+      let input = SearchQueryEngine.CandidateInput(
+        title: record.title,
+        displayPath: record.displayPath,
+        headings: record.headings,
+        body: record.body,
+        bm25Score: record.bm25Score,
+        stage: record.stage
+      )
+      guard let scored = SearchQueryEngine.scoreCandidate(input, plan: plan) else { continue }
+      ranked.append(
+        RankedCandidate(
+          record: record,
+          document: document,
+          scored: scored,
+          updatedAt: Date(timeIntervalSince1970: record.updatedAt)
+        ))
+    }
+
     // Reopened/bookmarked roots can have more than one indexed workspace
     // identity. List identity is the live URL: keep its best-ranked hit once,
     // before applying the user-visible limit, without deleting index records.
+    // Snippets are computed lazily ONLY for the winning top `limit` rows.
+    ranked.sort { lhs, rhs in
+      if lhs.scored.score != rhs.scored.score { return lhs.scored.score > rhs.scored.score }
+      if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+      return lhs.record.displayPath.localizedStandardCompare(rhs.record.displayPath)
+        == .orderedAscending
+    }
+
     var seenDocumentIDs = Set<DocumentRef.ID>()
-    return Array(
-      results
-        .sorted { lhs, rhs in
-          if lhs.score != rhs.score { return lhs.score < rhs.score }
-          if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-          return lhs.displayPath.localizedStandardCompare(rhs.displayPath) == .orderedAscending
-        }
-        .filter { seenDocumentIDs.insert($0.id).inserted }
-        .prefix(limit)
-    )
+    var results: [WorkspaceSearchResult] = []
+    results.reserveCapacity(min(limit, ranked.count))
+    for item in ranked {
+      guard seenDocumentIDs.insert(item.document.id).inserted else { continue }
+      let snippet =
+        item.scored.bodyMatched
+        ? SearchQueryEngine.makeSnippet(in: item.record.body, plan: plan)
+        : nil
+      results.append(
+        WorkspaceSearchResult(
+          document: item.document,
+          displayPath: item.record.displayPath,
+          snippet: snippet,
+          matchKind: item.scored.matchKind,
+          score: item.scored.score,
+          updatedAt: item.updatedAt
+        ))
+      if results.count == limit {
+        break
+      }
+    }
+    return results
   }
 
   private nonisolated static func performBacklinkSearch(
@@ -3307,95 +3824,153 @@ final class IndexDatabase {
     )
   }
 
-  /// Fetches matching rows from the EXTERNAL-CONTENT `document_fts` joined back to
-  /// `documents` (+ `workspaces` for the full-path reconstruction), scoped in SQL
-  /// to workspaces whose `canonical_path` is one of `rootScopes`, plus the
-  /// reserved `__adhoc__` workspace when `includeAdHoc`. The reconstructed full
-  /// path (`canonical_path || '/' || path` for workspace docs, or `path` verbatim
-  /// for ad-hoc) is returned as `path` — the same search join key the prior
-  /// contentful table exposed. Body/title come from `documents`; `display_path`
-  /// is the relative path (workspace) or last path component (ad-hoc);
-  /// `updated_at <- documents.mtime`, `is_ad_hoc <- documents.is_ad_hoc`. Ordered
-  /// by bm25 relevance so the `LIMIT` keeps the most relevant hits (the caller
-  /// re-scores/re-sorts).
-  ///
-  /// Falls back to a LIKE scan over `documents` (same scope) when the FTS MATCH
-  /// query is empty or errors — mirrors the prior fallback path.
+  /// Column weights for `bm25(document_fts, title, path, headings, body)`.
+  private nonisolated static let ftsBM25WeightsSQL = "10.0, 4.0, 5.0, 1.0"
+
+  /// Two-stage FTS5 + BM25 candidate fetch over the canonical-folded `document_fts` index:
+  /// - Stage 1 (`.strictAnd`): exact folded prefix AND for 100% precision on symbols & keywords.
+  /// - Stage 2a (`.stemmedAnd`): stopword-stripped Polish/English stemmed AND when Stage 1 yields
+  ///   too few hits.
+  /// - Stage 2b (`.relaxedOr`): multi-concept OR ordered by weighted BM25 (gated downstream by
+  ///   `minimumShouldMatch`) for natural-language questions and partial-overlap queries.
+  /// - Stage 3 (`.substringFallback`): SQLite LIKE scan only when FTS yields zero rows (infix
+  ///   partial-filename lookup such as `"liczek"` inside `"pliczek.md"`).
   private nonisolated static func fetchRecords(
-    matching query: String,
+    plan: SearchQueryEngine.QueryPlan,
     rootScopes: [String],
     includeAdHoc: Bool,
     limit: Int,
     pool: DatabasePool
   ) throws -> [SearchDocumentRecord] {
-    // For workspace docs `display_path` is the workspace-relative `d.path` (==
-    // DocumentRef.displayPath); for ad-hoc rows (canonical_path '') the relative
-    // notion is the last path component (DocumentRef.displayPath for ad-hoc), so
-    // strip the directory prefix from the full path stored in `d.path`.
-    let selectClause = """
-      SELECT
-          CASE WHEN w.canonical_path = '' THEN d.path
-               ELSE w.canonical_path || '/' || d.path END AS path,
-          d.title AS title,
-          CASE WHEN w.canonical_path = ''
-               THEN replace(d.path, rtrim(d.path, replace(d.path, '/', '')), '')
-               ELSE d.path END AS display_path,
-          d.body AS body,
-          d.is_ad_hoc AS is_ad_hoc,
-          d.mtime AS updated_at
+    let baseSelectColumns = """
+      CASE WHEN w.canonical_path = '' THEN d.path
+           ELSE w.canonical_path || '/' || d.path END AS path,
+      d.title AS title,
+      CASE WHEN w.canonical_path = ''
+           THEN replace(d.path, rtrim(d.path, replace(d.path, '/', '')), '')
+           ELSE d.path END AS display_path,
+      d.headings AS headings,
+      d.body AS body,
+      d.is_ad_hoc AS is_ad_hoc,
+      d.mtime AS updated_at
       """
 
     let scope = scopePredicate(rootScopes: rootScopes, includeAdHoc: includeAdHoc)
     let scopePredicate = scope.predicate
     let scopeArgs = scope.arguments
 
-    let ftsQuery = makeFTSQuery(from: query)
-    if !ftsQuery.isEmpty {
-      var matchArgs: StatementArguments = [ftsQuery]
-      matchArgs += scopeArgs
-      matchArgs += [limit]
-      if let records = try? pool.read({ db in
-        try SearchDocumentRecord.fetchAll(
-          db,
-          sql: """
-            \(selectClause)
-            FROM document_fts
-            JOIN documents d ON d.id = document_fts.rowid
-            JOIN workspaces w ON w.workspace_id = d.workspace_id
-            WHERE document_fts MATCH ?
-              AND \(scopePredicate)
-            ORDER BY bm25(document_fts)
-            LIMIT ?
-            """,
-          arguments: matchArgs
-        )
-      }), !records.isEmpty {
-        // FTS hit set wins (ranked by bm25). When MATCH yields ZERO rows — e.g. an
-        // infix query like "liczek" against the token "pliczek", which FTS5's
-        // token-prefix matching can't satisfy — fall through to the substring LIKE
-        // scan below so partial-name search still finds the file.
-        return records
-      }
-    }
+    let strictFetchLimit = max(limit * 3, 30)
+    let relaxedFetchLimit = min(max(limit * 4, 24), 120)
+    let sufficientStrictHits = min(limit, 5)
 
-    let pattern = "%\(query.lowercased())%"
-    var likeArgs = scopeArgs
-    likeArgs += [pattern, pattern, pattern, limit]
     return try pool.read { db in
-      try SearchDocumentRecord.fetchAll(
+      func runFTSStage(
+        matchExpression: String,
+        stage: SearchQueryEngine.MatchStage,
+        fetchLimit: Int
+      ) -> [SearchDocumentRecord] {
+        guard !matchExpression.isEmpty else { return [] }
+        var matchArgs: StatementArguments = [matchExpression]
+        matchArgs += scopeArgs
+        matchArgs += [fetchLimit]
+        guard
+          let rows = try? Row.fetchAll(
+            db,
+            sql: """
+              SELECT
+                  \(baseSelectColumns),
+                  bm25(document_fts, \(ftsBM25WeightsSQL)) AS bm25_score
+              FROM document_fts
+              JOIN documents d ON d.id = document_fts.rowid
+              JOIN workspaces w ON w.workspace_id = d.workspace_id
+              WHERE document_fts MATCH ?
+                AND \(scopePredicate)
+              ORDER BY bm25_score
+              LIMIT ?
+              """,
+            arguments: matchArgs
+          )
+        else { return [] }
+        return rows.map { SearchDocumentRecord(row: $0, stage: stage) }
+      }
+
+      var combined: [SearchDocumentRecord] = []
+      var seenPaths = Set<String>()
+
+      func appendUnique(_ batch: [SearchDocumentRecord]) {
+        for record in batch where seenPaths.insert(record.path).inserted {
+          combined.append(record)
+        }
+      }
+
+      // Stage 1: Strict folded AND.
+      if !plan.strictFTSQuery.isEmpty {
+        appendUnique(
+          runFTSStage(
+            matchExpression: plan.strictFTSQuery,
+            stage: .strictAnd,
+            fetchLimit: strictFetchLimit
+          ))
+      }
+
+      // Stage 2a: Stemmed strict AND (stopwords removed, all content concepts still required).
+      if combined.count < sufficientStrictHits, let stemmedAnd = plan.stemmedAndFTSQuery {
+        appendUnique(
+          runFTSStage(
+            matchExpression: stemmedAnd,
+            stage: .stemmedAnd,
+            fetchLimit: strictFetchLimit
+          ))
+      }
+
+      // Stage 2b: Smart relaxed BM25 OR (only when strict & stemmed AND both yielded zero hits).
+      if combined.isEmpty, let relaxedOr = plan.relaxedOrFTSQuery {
+        appendUnique(
+          runFTSStage(
+            matchExpression: relaxedOr,
+            stage: .relaxedOr,
+            fetchLimit: relaxedFetchLimit
+          ))
+      }
+
+      if !combined.isEmpty {
+        return combined
+      }
+
+      // Stage 3: Infix substring fallback when FTS5 token-prefix matching yields zero rows.
+      let rawPattern = "%\(plan.rawQuery.lowercased())%"
+      let foldedPattern = "%\(SearchQueryEngine.fold(plan.rawQuery))%"
+      let foldTitleSQL = SearchQueryEngine.sqlStrokeFoldExpression("lower(d.title)")
+      let foldPathSQL = SearchQueryEngine.sqlStrokeFoldExpression("lower(d.path)")
+      let foldBodySQL = SearchQueryEngine.sqlStrokeFoldExpression("lower(d.body)")
+      var likeArgs = scopeArgs
+      likeArgs += [
+        rawPattern, rawPattern, rawPattern,
+        foldedPattern, foldedPattern, foldedPattern,
+        strictFetchLimit,
+      ]
+      let likeRows = try Row.fetchAll(
         db,
         sql: """
-          \(selectClause)
+          SELECT
+              \(baseSelectColumns),
+              0.0 AS bm25_score
           FROM documents d
           JOIN workspaces w ON w.workspace_id = d.workspace_id
           WHERE \(scopePredicate)
-            AND (lower(d.title) LIKE ?
+            AND (
+              lower(d.title) LIKE ?
               OR lower(d.path) LIKE ?
-              OR lower(d.body) LIKE ?)
+              OR lower(d.body) LIKE ?
+              OR \(foldTitleSQL) LIKE ?
+              OR \(foldPathSQL) LIKE ?
+              OR \(foldBodySQL) LIKE ?
+            )
           LIMIT ?
           """,
         arguments: likeArgs
       )
+      return likeRows.map { SearchDocumentRecord(row: $0, stage: .substringFallback) }
     }
   }
 
@@ -3515,112 +4090,6 @@ final class IndexDatabase {
       return String(text.prefix(177)) + "..."
     }
     return nil
-  }
-
-  private nonisolated static func makeResult(
-    record: SearchDocumentRecord,
-    document: DocumentRef,
-    query: String
-  ) -> WorkspaceSearchResult {
-    let normalizedQuery = normalize(query)
-    let title = normalize(record.title)
-    let path = normalize(record.displayPath)
-    let body = normalize(record.body)
-    let terms = searchTerms(in: query)
-
-    let titleContainsPhrase = !normalizedQuery.isEmpty && title.contains(normalizedQuery)
-    let pathContainsPhrase = !normalizedQuery.isEmpty && path.contains(normalizedQuery)
-    let bodyContainsPhrase = !normalizedQuery.isEmpty && body.contains(normalizedQuery)
-    let titleContainsTerms = containsAll(terms, in: title)
-    let pathContainsTerms = containsAll(terms, in: path)
-    let bodyContainsTerms = containsAll(terms, in: body)
-
-    let matchKind: WorkspaceSearchResult.MatchKind
-    let score: Int
-    if titleContainsPhrase {
-      matchKind = .title
-      score = 0
-    } else if pathContainsPhrase {
-      matchKind = .path
-      score = 1
-    } else if titleContainsTerms {
-      matchKind = .title
-      score = 2
-    } else if pathContainsTerms {
-      matchKind = .path
-      score = 3
-    } else if bodyContainsPhrase {
-      matchKind = .body
-      score = 4
-    } else if bodyContainsTerms {
-      matchKind = .body
-      score = 5
-    } else {
-      matchKind = .body
-      score = 6
-    }
-
-    return WorkspaceSearchResult(
-      document: document,
-      displayPath: record.displayPath,
-      snippet: (bodyContainsPhrase || bodyContainsTerms)
-        ? snippet(in: record.body, query: query, terms: terms) : nil,
-      matchKind: matchKind,
-      score: score,
-      updatedAt: Date(timeIntervalSince1970: record.updatedAt)
-    )
-  }
-
-  private nonisolated static func makeFTSQuery(from query: String) -> String {
-    searchTerms(in: query)
-      .map { "\($0)*" }
-      .joined(separator: " AND ")
-  }
-
-  private nonisolated static func searchTerms(in text: String) -> [String] {
-    text
-      .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-      .lowercased()
-      .split { !$0.isLetter && !$0.isNumber }
-      .map(String.init)
-      .filter { !$0.isEmpty }
-  }
-
-  private nonisolated static func normalize(_ text: String) -> String {
-    text
-      .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-      .lowercased()
-  }
-
-  private nonisolated static func containsAll(_ terms: [String], in text: String) -> Bool {
-    !terms.isEmpty && terms.allSatisfy { text.contains($0) }
-  }
-
-  private nonisolated static func snippet(
-    in body: String,
-    query: String,
-    terms: [String]
-  ) -> String? {
-    let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-    let matchRange =
-      body.range(of: query, options: options)
-      ?? terms.compactMap { body.range(of: $0, options: options) }.first
-
-    guard let matchRange else { return nil }
-
-    let start =
-      body.index(matchRange.lowerBound, offsetBy: -70, limitedBy: body.startIndex)
-      ?? body.startIndex
-    let end =
-      body.index(matchRange.upperBound, offsetBy: 90, limitedBy: body.endIndex) ?? body.endIndex
-    let collapsed = body[start..<end]
-      .replacingOccurrences(of: "\n", with: " ")
-      .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-
-    let prefix = start > body.startIndex ? "..." : ""
-    let suffix = end < body.endIndex ? "..." : ""
-    return "\(prefix)\(collapsed)\(suffix)"
   }
 
   private func report(_ error: Error, appState: AppState?, action: String) {
@@ -3747,21 +4216,27 @@ final class IndexDatabase {
 /// projection: `path` is the RECONSTRUCTED full standardized path (the search
 /// join key), `display_path`/`title`/`body` come from `documents`, `is_ad_hoc`
 /// from `documents.is_ad_hoc`, `updated_at` from `documents.mtime`.
-private struct SearchDocumentRecord: FetchableRecord, Sendable {
+private struct SearchDocumentRecord: Sendable {
   var path: String
   var title: String
   var displayPath: String
+  var headings: String
   var body: String
   var isAdHoc: Bool
   var updatedAt: TimeInterval
+  var bm25Score: Double
+  var stage: SearchQueryEngine.MatchStage
 
-  init(row: Row) throws {
+  init(row: Row, stage: SearchQueryEngine.MatchStage) {
     path = row["path"]
     title = row["title"]
     displayPath = row["display_path"]
+    headings = row["headings"] ?? ""
     body = row["body"]
     isAdHoc = (row["is_ad_hoc"] as Int) != 0
     updatedAt = row["updated_at"]
+    bm25Score = row["bm25_score"] ?? 0.0
+    self.stage = stage
   }
 }
 

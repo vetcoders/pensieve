@@ -72,11 +72,24 @@ struct ProviderSettingsView: View {
         SecureField(
           "API Key",
           text: $settings.apiKey,
-          prompt: Text("Optional with OAuth, Libraxis, or local providers")
+          prompt: Text(
+            settings.hasSavedKeychainAPIKey
+              ? "Saved in Keychain — leave blank to keep"
+              : "Optional with OAuth, Libraxis, or local providers")
         )
         .accessibilityIdentifier("pensieve.provider.apiKey")
         .onChange(of: settings.apiKey) {
           settings.providerDiscoveryInputDidChange()
+        }
+        if settings.hasSavedKeychainAPIKey && settings.apiKey.isEmpty {
+          Label(
+            "An API key is saved in Keychain. Leave blank to keep it, or enter a new key to replace it.",
+            systemImage: "checkmark.shield"
+          )
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+          .accessibilityIdentifier("pensieve.provider.savedKeyPresent")
         }
         Button("Forget Saved API Key", role: .destructive) {
           try? settings.forgetSavedAPIKey()
@@ -113,20 +126,10 @@ struct ProviderSettingsView: View {
             .font(.caption)
             .foregroundStyle(.green)
             .accessibilityIdentifier("pensieve.provider.saved")
-        } else if grokAccount.snapshot.isSignedIn || codexAccount.snapshot.isSignedIn
-          || settings.isOAuthAccountSignedIn
-        {
-          Label(
-            "OAuth account active for Ask and inline autocomplete (with Libraxis → OpenRouter fallback).",
-            systemImage: "checkmark.seal.fill"
-          )
-          .font(.caption)
-          .foregroundStyle(.green)
-          .accessibilityIdentifier("pensieve.provider.oauthActive")
-        } else if settings.usesInheritedEnvironmentAtLaunch {
-          Label("A provider is already set up by your environment.", systemImage: "terminal")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+        } else {
+          ProviderRouteStatusBanner(
+            summary: settings.activeRouteSummary(
+              grok: grokAccount.snapshot, codex: codexAccount.snapshot))
         }
 
         HStack {
@@ -149,6 +152,31 @@ struct ProviderSettingsView: View {
     }
     .frame(width: 560, height: 540, alignment: .topLeading)
     .accessibilityIdentifier("pensieve.provider.settings")
+  }
+}
+
+private struct ProviderRouteStatusBanner: View {
+  let summary: ProviderSettings.ActiveRouteSummary
+
+  var body: some View {
+    if !summary.statusText.isEmpty {
+      Label(summary.statusText, systemImage: summary.systemImage)
+        .font(.caption)
+        .foregroundStyle(statusColor)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityIdentifier(summary.accessibilityIdentifier)
+    }
+  }
+
+  private var statusColor: Color {
+    switch summary.kind {
+    case .oauthAccount:
+      return .green
+    case .apiKey(_, let isReady, _):
+      return isReady ? .green : .orange
+    case .inheritedEnvironment, .unconfigured:
+      return .secondary
+    }
   }
 }
 

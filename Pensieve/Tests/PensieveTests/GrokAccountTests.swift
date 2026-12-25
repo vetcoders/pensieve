@@ -28,10 +28,15 @@ final class GrokAccountTests: XCTestCase {
 
     let signedOutOnGrok = GrokAccountSnapshot(
       providers: [Self.grokRow(signedIn: false)], assistiveProviderID: "xai-responses")
+    XCTAssertFalse(
+      signedOutOnGrok.askUsesGrok,
+      "an unsigned Grok account must not trap Ask in a dead Grok: sign in state")
     XCTAssertEqual(
-      signedOutOnGrok.askProvider(apiKey: "sk-test"), .grok(accountAuthorized: false),
-      "an API key must not make Grok ready")
-    XCTAssertFalse(AskReadiness.isReady(signedOutOnGrok.askProvider(apiKey: "sk-test")))
+      signedOutOnGrok.askProvider(apiKey: "sk-test"), .apiKey("sk-test"),
+      "signing out releases Ask back to the API-key lane, matching Codex parity")
+    XCTAssertEqual(signedOutOnGrok.askProvider(apiKey: ""), .apiKey(""))
+    XCTAssertFalse(AskReadiness.isReady(signedOutOnGrok.askProvider(apiKey: "")))
+    XCTAssertTrue(AskReadiness.isReady(signedOutOnGrok.askProvider(apiKey: "sk-test")))
 
     let authorizedButOnOpenAI = GrokAccountSnapshot(
       providers: [Self.grokRow(signedIn: true)], assistiveProviderID: "openai-responses")
@@ -323,10 +328,13 @@ final class GrokAccountTests: XCTestCase {
     XCTAssertFalse(account.snapshot.isSignedIn)
     XCTAssertEqual(account.phase, .idle)
     XCTAssertNil(account.lastError)
+    XCTAssertFalse(account.snapshot.askUsesGrok)
     XCTAssertEqual(
-      account.snapshot.askProvider(apiKey: "sk-test"), .grok(accountAuthorized: false),
-      "signing out leaves Ask on Grok, visibly not ready — never silently on another key")
-    XCTAssertFalse(AskReadiness.isReady(account.snapshot.askProvider(apiKey: "sk-test")))
+      account.snapshot.askProvider(apiKey: "sk-test"), .apiKey("sk-test"),
+      "signing out of Grok releases Ask back to the API-key lane instead of trapping on Grok: sign in"
+    )
+    XCTAssertEqual(
+      AskReadiness.chipLabel(for: account.snapshot.askProvider(apiKey: "sk-test")), "Ready")
   }
 
   func testSignOutFailureIsReportedAndKeepsTheAccount() async {

@@ -436,29 +436,202 @@ final class ProviderSettingsTests: XCTestCase {
     XCTAssertTrue(settings.isOAuthAccountSignedIn)
     XCTAssertTrue(settings.isConfigured)
     XCTAssertEqual(settings.activeOAuthProviderDisplayName, "Codex (OpenAI account)")
+    XCTAssertEqual(settings.activeAskRouteLabel, "gpt-5.4 · Codex")
     XCTAssertEqual(settings.endpoint, "")
     XCTAssertEqual(settings.model, "")
     XCTAssertEqual(settings.apiKey, "")
   }
 
+  func testSavedKeychainKeySurvivesRestartForAskReadinessWithoutMirroringSecretIntoUI() throws {
+    let defaults = makeDefaults()
+    let keychain = InMemoryProviderAPIKeyStore()
+    let first = ProviderSettings(
+      defaults: defaults, keychain: keychain, environment: InMemoryProviderEnvironment())
+    first.endpoint = "https://api.libraxis.com/v1"
+    first.model = "assistant-medium"
+    first.apiKey = "lx-secret-key"
+    try first.save()
+
+    let restored = ProviderSettings(
+      defaults: defaults, keychain: keychain, environment: InMemoryProviderEnvironment())
+    XCTAssertEqual(restored.apiKey, "", "secret must never be reflected into the UI text field")
+    XCTAssertEqual(keychain.loadCount, 0, "startup must not eagerly decrypt the Keychain item")
+    XCTAssertTrue(restored.hasSavedKeychainAPIKey)
+    XCTAssertTrue(restored.hasEffectiveAPIKey)
+    XCTAssertEqual(restored.activeAskRouteLabel, "assistant-medium · api.libraxis.com")
+
+    let askConfig = restored.askProviderConfiguration
+    XCTAssertEqual(askConfig.apiKey, "")
+    XCTAssertTrue(askConfig.hasSavedAPIKey)
+    let context = try XCTUnwrap(AskEndpointContext(configuration: askConfig))
+    XCTAssertTrue(AskReadiness.isReady(.apiKey(restored.apiKey), context: context))
+    XCTAssertEqual(AskReadiness.chipLabel(for: .apiKey(restored.apiKey), context: context), "Ready")
+    XCTAssertEqual(restored.resolvedAPIKeyForAsk(), "lx-secret-key")
+
+    // Changing only the model with an empty SecureField preserves the saved Keychain key.
+    restored.model = "assistant-smart"
+    try restored.save()
+    XCTAssertTrue(restored.hasSavedKeychainAPIKey)
+    XCTAssertEqual(restored.activeAskRouteLabel, "assistant-smart · api.libraxis.com")
+    XCTAssertEqual(restored.resolvedAPIKeyForAsk(), "lx-secret-key")
+
+    try restored.forgetSavedAPIKey()
+    XCTAssertFalse(restored.hasSavedKeychainAPIKey)
+    XCTAssertFalse(restored.hasEffectiveAPIKey)
+    XCTAssertNil(restored.resolvedAPIKeyForAsk())
+  }
+
+  func testSavedKeychainKeyIsNotPairedWithInheritedDeveloperEnvironmentAtLaunch() throws {
+    let defaults = makeDefaults()
+    let keychain = InMemoryProviderAPIKeyStore()
+    let seed = ProviderSettings(
+      defaults: defaults, keychain: keychain, environment: InMemoryProviderEnvironment())
+    seed.endpoint = "https://api.libraxis.com/v1/responses"
+    seed.model = "assistant-medium"
+    seed.apiKey = "cloud-secret"
+    try seed.save()
+
+    let inherited = InMemoryProviderEnvironment(values: [
+      "LLM_ENDPOINT": "https://developer.example/v1/responses",
+      "LLM_MODEL": "dev-model",
+    ])
+    let restored = ProviderSettings(defaults: defaults, keychain: keychain, environment: inherited)
+    XCTAssertTrue(restored.usesInheritedEnvironmentAtLaunch)
+    XCTAssertFalse(restored.hasEffectiveAPIKey)
+    XCTAssertNil(restored.resolvedAPIKeyForAsk())
+    XCTAssertEqual(restored.activeAskRouteLabel, "dev-model · developer.example")
+  }
+
+  func testSavedKeychainKeyIsBoundToTheCommittedProviderOrigin() throws {
+    let defaults = makeDefaults()
+    let keychain = InMemoryProviderAPIKeyStore()
+    let first = ProviderSettings(
+      defaults: defaults, keychain: keychain, environment: InMemoryProviderEnvironment())
+    first.endpoint = "https://api.libraxis.com/v1/responses"
+    first.model = "assistant-medium"
+    first.apiKey = "lx-secret-key"
+    try first.save()
+
+    let restored = ProviderSettings(
+      defaults: defaults, keychain: keychain, environment: InMemoryProviderEnvironment())
+    XCTAssertTrue(restored.hasEffectiveAPIKey)
+    XCTAssertEqual(restored.resolvedAPIKeyForAsk(), "lx-secret-key")
+
+    restored.model = "assistant-smart"
+    XCTAssertTrue(
+      restored.hasEffectiveAPIKey, "a model-only edit on the committed origin keeps the saved key")
+    XCTAssertEqual(restored.resolvedAPIKeyForAsk(), "lx-secret-key")
+
+    restored.endpoint = "https://attacker.example/v1/responses"
+    XCTAssertFalse(
+      restored.hasEffectiveAPIKey,
+      "an unsaved origin change must not authorize reuse of the saved key")
+    XCTAssertNil(restored.resolvedAPIKeyForAsk())
+    XCTAssertFalse(restored.askProviderConfiguration.hasSavedAPIKey)
+
+    restored.providerShape = .anthropicMessages
+    restored.endpoint = "https://api.libraxis.com/v1/messages"
+    XCTAssertFalse(
+      restored.hasEffectiveAPIKey,
+      "switching wire shape without saving must not reuse the Responses-bound key")
+    XCTAssertNil(restored.resolvedAPIKeyForAsk())
+  }
+
+  func testUnsavedDraftKeyIsNotPairedWithAnInheritedLaunchEndpoint() throws {
+    let defaults = makeDefaults()
+    let keychain = InMemoryProviderAPIKeyStore()
+    let inherited = InMemoryProviderEnvironment(values: [
+      "LLM_ENDPOINT": "https://developer.example/v1/responses",
+      "LLM_MODEL": "dev-model",
+      "LLM_API_KEY": "inherited-env-key",
+    ])
+    let settings = ProviderSettings(defaults: defaults, keychain: keychain, environment: inherited)
+    XCTAssertTrue(settings.usesInheritedEnvironmentAtLaunch)
+
+    settings.endpoint = "https://draft.example/v1/responses"
+    settings.model = "draft-model"
+    settings.apiKey = "draft-secret"
+
+    XCTAssertEqual(
+      settings.askProviderConfiguration.endpoint, "https://developer.example/v1/responses")
+    XCTAssertEqual(settings.askProviderConfiguration.apiKey, "")
+    XCTAssertEqual(settings.resolvedAPIKeyForAsk(), "inherited-env-key")
+    XCTAssertTrue(settings.hasEffectiveAPIKey)
+  }
+
+  func testActiveRouteSummaryIsHonestWhenAPIKeyLanePinnedAndFallbackChainOff() throws {
+    let defaults = makeDefaults()
+    GrokAccount.pinAPIKey(defaults)
+    let keychain = InMemoryProviderAPIKeyStore()
+    let env = InMemoryProviderEnvironment(values: [
+      "LLM_OPENAI_ACCOUNT_TOKENS": #"{"provider":"openai-responses","access_token":"codex-tok"}"#
+    ])
+    let settings = ProviderSettings(
+      defaults: defaults, keychain: keychain, environment: env, defaultFallbackChainEnabled: false)
+    settings.endpoint = "https://api.libraxis.com/v1/responses"
+    settings.model = "assistant-medium"
+    settings.apiKey = "lx-key"
+    try settings.save()
+
+    let summary = settings.activeRouteSummary(
+      grok: .unknown,
+      codex: CodexAccountSnapshot(isSignedIn: true, askUsesCodex: false))
+    XCTAssertEqual(
+      summary.kind,
+      .apiKey(
+        routeLabel: "assistant-medium · api.libraxis.com", isReady: true, isLocalEndpoint: false))
+    XCTAssertFalse(summary.statusText.contains("OAuth account active"))
+    XCTAssertFalse(summary.statusText.contains("OpenRouter"))
+    XCTAssertEqual(summary.askRouteLabel, "assistant-medium · api.libraxis.com")
+
+    // When OAuth IS active with fallback disabled, it must not claim a Libraxis->OpenRouter fallback.
+    GrokAccount.pinAccount(CodexAccount.providerID, defaults: defaults)
+    let oauthSummary = settings.activeRouteSummary(
+      grok: .unknown,
+      codex: CodexAccountSnapshot(isSignedIn: true, askUsesCodex: true))
+    XCTAssertEqual(
+      oauthSummary.kind,
+      .oauthAccount(providerName: "Codex (OpenAI account)", hasFallbackChain: false))
+    XCTAssertFalse(oauthSummary.statusText.contains("OpenRouter"))
+    XCTAssertFalse(oauthSummary.statusText.contains("fallback"))
+    XCTAssertEqual(oauthSummary.askRouteLabel, "gpt-5.4 · Codex")
+  }
+
+  func testNonShapeAssistiveProviderEnvDoesNotBlockProviderShapeDetection() {
+    let env = InMemoryProviderEnvironment(values: [
+      "LLM_ASSISTIVE_PROVIDER": "xai-responses",
+      "LLM_PROVIDER": "anthropic-messages",
+    ])
+    XCTAssertEqual(
+      ProviderSettings.providerShape(in: env, endpoint: "https://custom.example/v1"),
+      .anthropicMessages)
+
+    let inferredEnv = InMemoryProviderEnvironment(values: [
+      "LLM_ASSISTIVE_PROVIDER": "xai-responses"
+    ])
+    XCTAssertEqual(
+      ProviderSettings.providerShape(in: inferredEnv, endpoint: "https://api.anthropic.com/v1"),
+      .anthropicMessages)
+  }
+
   private func responsesEndpointCases() -> [(input: String, expected: String)] {
-    let expected = "https://api.libraxis.cloud/v1/responses"
+    let expected = "https://api.libraxis.com/v1/responses"
     return [
-      ("https://api.libraxis.cloud", expected),
-      ("https://api.libraxis.cloud/", expected),
-      ("  https://api.libraxis.cloud  ", expected),
-      ("https://api.libraxis.cloud/v1", expected),
-      ("https://api.libraxis.cloud/v1/", expected),
-      (" https://api.libraxis.cloud/v1/\n", expected),
-      ("https://api.libraxis.cloud/v1/responses", expected),
-      ("https://api.libraxis.cloud/v1/responses/", expected),
-      (" https://api.libraxis.cloud/v1/responses/ ", expected),
-      ("https://api.libraxis.cloud/v1/chat/completions", expected),
-      ("https://api.libraxis.cloud/v1/chat/completions/", expected),
-      ("\thttps://api.libraxis.cloud/v1/chat/completions/\n", expected),
-      ("https://api.libraxis.cloud/v1/completions", expected),
-      ("https://api.libraxis.cloud/v1/completions/", expected),
-      (" https://api.libraxis.cloud/v1/completions/ ", expected),
+      ("https://api.libraxis.com", expected),
+      ("https://api.libraxis.com/", expected),
+      ("  https://api.libraxis.com  ", expected),
+      ("https://api.libraxis.com/v1", expected),
+      ("https://api.libraxis.com/v1/", expected),
+      (" https://api.libraxis.com/v1/\n", expected),
+      ("https://api.libraxis.com/v1/responses", expected),
+      ("https://api.libraxis.com/v1/responses/", expected),
+      (" https://api.libraxis.com/v1/responses/ ", expected),
+      ("https://api.libraxis.com/v1/chat/completions", expected),
+      ("https://api.libraxis.com/v1/chat/completions/", expected),
+      ("\thttps://api.libraxis.com/v1/chat/completions/\n", expected),
+      ("https://api.libraxis.com/v1/completions", expected),
+      ("https://api.libraxis.com/v1/completions/", expected),
+      (" https://api.libraxis.com/v1/completions/ ", expected),
     ]
   }
 
