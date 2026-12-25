@@ -663,6 +663,17 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
       name: .NSUndoManagerWillUndoChange,
       object: nil
     )
+    // Same identity-filtered listening for the model sync around an undo/redo —
+    // see `editorDidUndoOrRedo`.
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(editorWillRedo(_:)), name: .NSUndoManagerWillRedoChange,
+      object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(editorDidUndoOrRedo(_:)), name: .NSUndoManagerDidUndoChange,
+      object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(editorDidUndoOrRedo(_:)), name: .NSUndoManagerDidRedoChange,
+      object: nil)
     textView.onFormatRequest = { [weak self] format in
       _ = self?.applyMarkdownFormat(format)
     }
@@ -711,6 +722,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
       // string identity, and a memo that outlived the buffer it describes would
       // claim the model is in sync with characters that are no longer there.
       self?.syncedTextObject = nil
+      if self?.undoOrRedoInFlight == true { self?.undoOrRedoEditedBuffer = true }
       self?.findMatchesNeedRefresh = true
       self?.cancelRegexSearch()
     }
@@ -1050,12 +1062,54 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   ///
   /// This is the ONLY undo invalidation. An undo posts no
   /// `NSText.didChangeNotification` — measured windowless and window-hosted,
-  /// synchronously and after a run-loop turn — so `textDidChange` never runs
-  /// with `isUndoing` set, and the check that used to sit there was dead.
+  /// synchronously and after a run-loop turn — so the `isUndoing` check that used
+  /// to sit in `textDidChange` was dead. The model sync after an undo now goes
+  /// through `editorDidUndoOrRedo` → `textDidChange`, which does not touch the
+  /// continuation, so one undo is still exactly one invalidation.
   @objc private func editorWillUndo(_ notification: Notification) {
     guard notification.object as? UndoManager === textView.undoManager else { return }
+    beginUndoOrRedo()
     autocompleteController.invalidateContinuation()
   }
+  /// An undo or redo on this editor's manager is running; set from the Will…
+  /// notifications, cleared by `editorDidUndoOrRedo`.
+  private var undoOrRedoInFlight = false
+  /// The running undo/redo rewrote this editor's characters.
+  private var undoOrRedoEditedBuffer = false
+
+  private func beginUndoOrRedo() {
+    undoOrRedoInFlight = true
+    undoOrRedoEditedBuffer = false
+  }
+
+  @objc private func editorWillRedo(_ notification: Notification) {
+    guard notification.object as? UndoManager === textView.undoManager else { return }
+    beginUndoOrRedo()
+  }
+
+  /// Hands the buffer to the model after an undo or redo that changed it.
+  ///
+  /// AppKit registers typing undo against the TEXT STORAGE, not the text view
+  /// (see `MarkdownTextView`), so ⌘Z / ⇧⌘Z rewrite the storage and post no
+  /// `NSText.didChangeNotification`. `textDidChange` is the only road from the
+  /// buffer to `DocumentSession.text`, so without this the model kept the text
+  /// the user had just taken back: a save, an autosave or a close wrote it,
+  /// and the next `update` pass pushed it back into the editor.
+  ///
+  /// `didChangeText()` runs the ordinary edit path once per undo/redo. Only an
+  /// undo that edited THIS buffer qualifies: the window's manager also carries
+  /// other fields' entries, and those must not dirty the document. Should AppKit
+  /// ever post the notification itself, `textDidChange` clears the flag first
+  /// and this stays a no-op.
+  @objc private func editorDidUndoOrRedo(_ notification: Notification) {
+    guard notification.object as? UndoManager === textView.undoManager else { return }
+    let edited = undoOrRedoInFlight && undoOrRedoEditedBuffer
+    undoOrRedoInFlight = false
+    undoOrRedoEditedBuffer = false
+    guard edited else { return }
+    textView.didChangeText()
+  }
+
 
   func scheduleScrollSyncSample() {
     guard scrollSyncEnabled, scrollSyncCoordinator?.isEnabled == true else { return }
@@ -1090,6 +1144,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     guard !isApplyingExternalText else { return }
     guard let changedTextView = notification.object as? NSTextView, changedTextView === textView
     else { return }
+    undoOrRedoEditedBuffer = false
     let latestText = textStorage.string
     // The snapshot about to be handed to the model IS the buffer, so record it as
     // the synced value. The model stores it verbatim, which is what lets the next

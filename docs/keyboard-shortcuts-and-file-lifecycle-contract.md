@@ -285,6 +285,15 @@ in another window/launcher is a safe no-op — it must never target
 a closed editor (lesson from the 03.08 crash, PR #29: the undo stack must
 be cleared of ALL targets of a dying editor during teardown).
 
+An undo or redo that changes the buffer reaches the document model exactly
+like a keystroke: the next save, autosave or close writes the undone/redone
+text, and a re-render never pushes the taken-back text into the editor again.
+AppKit runs typing undo against the text storage and posts no text-did-change
+notification for it, so the editor syncs the model itself when the undo
+manager reports the undo/redo finished (`UndoModelSyncTests`). The document
+stays dirty after an undo that returns to the on-disk text; there is no
+saved-state change count.
+
 ### `Shift+Cmd+W` — Close Window
 
 Closes the whole window with all its tabs — the equivalent of the red button.
