@@ -261,7 +261,7 @@ final class MarkdownTextStorage: NSTextContentStorage {
 
     /// Moves every fence at or after `editLocation` by `delta`. Returns how many
     /// stored entries had to be rewritten to do it.
-    mutating func shift(from editLocation: Int, by delta: Int, textLength: Int) -> Int {
+    mutating func shift(from editLocation: Int, by delta: Int) -> Int {
       guard delta != 0, !stored.isEmpty else { return 0 }
       let first = lowerBound(of: editLocation)
       guard first < stored.count else { return 0 }
@@ -270,9 +270,13 @@ final class MarkdownTextStorage: NSTextContentStorage {
         shiftDelta += delta
         return 0
       }
+      // Fold the pending shift in WITHOUT clamping. Those offsets are still in
+      // the text as it was before THIS edit, so clamping them to the length after
+      // it (a long deletion in front of them) would pin them to the wrong place
+      // before this edit's own shift is applied. Clamping happens on read.
       let rewritten = stored.count - shiftedFrom
       for index in shiftedFrom..<stored.count {
-        stored[index] = range(at: index, textLength: textLength)
+        stored[index].location += shiftDelta
       }
       shiftedFrom = first
       shiftDelta = delta
@@ -821,8 +825,7 @@ final class MarkdownTextStorage: NSTextContentStorage {
   /// document) per character.
   private func rebaseFenceLineRangesCache(editedRange: NSRange, delta: Int) {
     guard delta != 0, var cached = fenceLineRangesCache else { return }
-    rebasedFenceEntryCount += cached.shift(
-      from: editedRange.location, by: delta, textLength: textStorage?.length ?? 0)
+    rebasedFenceEntryCount += cached.shift(from: editedRange.location, by: delta)
     fenceLineRangesCache = cached
   }
 
