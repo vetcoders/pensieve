@@ -53,21 +53,31 @@ final class AutocompleteControllerTests: XCTestCase {
   }
 
   func testNewKeystrokeSuppressesPriorCompletion() async {
+    // Ordered by gates and conditions, not durations: the stale request is held
+    // inside the provider until the fresh one has published, then released, so
+    // "stale answers last" is guaranteed instead of hoped for under load.
+    let staleStarted = expectation(description: "stale completion started")
+    let staleGate = AsyncGate()
+    let staleReturned = AttemptCounter()
     let engine = StubAutocompleteBackend(completionHandler: { prefix, _ in
       if prefix == "alpha" {
-        await nonCancellableSleep(nanoseconds: 150_000_000)
+        staleStarted.fulfill()
+        await staleGate.wait()
+        staleReturned.increment()
         return " stale"
       }
-      await nonCancellableSleep(nanoseconds: 10_000_000)
       return " fresh"
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 10_000_000)
 
     controller.textDidChange(prefix: "alpha")
-    try? await Task.sleep(nanoseconds: 30_000_000)
+    await fulfillment(of: [staleStarted], timeout: 10)
     controller.textDidChange(prefix: "alpha b")
+    await waitUntil { controller.suggestion == " fresh" }
 
-    try? await Task.sleep(nanoseconds: 260_000_000)
+    await staleGate.open()
+    await waitUntil { staleReturned.value == 1 }
+    await drainMainQueue()
 
     XCTAssertEqual(controller.suggestion, " fresh")
     XCTAssertNotEqual(controller.suggestion, " stale")
