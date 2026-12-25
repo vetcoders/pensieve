@@ -496,6 +496,11 @@ final class FolderManager {
     if appState.selectedDocumentID?.path == sourcePath {
       appState.selectedDocumentID = targetURL
       appState.documentSession.document = appState.makeDocumentRef(for: targetURL)
+      // A move within a volume keeps the file; across volumes it is a copy
+      // with a new file number. Either way the file at the target is this
+      // buffer's original now.
+      appState.documentSession.refreshOriginalIdentity(
+        OriginalFileIdentity.current(at: targetURL))
     }
   }
 
@@ -3535,6 +3540,9 @@ final class DocumentStore {
   /// create one. Separate from `writeDocument` because Save As and an explicit
   /// ⌘S must still be able to create their target.
   private let replaceExistingDocument: (String, URL) throws -> Void
+  /// Save to Original's writer: `replaceExistingDocument` plus, on the shipped
+  /// path, a check that the file it displaced is the expected original.
+  private let replaceOriginalDocument: (String, URL, RecoverySourceFileID?) throws -> Void
   private let indexDocument: @MainActor (DocumentRef, String, AppState?) -> Void
   private let dirtySessionPrompt: @MainActor (DocumentSession) -> SaveChangesResponse
   private let savePanelURLProvider: @MainActor (AppState) -> URL?
@@ -3575,6 +3583,15 @@ final class DocumentStore {
       ?? { text, url in
         try Self.replaceExistingItem(text, at: url)
       }
+    // An injected writer keeps intercepting this write too, exactly like
+    // `replaceExistingDocument`; only the shipped path verifies the swap.
+    if let injected = replaceExistingDocument ?? writeDocument {
+      self.replaceOriginalDocument = { text, url, _ in try injected(text, url) }
+    } else {
+      self.replaceOriginalDocument = { text, url, expected in
+        try Self.replaceExistingItem(text, at: url, expectedIdentity: expected)
+      }
+    }
     self.indexDocument =
       indexDocument
       ?? { ref, body, appState in
@@ -3676,7 +3693,7 @@ final class DocumentStore {
       text: draft.text,
       recoveryID: draft.id,
       sourceURL: draft.sourceURL,
-      sourceFileID: draft.sourceFileID
+      sourceIdentity: draft.sourceIdentity
     )
     recoveryStore.markDraftOpen(id: draft.id)
     appState.lastError = nil
@@ -3840,16 +3857,32 @@ final class DocumentStore {
   /// `loadClean` did before the size gate existed.
   private func loadSynchronously(ref: DocumentRef, into appState: AppState) {
     do {
+      // Identity BEFORE the bytes: if the path changes hands in between, the
+      // buffer holds the newcomer's text under the old identity, and a later
+      // Save to Original refuses rather than overwrites.
+      let identity = originalIdentityForLoad(of: ref, into: appState)
       let text = try String(contentsOf: ref.url, encoding: .utf8)
       releaseRecoveryClaimBeforeReplacingSession(appState: appState)
       appState.selectedDocumentID = ref.id
-      appState.documentSession.load(document: ref, text: text)
+      appState.documentSession.load(document: ref, text: text, identity: identity)
       appState.lastError = nil
     } catch {
       appState.lastError =
         "Could not load \(ref.url.lastPathComponent): \(error.localizedDescription)"
       appState.selectedDocumentID = appState.documentSession.id
     }
+  }
+
+  /// The original's identity for a buffer about to be (re)loaded from `ref`. A
+  /// reload of the SAME document keeps a known identity when the read of a new
+  /// one fails, so knowledge is never lost to a transient error.
+  private func originalIdentityForLoad(
+    of ref: DocumentRef, into appState: AppState
+  ) -> OriginalFileIdentity {
+    let current = OriginalFileIdentity.current(at: ref.url)
+    guard appState.documentSession.url?.standardizedFileURL == ref.url.standardizedFileURL
+    else { return current }
+    return appState.documentSession.originalIdentity.refreshed(with: current)
   }
 
   /// Stage one of a large open, in THIS run-loop turn: the window claims the
@@ -3863,6 +3896,8 @@ final class DocumentStore {
   /// `AppController.noteRecentDocumentIfOpened` reads to decide whether the open
   /// actually landed). The ONLY thing that arrives late is the text.
   private func loadInBackground(ref: DocumentRef, claim: UInt64, into appState: AppState) {
+    // Read before stage one replaces the session; see `loadSynchronously`.
+    let identity = originalIdentityForLoad(of: ref, into: appState)
     releaseRecoveryClaimBeforeReplacingSession(appState: appState)
     appState.selectedDocumentID = ref.id
     appState.documentSession.beginLoading(document: ref)
@@ -3886,7 +3921,7 @@ final class DocumentStore {
 
       switch result {
       case .success(let text):
-        appState.documentSession.load(document: ref, text: text)
+        appState.documentSession.load(document: ref, text: text, identity: identity)
         appState.lastError = nil
       case .failure(let failure):
         // Unlike the synchronous path, there is no previous session left to fall
@@ -4114,7 +4149,8 @@ final class DocumentStore {
   /// `mayCreateTarget: false` is the update-only form used by Save to Original:
   /// it neither creates folders nor publishes a file where none exists.
   private func attemptSaveToURL(
-    appState: AppState, url: URL, mayCreateTarget: Bool = true
+    appState: AppState, url: URL, mayCreateTarget: Bool = true,
+    expectedOriginal: RecoverySourceFileID? = nil
   ) -> FileDestinationSaveAttempt {
     self.appState = appState
     cancelOwnDebouncesOnSessionChange(appState: appState)
@@ -4123,6 +4159,8 @@ final class DocumentStore {
     let targetURL = WorkspaceScanner.normalizedMarkdownFileURL(for: url)
     let previousID = appState.documentSession.id
     let recoveryID = appState.documentSession.recoveryID
+    let previousOriginalURL =
+      appState.documentSession.url ?? appState.documentSession.recoverySourceURL
 
     do {
       if mayCreateTarget {
@@ -4130,9 +4168,19 @@ final class DocumentStore {
           at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try writeDocument(appState.documentSession.text, targetURL)
       } else {
-        try replaceExistingDocument(appState.documentSession.text, targetURL)
+        try replaceOriginalDocument(appState.documentSession.text, targetURL, expectedOriginal)
       }
       selfWriteObserver(targetURL)
+      // Our own write is now the original. Same file as before (Save to
+      // Original, Save As over itself): refresh, never erasing a known value.
+      // A different file (Save As elsewhere): the old identity describes
+      // nothing any more.
+      let written = OriginalFileIdentity.current(at: targetURL)
+      if previousOriginalURL?.standardizedFileURL == targetURL.standardizedFileURL {
+        appState.documentSession.refreshOriginalIdentity(written)
+      } else {
+        appState.documentSession.replaceOriginalIdentity(written)
+      }
       let ref = documentRef(for: targetURL, appState: appState)
       let bookmarkFailure = registerSavedDocument(
         ref, previousID: previousID, appState: appState)
@@ -4460,24 +4508,15 @@ final class DocumentStore {
       return false
     }
 
-    // Which file the original is. A file-backed buffer still belongs to the
-    // file at its URL, so that file's identity is read now. An ADOPTED recovery
-    // buffer carries the identity recorded when it was made, and keeps it: by
-    // now another file may sit at that path, and re-reading here would launder
-    // the stranger into "the original" on the first autosave tick.
-    let sourceFileID: RecoverySourceFileID? =
-      if let url = appState.documentSession.url {
-        RecoverySourceFileID.current(at: url)
-      } else {
-        appState.documentSession.recoverySourceFileID
-      }
     do {
       let draft = try recoveryStore.saveDraft(
         id: appState.documentSession.recoveryID,
         title: appState.documentSession.displayTitle,
         text: appState.documentSession.text,
         sourceURL: appState.documentSession.url ?? appState.documentSession.recoverySourceURL,
-        sourceFileID: sourceFileID
+        // The identity bound to the buffer — never re-read from the path here,
+        // where another file may already have taken the original's name.
+        sourceIdentity: appState.documentSession.originalIdentity
       )
       appState.documentSession.recoveryID = draft.id
       if clearsErrorsOnSuccess {
@@ -4587,26 +4626,35 @@ final class DocumentStore {
     // The check is the readable fast path; the non-creating writer
     // (`replaceExistingItem`) keeps the promise if the file goes in between.
     //
-    // When the record carries the original's identity, the file now at the
-    // path must BE that file. A different one there (the original moved and
+    // When the buffer knows its original's identity, the file now at the path
+    // must BE that file. A different one there (the original moved and
     // something else took its name, or another writer replaced it) would be
-    // overwritten with no way back, so it is refused the same way. A record
-    // from before the identity existed has only the existence check.
+    // overwritten with no way back, so it is refused the same way — before the
+    // write, and again by the writer right after its swap. An identity that was
+    // recorded but cannot be read back refuses too. A record from before the
+    // identity existed has only the existence check.
     let originalFailure: String
     let attempt: FileDestinationSaveAttempt
+    let notTheOriginal =
+      "Could not save to \(sourceURL.lastPathComponent): the file at that location is no"
+      + " longer the original this copy was made from, so it was not overwritten."
+      + " Use Save As… to choose where to keep this text."
     if !FileManager.default.fileExists(atPath: sourceURL.path) {
       attempt = .failed(
         "Could not save to \(sourceURL.lastPathComponent): the original is no longer on disk"
           + " at its old location. Use Save As… to choose where to keep this text.")
-    } else if let recorded = appState.documentSession.recoverySourceFileID,
-      RecoverySourceFileID.current(at: sourceURL) != recorded
-    {
-      attempt = .failed(
-        "Could not save to \(sourceURL.lastPathComponent): the file at that location is no"
-          + " longer the original this copy was made from, so it was not overwritten."
-          + " Use Save As… to choose where to keep this text.")
     } else {
-      attempt = attemptSaveToURL(appState: appState, url: sourceURL, mayCreateTarget: false)
+      switch appState.documentSession.originalIdentity {
+      case .unreadable:
+        attempt = .failed(notTheOriginal)
+      case .known(let recorded) where RecoverySourceFileID.current(at: sourceURL) != recorded:
+        attempt = .failed(notTheOriginal)
+      case .known(let recorded):
+        attempt = attemptSaveToURL(
+          appState: appState, url: sourceURL, mayCreateTarget: false, expectedOriginal: recorded)
+      case .unrecorded:
+        attempt = attemptSaveToURL(appState: appState, url: sourceURL, mayCreateTarget: false)
+      }
     }
     switch attempt {
     case .saved:
@@ -5048,6 +5096,9 @@ final class DocumentStore {
         try replaceExistingDocument(appState.documentSession.text, url)
       }
       selfWriteObserver(url)
+      // An atomic write publishes a NEW file at the path; it is still this
+      // buffer's original, so its identity follows.
+      appState.documentSession.refreshOriginalIdentity(OriginalFileIdentity.current(at: url))
       let bookmarkFailure = registerSavedDocument(
         ref, previousID: appState.documentSession.id, appState: appState)
       appState.documentSession.document = ref
@@ -5122,11 +5173,24 @@ final class DocumentStore {
     /// writing would CREATE it. Raised by the write itself, not by a check
     /// before it.
     case targetNoLongerExists(URL)
+    /// The file the swap displaced was not the expected original: something
+    /// else took its path between the check and the write. The swap was undone
+    /// and the other file is back where it was.
+    case targetIsADifferentFile(URL)
+    /// As above, but undoing the swap failed too. The other file's bytes are
+    /// kept, untouched, at `kept`; nothing deletes them.
+    case targetIsADifferentFileKeptAside(URL, kept: URL)
 
     var errorDescription: String? {
       switch self {
       case .targetNoLongerExists:
         return "it is no longer on disk"
+      case .targetIsADifferentFile:
+        return "the file at that location is no longer the original, so it was not overwritten"
+      case .targetIsADifferentFileKeptAside(_, let kept):
+        return
+          "the file at that location was not the original and could not be put back; its"
+          + " contents are kept at \(kept.path)"
       }
     }
   }
@@ -5143,10 +5207,13 @@ final class DocumentStore {
   /// requires BOTH to exist, so a vanished target fails with `ENOENT` and
   /// nothing is created. The bytes land whole or not at all, exactly as the
   /// atomic write they replace.
-  nonisolated static func replaceExistingItem(_ text: String, at url: URL) throws {
+  nonisolated static func replaceExistingItem(
+    _ text: String, at url: URL, expectedIdentity: RecoverySourceFileID? = nil
+  ) throws {
     try replaceExistingItem(
       text,
       at: url,
+      expectedIdentity: expectedIdentity,
       metadataCopier: { sourceURL, destinationURL in
         try copyMetadataForReplacement(from: sourceURL, to: destinationURL)
       })
@@ -5154,9 +5221,16 @@ final class DocumentStore {
 
   /// The injectable metadata copier lets tests reproduce volume-specific
   /// `copyfile` failures without requiring an SMB or exFAT mount.
+  ///
+  /// `expectedIdentity` (Save to Original only) closes the gap between the
+  /// caller's identity check and the swap: after the swap the temporary path
+  /// holds whatever was displaced, and if that is not the expected original
+  /// the swap is undone. If undoing it fails, the displaced bytes stay where
+  /// they are and are never deleted.
   nonisolated static func replaceExistingItem(
     _ text: String,
     at url: URL,
+    expectedIdentity: RecoverySourceFileID? = nil,
     metadataCopier: (URL, URL) throws -> Void
   ) throws {
     let temporaryURL = url.deletingLastPathComponent()
@@ -5164,6 +5238,7 @@ final class DocumentStore {
     // A directory that has gone with the file fails here, which is the same
     // refusal one step earlier.
     try text.write(to: temporaryURL, atomically: true, encoding: .utf8)
+    var keepsTemporary = false
     // Do not sweep older siblings with this prefix here. Before RENAME_SWAP an
     // interrupted writer's temporary file contains the NEW buffer and can be
     // its only durable copy: SIGKILL never reaches the recovery fallback. After
@@ -5171,7 +5246,9 @@ final class DocumentStore {
     // those phases apart needs a versioned transaction journal plus a
     // cross-process lock and recovery adoption for the pre-publish phase; age
     // or filename alone is not evidence that deleting the payload is safe.
-    defer { try? FileManager.default.removeItem(at: temporaryURL) }
+    defer {
+      if !keepsTemporary { try? FileManager.default.removeItem(at: temporaryURL) }
+    }
 
     // The swap moves INODES. Copy the original inode's metadata before the
     // exchange or every unattended save silently drops Finder tags/xattrs,
@@ -5207,7 +5284,19 @@ final class DocumentStore {
         return result
       }
     }
-    if swapped == 0 { return }
+    if swapped == 0 {
+      guard let expectedIdentity,
+        RecoverySourceFileID.current(at: temporaryURL) != expectedIdentity
+      else { return }
+      // The swap displaced a stranger. Swap back; on success the temporary path
+      // holds our own bytes again and may go.
+      let restored = swapPaths(temporaryURL, url)
+      guard restored else {
+        keepsTemporary = true
+        throw DocumentWriteError.targetIsADifferentFileKeptAside(url, kept: temporaryURL)
+      }
+      throw DocumentWriteError.targetIsADifferentFile(url)
+    }
 
     switch failure {
     case ENOENT:
@@ -5218,9 +5307,23 @@ final class DocumentStore {
       // A volume with no atomic swap — some network shares. `replaceItemAt`
       // keeps the same refusal, because it too requires the original to exist;
       // it consumes the temporary item, so the cleanup above turns into a no-op.
+      // Without a swap there is nothing to undo, so the identity is checked as
+      // late as possible instead.
+      if let expectedIdentity, RecoverySourceFileID.current(at: url) != expectedIdentity {
+        throw DocumentWriteError.targetIsADifferentFile(url)
+      }
       _ = try FileManager.default.replaceItemAt(url, withItemAt: temporaryURL)
     default:
       throw NSError(domain: NSPOSIXErrorDomain, code: Int(failure))
+    }
+  }
+
+  private nonisolated static func swapPaths(_ first: URL, _ second: URL) -> Bool {
+    first.withUnsafeFileSystemRepresentation { a in
+      second.withUnsafeFileSystemRepresentation { b in
+        guard let a, let b else { return false }
+        return renameatx_np(AT_FDCWD, a, AT_FDCWD, b, UInt32(RENAME_SWAP)) == 0
+      }
     }
   }
 

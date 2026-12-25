@@ -632,13 +632,22 @@ Final recovery contract (Monika + Maciej, 10.08.2026 — decisions 1–6 and 10:
   earlier process, so if no file is there any more (moved or deleted) it creates
   neither the file nor its folders and counts as a failed write, leaving Save
   As… to choose the destination. A record also remembers WHICH file the
-  original was (volume and file number, kept as an extended attribute on the
-  `.source` sidecar, best effort). If the file now at the path is a different
-  one — the original moved and another file took its name, or another writer
-  replaced it — Save to Original refuses the same way instead of overwriting
-  it. Such a refusal can be a false alarm after an identical rewrite; the
-  recovery item survives it. Records written before this identity existed keep
-  the existence check only. If Save to Original fails, Pensieve immediately refreshes that buffer's existing
+  original was (volume and file number). The identity belongs to the buffer:
+  it is read when the document's bytes are read and refreshed after each of the
+  buffer's own successful writes and in-app moves, never re-read from the path
+  when a draft is written, and a known identity is never replaced by "unknown".
+  It is kept as an extended attribute on the `.source` sidecar, set on the
+  temporary file before the rename that publishes it, best effort. If the file
+  now at the path is a different one — the original moved and another file
+  took its name, or another writer replaced it — Save to Original refuses the
+  same way instead of overwriting it, both before the write and again in the
+  writer right after its swap (a mismatch swaps back; if that fails, the other
+  file's bytes are kept aside and never deleted). An identity that was recorded
+  but cannot be read back also refuses. A refusal can be a false alarm after an
+  identical rewrite by another program; the recovery item survives it. Records
+  written before identities existed (no attribute) keep the existence check
+  only. The guarantee holds on APFS and HFS+; on exFAT, FAT and SMB the file
+  number may be synthetic, so the check there is weaker. If Save to Original fails, Pensieve immediately refreshes that buffer's existing
   recovery item with the latest bytes while preserving the same recovery ID and
   original-path association. The buffer remains dirty and the original remains
   stale. Later edits keep updating that same item without clearing the honest

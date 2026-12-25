@@ -65,10 +65,12 @@ struct DocumentSession: Equatable, Sendable {
   /// buffer remains untitled until the user explicitly chooses Save to Original
   /// or Save As, so merely opening recovery can never overwrite this URL.
   private var storedRecoverySourceURL: URL?
-  /// Which file the original was when the adopted recovery record was made
-  /// from it (`RecoverySourceFileID`). `nil` for records written before the
-  /// identity was recorded; Save to Original then checks existence only.
-  private var storedRecoverySourceFileID: RecoverySourceFileID?
+  /// Which FILE this buffer's original is (`OriginalFileIdentity`), bound to
+  /// the buffer rather than re-read from the path: a file-backed buffer learns
+  /// it when its bytes are read and after each of its own successful writes,
+  /// an adopted recovery buffer inherits the record's. A recovery snapshot
+  /// writes exactly this value, never whatever sits at the path at that moment.
+  private var storedOriginalIdentity: OriginalFileIdentity = .unrecorded
   /// Drafts this buffer has already OUTLIVED but whose files are still on disk,
   /// because the delete that should have retired them failed.
   ///
@@ -201,8 +203,20 @@ struct DocumentSession: Equatable, Sendable {
     storedRecoverySourceURL?.standardizedFileURL
   }
 
-  var recoverySourceFileID: RecoverySourceFileID? {
-    storedRecoverySourceFileID
+  var originalIdentity: OriginalFileIdentity {
+    storedOriginalIdentity
+  }
+
+  /// After this buffer's own successful write to, or in-app move of, the SAME
+  /// original. Never erases a known identity (see `refreshed(with:)`).
+  mutating func refreshOriginalIdentity(_ identity: OriginalFileIdentity) {
+    storedOriginalIdentity = storedOriginalIdentity.refreshed(with: identity)
+  }
+
+  /// After this buffer's bytes became a DIFFERENT file (Save As elsewhere):
+  /// the previous original's identity no longer describes anything.
+  mutating func replaceOriginalIdentity(_ identity: OriginalFileIdentity) {
+    storedOriginalIdentity = identity
   }
 
   /// Draft files this buffer no longer owns and could not delete. Read by the
@@ -254,7 +268,9 @@ struct DocumentSession: Equatable, Sendable {
     self.askThreadID = askThreadID
   }
 
-  mutating func load(document: DocumentRef, text: String) {
+  mutating func load(
+    document: DocumentRef, text: String, identity: OriginalFileIdentity = .unrecorded
+  ) {
     // Untitled → file is the identity-test Save As stand-in; loading → file
     // finishes a staged open of THIS buffer. Both keep the birth thread.
     // Empty or already file-backed `load` is a different document: remint.
@@ -269,7 +285,7 @@ struct DocumentSession: Equatable, Sendable {
     self.kind = .fileBacked(document)
     self.storedRecoveryID = nil
     self.storedRecoverySourceURL = nil
-    self.storedRecoverySourceFileID = nil
+    self.storedOriginalIdentity = identity
     self.storedPendingRecoveryRetirementIDs = []
     self.storedOriginalSaveFailure = nil
     self.text = text
@@ -286,7 +302,7 @@ struct DocumentSession: Equatable, Sendable {
     self.kind = .loading(document)
     self.storedRecoveryID = nil
     self.storedRecoverySourceURL = nil
-    self.storedRecoverySourceFileID = nil
+    self.storedOriginalIdentity = .unrecorded
     self.storedPendingRecoveryRetirementIDs = []
     self.storedOriginalSaveFailure = nil
     self.text = ""
@@ -304,7 +320,6 @@ struct DocumentSession: Equatable, Sendable {
   mutating func retireRecoveryAssociation() {
     storedRecoveryID = nil
     storedRecoverySourceURL = nil
-    storedRecoverySourceFileID = nil
   }
 
   mutating func recordOriginalSaveFailure(_ message: String) {
@@ -321,7 +336,7 @@ struct DocumentSession: Equatable, Sendable {
     // and the draft the replaced buffer wrote stays where the user can find it.
     self.storedRecoveryID = nil
     self.storedRecoverySourceURL = nil
-    self.storedRecoverySourceFileID = nil
+    self.storedOriginalIdentity = .unrecorded
     self.storedPendingRecoveryRetirementIDs = []
     self.storedOriginalSaveFailure = nil
     self.text = ""
@@ -334,12 +349,12 @@ struct DocumentSession: Equatable, Sendable {
     text: String,
     recoveryID: UUID,
     sourceURL: URL? = nil,
-    sourceFileID: RecoverySourceFileID? = nil
+    sourceIdentity: OriginalFileIdentity = .unrecorded
   ) {
     self.kind = .untitled(title: title, identity: .recovered(recoveryID))
     self.storedRecoveryID = recoveryID
     self.storedRecoverySourceURL = sourceURL?.standardizedFileURL
-    self.storedRecoverySourceFileID = sourceURL == nil ? nil : sourceFileID
+    self.storedOriginalIdentity = sourceURL == nil ? .unrecorded : sourceIdentity
     self.storedPendingRecoveryRetirementIDs = []
     self.storedOriginalSaveFailure = nil
     self.text = text

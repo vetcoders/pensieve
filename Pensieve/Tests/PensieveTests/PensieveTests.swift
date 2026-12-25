@@ -5516,8 +5516,10 @@ final class PensieveSmokeTests: XCTestCase {
     try "original on disk".write(to: sourceURL, atomically: true, encoding: .utf8)
     let firstRecovery = RecoveryStore(
       directoryURL: folder.appendingPathComponent("RecoveryA", isDirectory: true))
+    let originalID = try XCTUnwrap(RecoverySourceFileID.current(at: sourceURL))
     let seeded = try firstRecovery.saveDraft(
-      id: nil, title: "umowa.md", text: "recovered revision", sourceURL: sourceURL)
+      id: nil, title: "umowa.md", text: "recovered revision", sourceURL: sourceURL,
+      sourceIdentity: .known(originalID))
     firstRecovery.markDraftClosed(id: seeded.id)
     let firstState = AppState()
     let firstStore = makeTestDocumentStore(
@@ -5545,6 +5547,9 @@ final class PensieveSmokeTests: XCTestCase {
     XCTAssertEqual(restored.map(\.id), [seeded.id])
     XCTAssertEqual(restored.first?.text, "recovered revision")
     XCTAssertEqual(restored.first?.sourceURL, sourceURL.standardizedFileURL)
+    XCTAssertEqual(
+      restored.first?.sourceIdentity, .known(originalID),
+      "the undo re-wrote the record without the original's identity")
     XCTAssertEqual(firstState.documentSession.recoverySourceURL, sourceURL.standardizedFileURL)
     XCTAssertEqual(try String(contentsOf: sourceURL, encoding: .utf8), "original on disk")
   }
