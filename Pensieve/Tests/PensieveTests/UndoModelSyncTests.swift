@@ -451,10 +451,9 @@ final class UndoModelSyncTests: XCTestCase {
     send("undo:", rig)
     renderPass(rig)
 
-    XCTAssertEqual(rig.surface.textStorage.string, rig.appState.documentSession.text)
-    XCTAssertTrue(
-      ["hello world", "hello world!"].contains(rig.appState.documentSession.text),
-      "two undos produced \(rig.appState.documentSession.text)")
+    // Both undos took effect: the toggle came off, then the typing.
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world")
   }
 
   /// A document switch whose render has not happened yet, then ⌘Z: the undo
