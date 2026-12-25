@@ -881,10 +881,16 @@ final class IndexDatabaseStorageHygieneTests: XCTestCase {
     try await waitUntil("the batch maintenance pass to reach its barrier") {
       await gate.arrivals >= 1
     }
-    XCTAssertTrue(
-      firstWriteFinished.isSet,
-      "fixture precondition: the write that ARMED the maintenance must already have completed — "
-        + "awaiting the barrier inside that write task is the defect under test")
+    // The pass is armed, not awaited, so it can reach the barrier while the arming write is still
+    // finishing its own tail (semantic backfill, the hop back to the main actor). Reaching the
+    // barrier first therefore proves nothing about the write; waiting for it while the gate stays
+    // closed does: if the write awaited the barrier inside its task, it could never finish here.
+    try await waitUntil(
+      "the write that ARMED the maintenance to complete while the barrier is still held — "
+        + "awaiting the barrier inside that write task is the defect under test"
+    ) {
+      firstWriteFinished.isSet
+    }
 
     // Submitted while the hygiene barrier is demonstrably held.
     let behindRef = documentRef(root: root, name: "behind-maintenance.md")
