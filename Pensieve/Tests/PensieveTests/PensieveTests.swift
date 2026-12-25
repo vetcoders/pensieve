@@ -5429,6 +5429,250 @@ final class PensieveSmokeTests: XCTestCase {
       "the restored window no longer asks before it closes")
   }
 
+  /// Backlog 35, the file-backed Don't Save (`.discardPathedEdit`, auto-save
+  /// off). Undoing it must not touch the file on disk: the edit goes back to
+  /// being unsaved and its recovery copy is re-written with the original path.
+  @MainActor
+  func testClearOpenFilesStoppedPassRestoresAFileBackedDontSave() throws {
+    let folder = FileManager.default.temporaryDirectory
+      .appendingPathComponent("PensieveClearPathedRevert-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+
+    var closedWindows: [NSWindow] = []
+    let registry = Self.makeCrossWindowRegistry { closedWindows.append($0) }
+    let firstWindow = Self.makeControllerlessWindow()
+    let failingWindow = Self.makeControllerlessWindow()
+    defer {
+      firstWindow.close()
+      failingWindow.close()
+    }
+    let failing = try makeFailingRetirementOwner(registry: registry, folder: folder)
+
+    let fileURL = folder.appendingPathComponent("pathed.md")
+    try "on disk".write(to: fileURL, atomically: true, encoding: .utf8)
+    let firstRecovery = RecoveryStore(
+      directoryURL: folder.appendingPathComponent("RecoveryA", isDirectory: true))
+    let firstState = AppState()
+    let firstStore = makeTestDocumentStore(
+      indexDatabase: temporaryIndexDatabase(in: folder),
+      bookmarkStore: temporaryBookmarkStore(),
+      recoveryStore: firstRecovery,
+      savingSettings: makeAutoSaveSettings(enabled: false),
+      dirtySessionPrompt: { _ in .discard })
+    let firstController = AppController(
+      appState: firstState,
+      folderManager: FolderManager(metadataStore: temporaryMetadataStore()),
+      documentStore: firstStore,
+      documentWindowRegistry: registry
+    )
+    firstStore.load(ref: DocumentRef(id: fileURL.standardizedFileURL), into: firstState)
+    firstState.activeDocumentText = "edited, never written"
+    firstState.activeDocumentDirty = true
+    XCTAssertTrue(
+      firstStore.savePendingChangesOnClose(appState: firstState, releasesDraftClaim: false),
+      "fixture: auto-save off stashes the edit as a recovery draft")
+    let firstDraft = try XCTUnwrap(firstRecovery.loadDrafts().first)
+    let firstIdentity = try XCTUnwrap(firstState.windowModel.documentIdentity)
+    attachInApplyOrder(
+      registry: registry,
+      first: (firstWindow, firstController, firstIdentity, fileURL),
+      failing: (failingWindow, failing.controller, failing.identity))
+
+    firstController.clearOpenFiles()
+
+    XCTAssertTrue(closedWindows.isEmpty)
+    XCTAssertTrue(firstState.activeDocumentDirty, "the file-backed Don't Save was left applied")
+    XCTAssertEqual(firstState.activeDocumentText, "edited, never written")
+    XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), "on disk")
+    let restored = firstRecovery.loadDrafts()
+    XCTAssertEqual(restored.map(\.id), [firstDraft.id])
+    XCTAssertEqual(restored.first?.text, "edited, never written")
+    XCTAssertEqual(restored.first?.sourceURL, fileURL.standardizedFileURL)
+    XCTAssertTrue(failing.state.activeDocumentDirty)
+  }
+
+  /// Backlog 35, an adopted recovered FILE draft discarded in the pass. The
+  /// undo re-writes the same record and keeps its tie to the original file.
+  @MainActor
+  func testClearOpenFilesStoppedPassRestoresARecoveredFileDraft() throws {
+    let folder = FileManager.default.temporaryDirectory
+      .appendingPathComponent("PensieveClearRecoveredRevert-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+
+    var closedWindows: [NSWindow] = []
+    let registry = Self.makeCrossWindowRegistry { closedWindows.append($0) }
+    let firstWindow = Self.makeControllerlessWindow()
+    let failingWindow = Self.makeControllerlessWindow()
+    defer {
+      firstWindow.close()
+      failingWindow.close()
+    }
+    let failing = try makeFailingRetirementOwner(registry: registry, folder: folder)
+
+    let sourceURL = folder.appendingPathComponent("umowa.md")
+    try "original on disk".write(to: sourceURL, atomically: true, encoding: .utf8)
+    let firstRecovery = RecoveryStore(
+      directoryURL: folder.appendingPathComponent("RecoveryA", isDirectory: true))
+    let seeded = try firstRecovery.saveDraft(
+      id: nil, title: "umowa.md", text: "recovered revision", sourceURL: sourceURL)
+    firstRecovery.markDraftClosed(id: seeded.id)
+    let firstState = AppState()
+    let firstStore = makeTestDocumentStore(
+      recoveryStore: firstRecovery,
+      dirtySessionPrompt: { _ in .discard })
+    let firstController = AppController(
+      appState: firstState,
+      folderManager: FolderManager(metadataStore: temporaryMetadataStore()),
+      documentStore: firstStore,
+      documentWindowRegistry: registry
+    )
+    XCTAssertTrue(firstStore.openRecoveredDraft(seeded, into: firstState))
+    let firstIdentity = try XCTUnwrap(firstState.windowModel.documentIdentity)
+    attachInApplyOrder(
+      registry: registry,
+      first: (firstWindow, firstController, firstIdentity, nil),
+      failing: (failingWindow, failing.controller, failing.identity))
+
+    firstController.clearOpenFiles()
+
+    XCTAssertTrue(closedWindows.isEmpty)
+    XCTAssertTrue(firstState.activeDocumentDirty, "the recovered draft's Don't Save was left applied")
+    let restored = firstRecovery.loadDrafts()
+    XCTAssertEqual(restored.map(\.id), [seeded.id])
+    XCTAssertEqual(restored.first?.text, "recovered revision")
+    XCTAssertEqual(restored.first?.sourceURL, sourceURL.standardizedFileURL)
+    XCTAssertEqual(firstState.documentSession.recoverySourceURL, sourceURL.standardizedFileURL)
+    XCTAssertEqual(try String(contentsOf: sourceURL, encoding: .utf8), "original on disk")
+  }
+
+  /// Backlog 35, the undo's own write failing. The draft was deleted by the
+  /// applied Don't Save and cannot be written back, so the window must keep
+  /// the text in memory, stay unsaved and SAY that the work is unprotected.
+  @MainActor
+  func testClearOpenFilesUndoWhoseDraftWriteFailsKeepsTheTextAndRaisesTheDataLoss()
+    throws
+  {
+    let folder = FileManager.default.temporaryDirectory
+      .appendingPathComponent("PensieveClearRevertWriteFail-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+
+    var closedWindows: [NSWindow] = []
+    let registry = Self.makeCrossWindowRegistry { closedWindows.append($0) }
+    let firstWindow = Self.makeControllerlessWindow()
+    let failingWindow = Self.makeControllerlessWindow()
+    defer {
+      firstWindow.close()
+      failingWindow.close()
+    }
+    let failing = try makeFailingRetirementOwner(registry: registry, folder: folder)
+
+    // Retiring the payload succeeds, and in the same step the directory loses
+    // its write permission, so every later draft write fails.
+    let recoveryDirectory = folder.appendingPathComponent("RecoveryA", isDirectory: true)
+    addTeardownBlock {
+      try? FileManager.default.setAttributes(
+        [.posixPermissions: 0o700], ofItemAtPath: recoveryDirectory.path)
+    }
+    let firstRecovery = RecoveryStore(
+      directoryURL: recoveryDirectory,
+      removeItem: { url in
+        try FileManager.default.removeItem(at: url)
+        if url.pathExtension == "md" {
+          try FileManager.default.setAttributes(
+            [.posixPermissions: 0o500], ofItemAtPath: recoveryDirectory.path)
+        }
+      })
+    let firstState = AppState()
+    let firstStore = makeTestDocumentStore(
+      recoveryStore: firstRecovery,
+      dirtySessionPrompt: { _ in .discard })
+    let firstController = AppController(
+      appState: firstState,
+      folderManager: FolderManager(metadataStore: temporaryMetadataStore()),
+      documentStore: firstStore,
+      documentWindowRegistry: registry
+    )
+    XCTAssertTrue(firstController.createUntitledDocument())
+    firstState.activeDocumentText = "text with nowhere left to go"
+    firstState.activeDocumentDirty = true
+    XCTAssertTrue(
+      firstStore.savePendingChangesOnClose(appState: firstState, releasesDraftClaim: false))
+    let firstIdentity = try XCTUnwrap(firstState.windowModel.documentIdentity)
+    attachInApplyOrder(
+      registry: registry,
+      first: (firstWindow, firstController, firstIdentity, nil),
+      failing: (failingWindow, failing.controller, failing.identity))
+
+    firstController.clearOpenFiles()
+
+    XCTAssertTrue(closedWindows.isEmpty)
+    XCTAssertTrue(firstState.activeDocumentDirty)
+    XCTAssertEqual(firstState.activeDocumentText, "text with nowhere left to go")
+    XCTAssertTrue(firstRecovery.loadDrafts().isEmpty, "fixture: the draft could not come back")
+    XCTAssertNotNil(
+      firstState.unresolvedDataLoss, "a memory-only buffer after the undo raised no warning")
+    XCTAssertEqual(firstState.currentError?.severity, .dataLoss)
+  }
+
+  /// A second Clear Open Files window whose Don't Save cannot retire its draft:
+  /// the failure that stops phase 2 AFTER the first window was applied. Built
+  /// before the first window is attached; `attachInApplyOrder` attaches both.
+  @MainActor
+  private func makeFailingRetirementOwner(
+    registry: DocumentWindowRegistry, folder: URL
+  ) throws -> (controller: AppController, state: AppState, identity: DocumentIdentity) {
+    let recovery = RecoveryStore(
+      directoryURL: folder.appendingPathComponent("RecoveryFailing", isDirectory: true),
+      removeItem: { url in
+        if url.pathExtension == "md" {
+          throw CocoaError(.fileWriteNoPermission)
+        }
+        try FileManager.default.removeItem(at: url)
+      })
+    let state = AppState()
+    let store = makeTestDocumentStore(
+      recoveryStore: recovery,
+      dirtySessionPrompt: { _ in .discard })
+    let controller = AppController(
+      appState: state,
+      folderManager: FolderManager(metadataStore: temporaryMetadataStore()),
+      documentStore: store,
+      documentWindowRegistry: registry
+    )
+    XCTAssertTrue(controller.createUntitledDocument())
+    state.activeDocumentText = "failing window work"
+    state.activeDocumentDirty = true
+    XCTAssertTrue(store.savePendingChangesOnClose(appState: state, releasesDraftClaim: false))
+    return (controller, state, try XCTUnwrap(state.windowModel.documentIdentity))
+  }
+
+  /// Attaches the applied-first window, then the failing one, and pins that
+  /// order: phase 2 applies in `openDocuments` order, and a failing window
+  /// that came first would make every assertion about the first one vacuous.
+  @MainActor
+  private func attachInApplyOrder(
+    registry: DocumentWindowRegistry,
+    first: (window: NSWindow, controller: AppController, identity: DocumentIdentity, url: URL?),
+    failing: (window: NSWindow, controller: AppController, identity: DocumentIdentity)
+  ) {
+    XCTAssertTrue(
+      registry.attach(
+        first.window, identity: first.identity, documentID: first.url,
+        title: "First.md", isDirty: true, hasEditableBuffer: true))
+    XCTAssertTrue(
+      registry.attach(
+        failing.window, identity: failing.identity, documentID: nil,
+        title: "Failing.md", isDirty: true, hasEditableBuffer: true))
+    registry.registerController(first.controller, for: first.window)
+    registry.registerController(failing.controller, for: failing.window)
+    XCTAssertEqual(
+      registry.openDocuments.map(\.identity), [first.identity, failing.identity],
+      "fixture precondition: the first window is applied before the failing one")
+  }
+
   /// Case 5 — the test the "keep Save in phase 1" decision rests on. A Discard
   /// window is confirmed FIRST (its Discard deferred), then both durable writes
   /// for a pathed window fail: the original and RecoveryStore. That double
