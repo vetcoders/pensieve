@@ -631,7 +631,14 @@ Final recovery contract (Monika + Maciej, 10.08.2026 — decisions 1–6 and 10:
   Original only UPDATES the original: the `.source` path was recorded by an
   earlier process, so if no file is there any more (moved or deleted) it creates
   neither the file nor its folders and counts as a failed write, leaving Save
-  As… to choose the destination. If Save to Original fails, Pensieve immediately refreshes that buffer's existing
+  As… to choose the destination. A record also remembers WHICH file the
+  original was (volume and file number, kept as an extended attribute on the
+  `.source` sidecar, best effort). If the file now at the path is a different
+  one — the original moved and another file took its name, or another writer
+  replaced it — Save to Original refuses the same way instead of overwriting
+  it. Such a refusal can be a false alarm after an identical rewrite; the
+  recovery item survives it. Records written before this identity existed keep
+  the existence check only. If Save to Original fails, Pensieve immediately refreshes that buffer's existing
   recovery item with the latest bytes while preserving the same recovery ID and
   original-path association. The buffer remains dirty and the original remains
   stale. Later edits keep updating that same item without clearing the honest

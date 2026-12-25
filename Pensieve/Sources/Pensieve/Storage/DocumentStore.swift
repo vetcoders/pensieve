@@ -3675,7 +3675,8 @@ final class DocumentStore {
       title: draft.displayTitle,
       text: draft.text,
       recoveryID: draft.id,
-      sourceURL: draft.sourceURL
+      sourceURL: draft.sourceURL,
+      sourceFileID: draft.sourceFileID
     )
     recoveryStore.markDraftOpen(id: draft.id)
     appState.lastError = nil
@@ -4459,12 +4460,24 @@ final class DocumentStore {
       return false
     }
 
+    // Which file the original is. A file-backed buffer still belongs to the
+    // file at its URL, so that file's identity is read now. An ADOPTED recovery
+    // buffer carries the identity recorded when it was made, and keeps it: by
+    // now another file may sit at that path, and re-reading here would launder
+    // the stranger into "the original" on the first autosave tick.
+    let sourceFileID: RecoverySourceFileID? =
+      if let url = appState.documentSession.url {
+        RecoverySourceFileID.current(at: url)
+      } else {
+        appState.documentSession.recoverySourceFileID
+      }
     do {
       let draft = try recoveryStore.saveDraft(
         id: appState.documentSession.recoveryID,
         title: appState.documentSession.displayTitle,
         text: appState.documentSession.text,
-        sourceURL: appState.documentSession.url ?? appState.documentSession.recoverySourceURL
+        sourceURL: appState.documentSession.url ?? appState.documentSession.recoverySourceURL,
+        sourceFileID: sourceFileID
       )
       appState.documentSession.recoveryID = draft.id
       if clearsErrorsOnSuccess {
@@ -4573,13 +4586,28 @@ final class DocumentStore {
     // record below and leaves Save As… for the user to pick the destination.
     // The check is the readable fast path; the non-creating writer
     // (`replaceExistingItem`) keeps the promise if the file goes in between.
+    //
+    // When the record carries the original's identity, the file now at the
+    // path must BE that file. A different one there (the original moved and
+    // something else took its name, or another writer replaced it) would be
+    // overwritten with no way back, so it is refused the same way. A record
+    // from before the identity existed has only the existence check.
     let originalFailure: String
-    let attempt =
-      FileManager.default.fileExists(atPath: sourceURL.path)
-      ? attemptSaveToURL(appState: appState, url: sourceURL, mayCreateTarget: false)
-      : .failed(
+    let attempt: FileDestinationSaveAttempt
+    if !FileManager.default.fileExists(atPath: sourceURL.path) {
+      attempt = .failed(
         "Could not save to \(sourceURL.lastPathComponent): the original is no longer on disk"
           + " at its old location. Use Save As… to choose where to keep this text.")
+    } else if let recorded = appState.documentSession.recoverySourceFileID,
+      RecoverySourceFileID.current(at: sourceURL) != recorded
+    {
+      attempt = .failed(
+        "Could not save to \(sourceURL.lastPathComponent): the file at that location is no"
+          + " longer the original this copy was made from, so it was not overwritten."
+          + " Use Save As… to choose where to keep this text.")
+    } else {
+      attempt = attemptSaveToURL(appState: appState, url: sourceURL, mayCreateTarget: false)
+    }
     switch attempt {
     case .saved:
       return .original

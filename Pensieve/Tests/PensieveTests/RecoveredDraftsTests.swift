@@ -370,6 +370,95 @@ final class RecoveredDraftsTests: XCTestCase {
     XCTAssertTrue(appState.currentError?.message.contains("no longer on disk") == true)
   }
 
+  /// Backlog 33, the overwrite half. The original was moved away and ANOTHER
+  /// file now has its name. A record that knows which file it was made from
+  /// must refuse to overwrite the stranger — also after an autosave tick of the
+  /// adopted buffer, which must not launder the stranger's identity into the
+  /// record.
+  @MainActor
+  func testSaveToOriginalRefusesToOverwriteADifferentFileAtTheOldPath() throws {
+    let folder = try makeTemporaryFolder()
+    let sourceURL = folder.appendingPathComponent("umowa.md")
+    try "original on disk".write(to: sourceURL, atomically: true, encoding: .utf8)
+    let recoveryStore = try makeRecoveryStore(in: folder)
+    let draft = try stashFileBackedEdit(
+      "unsaved revision", of: sourceURL, folder: folder, recoveryStore: recoveryStore)
+    XCTAssertNotNil(draft.sourceFileID, "fixture: the stash recorded the original's identity")
+
+    let movedURL = folder.appendingPathComponent("umowa-moved.md")
+    try FileManager.default.moveItem(at: sourceURL, to: movedURL)
+    try "someone else's file".write(to: sourceURL, atomically: true, encoding: .utf8)
+
+    let documentStore = makeTestDocumentStore(
+      indexDatabase: temporaryIndexDatabase(in: folder), recoveryStore: recoveryStore)
+    let appState = AppState()
+    XCTAssertTrue(documentStore.openRecoveredDraft(draft, into: appState))
+    // An autosave tick of the adopted buffer re-writes the record.
+    XCTAssertTrue(
+      documentStore.savePendingChangesOnClose(appState: appState, releasesDraftClaim: false))
+    XCTAssertEqual(
+      recoveryStore.loadDrafts().first?.sourceFileID, draft.sourceFileID,
+      "an autosave tick replaced the original's identity with the stranger's")
+
+    documentStore.save(appState: appState)
+    XCTAssertFalse(
+      documentStore.finishClose(
+        decision: .confirm(.saveRecoveredFile), response: .save, appState: appState))
+
+    XCTAssertEqual(
+      try String(contentsOf: sourceURL, encoding: .utf8), "someone else's file",
+      "Save to Original overwrote a different file sitting at the old path")
+    XCTAssertEqual(try String(contentsOf: movedURL, encoding: .utf8), "original on disk")
+    XCTAssertEqual(recoveryStore.loadDrafts().map(\.id), [draft.id])
+    XCTAssertEqual(recoveryStore.loadDrafts().first?.text, "unsaved revision")
+    XCTAssertTrue(appState.documentSession.isDirty)
+    XCTAssertTrue(appState.currentError?.message.contains("Use Save As") == true)
+    XCTAssertTrue(appState.currentError?.message.contains("recovery copy is safe") == true)
+  }
+
+  /// …and the ordinary case stays ordinary: the original untouched since the
+  /// record was made is the same file, so Save to Original writes it.
+  @MainActor
+  func testSaveToOriginalStillWritesAnUntouchedOriginalWithARecordedIdentity() throws {
+    let folder = try makeTemporaryFolder()
+    let sourceURL = folder.appendingPathComponent("umowa.md")
+    try "original on disk".write(to: sourceURL, atomically: true, encoding: .utf8)
+    let recoveryStore = try makeRecoveryStore(in: folder)
+    let draft = try stashFileBackedEdit(
+      "unsaved revision", of: sourceURL, folder: folder, recoveryStore: recoveryStore)
+    XCTAssertNotNil(draft.sourceFileID)
+
+    let documentStore = makeTestDocumentStore(
+      indexDatabase: temporaryIndexDatabase(in: folder), recoveryStore: recoveryStore)
+    let appState = AppState()
+    XCTAssertTrue(documentStore.openRecoveredDraft(draft, into: appState))
+
+    XCTAssertTrue(
+      documentStore.finishClose(
+        decision: .confirm(.saveRecoveredFile), response: .save, appState: appState))
+
+    XCTAssertEqual(try String(contentsOf: sourceURL, encoding: .utf8), "unsaved revision")
+    XCTAssertTrue(recoveryStore.loadDrafts().isEmpty)
+  }
+
+  /// Production path for a file-backed recovery record: auto-save off, the
+  /// window tears down with an unsaved edit, the edit is stashed.
+  @MainActor
+  private func stashFileBackedEdit(
+    _ text: String, of url: URL, folder: URL, recoveryStore: RecoveryStore
+  ) throws -> RecoveryDraft {
+    let store = makeTestDocumentStore(
+      indexDatabase: temporaryIndexDatabase(in: folder),
+      recoveryStore: recoveryStore,
+      savingSettings: makeAutoSaveSettings(enabled: false))
+    let appState = AppState()
+    store.load(ref: DocumentRef(id: url.standardizedFileURL), into: appState)
+    appState.activeDocumentText = text
+    appState.activeDocumentDirty = true
+    XCTAssertTrue(store.savePendingChangesOnClose(appState: appState))
+    return try XCTUnwrap(recoveryStore.loadDrafts().first)
+  }
+
   @MainActor
   func testFailedCmdSSaveToOriginalRefreshesTheSameDraftAndLaterSuccessRetiresIt()
     async throws
