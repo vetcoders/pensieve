@@ -301,6 +301,7 @@ struct EditorRepresentable: NSViewRepresentable {
     surface.consumesUndoableTextEdit = { text in
       self.consumeUndoableModelEdit(text)
     }
+    surface.currentModelText = { self.text }
     surface.onCloseFindBar = {
       self.onCloseFindBar()
     }
@@ -961,55 +962,76 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     }
 
     if !bufferHoldsText(text) {
-      isApplyingExternalText = true
-      documentRevision &+= 1
-      autocompleteController.cancelRewrite()
-      lastCenteredLine = nil  // document changed under us; allow the next center
-      invalidateAutocomplete()
-      // A model→view text re-sync must NOT yank the viewport to the caret. Preserve the
-      // caret + scroll across the full re-apply so a re-render never resets selection to 0
-      // and scrolls there (the "screen goes wild on every letter" regression).
-      let savedSelection = textView.selectedRange()
-      let savedOrigin = scrollView.contentView.bounds.origin
-      // A replacement that cannot itself be undone — another document, a reload
-      // from disk, any other wholesale swap — leaves the undo history describing
-      // text that is gone: ⌘Z would replay its ranges onto this text, and since
-      // undo now reaches the model (`editorDidUndoOrRedo`) the damage would be
-      // saved. So it is dropped. An undoable model edit (agent or preview-task
-      // edit, and its undo/redo) sits ON that history instead: its own entry
-      // restores the text the typing entries below it were recorded on, so they
-      // stay. The marker is one-shot, consumed here either way. An echo of the
-      // editor's own text never gets to this branch at all.
-      if consumesUndoableTextEdit?(text) != true {
-        textView.discardTextUndoHistory()
-      }
-      textStorage.replaceCharacters(
-        in: NSRange(location: 0, length: textStorage.length), with: text)
-      // The buffer now holds these exact code units. Recorded AFTER the mutation,
-      // because the edit itself drops the memo (`onCharactersEdited`).
-      recordSyncedText(text)
-      // Viewport-first past `LargeDocument.sizeBudget`, one synchronous full pass
-      // below it — which is every ordinary document, unchanged. This call site is
-      // the one the open path lands on, and a full-document pass here is seconds
-      // of frozen main thread on a large file.
-      textContentStorage.refreshHighlightingAfterFullTextReplacement()
-      // `textStorage.length` IS the UTF-16 length; going through `.string` would
-      // copy the whole document to ask a question the storage answers for free.
-      let newLength = textStorage.length
-      let caret = min(savedSelection.location, newLength)
-      textView.setSelectedRange(
-        NSRange(location: caret, length: min(savedSelection.length, newLength - caret)))
-      if typewriterScrollEnabled {
-        centerCaretLineIfNeeded()
-      } else {
-        scrollView.contentView.scroll(to: savedOrigin)
-        scrollView.reflectScrolledClipView(scrollView.contentView)
-      }
-      isApplyingExternalText = false
+      applyModelText(text)
     }
 
     updateFind(query: findQuery, visible: findBarVisible, options: findOptions)
     updateGutterCurrentLine()
+  }
+
+  /// Replaces the whole buffer with the model's text (a document switch, a
+  /// reload, an undoable model edit), keeping caret and viewport.
+  private func applyModelText(_ text: String) {
+    isApplyingExternalText = true
+    documentRevision &+= 1
+    autocompleteController.cancelRewrite()
+    lastCenteredLine = nil  // document changed under us; allow the next center
+    invalidateAutocomplete()
+    // A model→view text re-sync must NOT yank the viewport to the caret. Preserve the
+    // caret + scroll across the full re-apply so a re-render never resets selection to 0
+    // and scrolls there (the "screen goes wild on every letter" regression).
+    let savedSelection = textView.selectedRange()
+    let savedOrigin = scrollView.contentView.bounds.origin
+    // A replacement that cannot itself be undone — another document, a reload
+    // from disk, any other wholesale swap — leaves the undo history describing
+    // text that is gone: ⌘Z would replay its ranges onto this text, and since
+    // undo now reaches the model (`editorDidUndoOrRedo`) the damage would be
+    // saved. So it is dropped. An undoable model edit (agent or preview-task
+    // edit, and its undo/redo) sits ON that history instead: its own entry
+    // restores the text the typing entries below it were recorded on, so they
+    // stay. The marker is one-shot, consumed here either way. An echo of the
+    // editor's own text never gets to this branch at all.
+    if consumesUndoableTextEdit?(text) != true {
+      textView.discardTextUndoHistory()
+    }
+    textStorage.replaceCharacters(
+      in: NSRange(location: 0, length: textStorage.length), with: text)
+    // The buffer now holds these exact code units. Recorded AFTER the mutation,
+    // because the edit itself drops the memo (`onCharactersEdited`).
+    recordSyncedText(text)
+    // Viewport-first past `LargeDocument.sizeBudget`, one synchronous full pass
+    // below it — which is every ordinary document, unchanged. This call site is
+    // the one the open path lands on, and a full-document pass here is seconds
+    // of frozen main thread on a large file.
+    textContentStorage.refreshHighlightingAfterFullTextReplacement()
+    // `textStorage.length` IS the UTF-16 length; going through `.string` would
+    // copy the whole document to ask a question the storage answers for free.
+    let newLength = textStorage.length
+    let caret = min(savedSelection.location, newLength)
+    textView.setSelectedRange(
+      NSRange(location: caret, length: min(savedSelection.length, newLength - caret)))
+    if typewriterScrollEnabled {
+      centerCaretLineIfNeeded()
+    } else {
+      scrollView.contentView.scroll(to: savedOrigin)
+      scrollView.reflectScrolledClipView(scrollView.contentView)
+    }
+    isApplyingExternalText = false
+
+  }
+
+  /// The model's current text, read when an undo or redo is about to run. Set
+  /// by `EditorRepresentable.makeNSView` to the text binding.
+  var currentModelText: (() -> String)?
+
+  /// Brings the buffer up to the model before an undo or redo of this editor
+  /// runs. SwiftUI pushes model changes down on its next pass; two ⌘Z in one
+  /// run-loop turn — an agent edit's undo, then the typing below it — would
+  /// otherwise replay the typing entry onto the text the first undo has not yet
+  /// put back, and `editorDidUndoOrRedo` would save the result.
+  private func syncBufferToModelBeforeUndo() {
+    guard let model = currentModelText?(), !bufferHoldsText(model) else { return }
+    applyModelText(model)
   }
 
   /// Applies a reading-surface theme to the source panel: the scroll view and
@@ -1104,6 +1126,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   /// continuation, so one undo is still exactly one invalidation.
   @objc private func editorWillUndo(_ notification: Notification) {
     guard notification.object as? UndoManager === textView.undoManager else { return }
+    syncBufferToModelBeforeUndo()
     beginUndoOrRedo()
     autocompleteController.invalidateContinuation()
   }
@@ -1120,6 +1143,7 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
 
   @objc private func editorWillRedo(_ notification: Notification) {
     guard notification.object as? UndoManager === textView.undoManager else { return }
+    syncBufferToModelBeforeUndo()
     beginUndoOrRedo()
   }
 

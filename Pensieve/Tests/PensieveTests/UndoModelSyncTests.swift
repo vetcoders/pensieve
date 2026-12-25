@@ -55,6 +55,8 @@ final class UndoModelSyncTests: XCTestCase {
       appState.documentSession.isDirty = true
       store.documentDidChange(appState: appState)
     }
+    // `makeNSView`: the model text the editor syncs to before an undo or redo.
+    surface.currentModelText = { appState.documentSession.text }
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
       styleMask: [.titled, .closable], backing: .buffered, defer: true)
@@ -453,5 +455,21 @@ final class UndoModelSyncTests: XCTestCase {
     XCTAssertTrue(
       ["hello world", "hello world!"].contains(rig.appState.documentSession.text),
       "two undos produced \(rig.appState.documentSession.text)")
+  }
+
+  /// A document switch whose render has not happened yet, then ⌘Z: the undo
+  /// must not replay the first document's typing onto the second one.
+  func testUndoAfterASwitchBeforeItsRenderLeavesTheNewDocumentAlone() throws {
+    let rig = try makeRig(autoSave: false)
+    let other = rig.fileURL.deletingLastPathComponent().appendingPathComponent("other.md")
+    type("!", rig)
+    rig.appState.documentSession.load(
+      document: DocumentRef(id: other.standardizedFileURL), text: "other text here")
+
+    send("undo:", rig)
+    renderPass(rig)
+
+    XCTAssertEqual(rig.surface.textStorage.string, "other text here")
+    XCTAssertEqual(rig.appState.documentSession.text, "other text here")
   }
 }
