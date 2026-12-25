@@ -1578,6 +1578,16 @@ isolated_app_control_identity() {
     "$expected_pid" "$timeout_seconds"
 }
 
+# Exact census of the live LaunchServices registry for one isolated bundle id.
+# It reads only the registry's Bundle table (`lsregister -dump Bundle`), which
+# holds every application record, including records whose bundle is already
+# gone from disk. Those stale records are exactly the residue cleanup must
+# detect, so the public LaunchServices query APIs, which hide records without
+# an on-disk bundle, are not a substitute. Plugin records carry their own
+# identifiers and cannot match an application bundle id. The table-scoped dump
+# skips the type, claim and plugin tables that dominate a full dump. If the
+# host's lsregister cannot dump that table, the check falls back to the full
+# dump instead of reporting an empty registry.
 isolated_app_launchservices_registration_exists() {
   local bundle_id="${1:-}"
   local registry_dump
@@ -1589,9 +1599,13 @@ isolated_app_launchservices_registration_exists() {
     isolated_app_error "LaunchServices registry tool is unavailable: $lsregister_path"
     return 2
   fi
-  if ! registry_dump="$("$lsregister_path" -dump 2>/dev/null)"; then
-    isolated_app_error "could not read LaunchServices registry state"
-    return 2
+  if ! registry_dump="$("$lsregister_path" -dump Bundle 2>/dev/null)" \
+    || [[ "$registry_dump" != *$'\n''bundle id:'* ]]
+  then
+    if ! registry_dump="$("$lsregister_path" -dump 2>/dev/null)"; then
+      isolated_app_error "could not read LaunchServices registry state"
+      return 2
+    fi
   fi
   if printf '%s\n' "$registry_dump" | /usr/bin/awk -v expected="$bundle_id" '
     $1 == "identifier:" && $2 == expected { found = 1 }
@@ -1612,9 +1626,11 @@ isolated_app_launchservices_registration_exists() {
 isolated_app_unregister_launchservices_identity() {
   local bundle_id="${1:-}"
   local bundle_path="${2:-}"
-  local registration_status attempt=0 quiet_checks=0
-  local required_quiet_checks=30
-  local maximum_checks=100
+  local registration_status attempt=0 quiet_since=""
+  # Bash's SECONDS has whole-second resolution; a difference of 4 guarantees
+  # more than three real seconds of continuous absence.
+  local required_quiet_seconds=4
+  local maximum_checks=40
   local lsregister_path
   lsregister_path="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
@@ -1631,20 +1647,26 @@ isolated_app_unregister_launchservices_identity() {
 
   # LaunchServices can publish queued registration work after one successful
   # unregister. Keep the exact staged bundle as the unregister handle until the
-  # UUID has remained absent for three continuous seconds.
+  # UUID has remained absent for three continuous seconds. The quiet interval is
+  # measured in wall-clock time, not in a count of registry censuses: a
+  # registration is persistent state, so any re-registration inside the
+  # interval is still visible to the next census, and on a host whose registry
+  # dump takes seconds a fixed count of censuses would hold a CPU core for
+  # minutes per cleanup.
   while [[ "$attempt" -lt "$maximum_checks" ]]; do
     if isolated_app_launchservices_registration_exists "$bundle_id"; then
       "$lsregister_path" -u "$bundle_path" >/dev/null 2>&1 || true
-      quiet_checks=0
+      quiet_since=""
     else
       registration_status=$?
       [[ "$registration_status" -eq 1 ]] || return 1
-      quiet_checks=$((quiet_checks + 1))
-      if [[ "$quiet_checks" -ge "$required_quiet_checks" ]]; then
+      if [[ -z "$quiet_since" ]]; then
+        quiet_since="$SECONDS"
+      elif [[ $((SECONDS - quiet_since)) -ge "$required_quiet_seconds" ]]; then
         return 0
       fi
     fi
-    /bin/sleep 0.1
+    /bin/sleep 0.5
     attempt=$((attempt + 1))
   done
 

@@ -385,8 +385,20 @@ override an exported `GIT_DIR`. It also pins the host repository's `HEAD`, index
 and worktree before and after the run. A synthetic fixture must never create a
 commit on, switch, stage, or otherwise mutate the branch being validated.
 
+The exact LaunchServices census reads only the registry's Bundle table
+(`lsregister -dump Bundle`), not the full dump. That table still lists
+application records whose bundle is gone from disk, which the public
+LaunchServices query APIs hide, so a stale registration remains detectable
+after the bundle is removed. An `lsregister` that returns no Bundle table
+(an unknown table name dumps nothing and exits 0) makes the census fall back to
+the full dump rather than report an empty registry. The unregister quiet
+interval is measured in wall-clock time (more than three continuous seconds
+of absence), not as a fixed count of censuses, so a host whose registry dump
+takes seconds runs a handful of censuses per cleanup instead of holding a CPU
+core for minutes.
+
 The test's default lane exercises the real LaunchServices registry. On a host
-where a global `lsregister -dump` is itself pathologically expensive, the
+where `lsregister -dump` is itself pathologically expensive, the
 test-only `PENSIEVE_TEST_STUB_LAUNCHSERVICES=1` lane replaces only the two
 LaunchServices integration seams. It still runs the manifest, filesystem,
 Darwin WebKit, late-writer and cleanup-authority contracts, but it is not
