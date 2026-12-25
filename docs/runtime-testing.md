@@ -392,7 +392,7 @@ LaunchServices query APIs hide, so a stale registration remains detectable
 after the bundle is removed. An `lsregister` that returns no Bundle table
 (an unknown table name dumps nothing and exits 0) makes the census fall back to
 the full dump rather than report an empty registry. The unregister quiet
-interval is measured in wall-clock time (more than three seconds from the
+interval is measured on the monotonic clock (more than three seconds from the
 return of the first absent census to the start of the latest one, because a
 census observes the registry at an unknown moment while it runs), not as a
 fixed count of censuses, so a host whose registry dump

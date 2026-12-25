@@ -1623,13 +1623,18 @@ isolated_app_launchservices_registration_exists() {
 # Treating that raw exit code as failure leaves a false-positive residue; the
 # exact UUID registry query below distinguishes "already gone" from a real
 # unregister failure.
+# Milliseconds on the monotonic clock. Bash's SECONDS follows the wall clock,
+# so a clock step could shorten a quiet interval measured with it.
+isolated_app_monotonic_ms() {
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC \
+    -e 'printf "%d\n", clock_gettime(CLOCK_MONOTONIC) * 1000'
+}
+
 isolated_app_unregister_launchservices_identity() {
   local bundle_id="${1:-}"
   local bundle_path="${2:-}"
   local registration_status attempt=0 quiet_since="" census_started
-  # Bash's SECONDS has whole-second resolution; a difference of 4 guarantees
-  # more than three real seconds between the two bounding censuses.
-  local required_quiet_seconds=4
+  local required_quiet_ms=3000
   local maximum_checks=40
   local lsregister_path
   lsregister_path="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
@@ -1648,7 +1653,7 @@ isolated_app_unregister_launchservices_identity() {
   # LaunchServices can publish queued registration work after one successful
   # unregister. Keep the exact staged bundle as the unregister handle until the
   # UUID has remained absent for three continuous seconds. The quiet interval is
-  # measured in wall-clock time, not in a count of registry censuses: a
+  # measured in monotonic time, not in a count of registry censuses: a
   # registration is persistent state, so any re-registration inside the
   # interval is still visible to the next census, and on a host whose registry
   # dump takes seconds a fixed count of censuses would hold a CPU core for
@@ -1657,7 +1662,7 @@ isolated_app_unregister_launchservices_identity() {
   # conservatively: it opens when the first absent census returns and is
   # judged against the moment the latest absent census started.
   while [[ "$attempt" -lt "$maximum_checks" ]]; do
-    census_started="$SECONDS"
+    census_started="$(isolated_app_monotonic_ms)" || return 1
     if isolated_app_launchservices_registration_exists "$bundle_id"; then
       "$lsregister_path" -u "$bundle_path" >/dev/null 2>&1 || true
       quiet_since=""
@@ -1665,8 +1670,8 @@ isolated_app_unregister_launchservices_identity() {
       registration_status=$?
       [[ "$registration_status" -eq 1 ]] || return 1
       if [[ -z "$quiet_since" ]]; then
-        quiet_since="$SECONDS"
-      elif [[ $((census_started - quiet_since)) -ge "$required_quiet_seconds" ]]; then
+        quiet_since="$(isolated_app_monotonic_ms)" || return 1
+      elif [[ $((census_started - quiet_since)) -gt "$required_quiet_ms" ]]; then
         return 0
       fi
     fi
