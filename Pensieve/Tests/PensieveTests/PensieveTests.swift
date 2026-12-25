@@ -5497,7 +5497,8 @@ final class PensieveSmokeTests: XCTestCase {
   @MainActor
   func testClearOpenFilesStoppedPassRestoresARecoveredFileDraft() throws {
     let folder = FileManager.default.temporaryDirectory
-      .appendingPathComponent("PensieveClearRecoveredRevert-\(UUID().uuidString)", isDirectory: true)
+      .appendingPathComponent(
+        "PensieveClearRecoveredRevert-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
 
@@ -5538,7 +5539,8 @@ final class PensieveSmokeTests: XCTestCase {
     firstController.clearOpenFiles()
 
     XCTAssertTrue(closedWindows.isEmpty)
-    XCTAssertTrue(firstState.activeDocumentDirty, "the recovered draft's Don't Save was left applied")
+    XCTAssertTrue(
+      firstState.activeDocumentDirty, "the recovered draft's Don't Save was left applied")
     let restored = firstRecovery.loadDrafts()
     XCTAssertEqual(restored.map(\.id), [seeded.id])
     XCTAssertEqual(restored.first?.text, "recovered revision")
@@ -5555,7 +5557,8 @@ final class PensieveSmokeTests: XCTestCase {
     throws
   {
     let folder = FileManager.default.temporaryDirectory
-      .appendingPathComponent("PensieveClearRevertWriteFail-\(UUID().uuidString)", isDirectory: true)
+      .appendingPathComponent(
+        "PensieveClearRevertWriteFail-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
 
