@@ -983,6 +983,13 @@ final class AppController: ObservableObject {
       onRecoveryRetirementFailure: onRecoveryRetirementFailure)
   }
 
+  /// Undoes this window's applied deferred Discard when the pass that applied
+  /// it stopped before closing anything. See
+  /// `DocumentStore.revertAppliedDeferredDiscard`.
+  func revertAppliedDeferredDiscard(_ resolution: DocumentStore.DirtySessionResolution) {
+    documentStore.revertAppliedDeferredDiscard(resolution, appState: appState)
+  }
+
   func clearOpenFiles() {
     // Open Files mirrors EVERY window's documents, so "Clear Open Files" tears
     // down tabs owned by other windows too. Guarding only this window's active
@@ -1008,9 +1015,10 @@ final class AppController: ObservableObject {
     //   close the windows. No explicit per-window clear is needed: closing a
     //   window discards its `AppState` (and thus its session) outright.
     //   Recovery retirement is the remaining fallible apply step. If it fails,
-    //   stop before closing any window; choices already applied earlier in this
-    //   phase remain conscious Discards, while the failed owner stays dirty and
-    //   recoverable rather than disappearing behind a false success.
+    //   stop before closing any window: the failed owner stays dirty and
+    //   recoverable rather than disappearing behind a false success, and the
+    //   Discards already applied earlier in this phase are undone (dirty again,
+    //   draft re-written), because those windows stay on screen as well.
     //
     // DELIBERATE DIVERGENCE from the conscious-close work landing in this same
     // stack: the Save/Don't Save/Cancel SHEET (`closeActiveDocument`,
@@ -1055,11 +1063,18 @@ final class AppController: ObservableObject {
       }
     }
 
-    for (owner, resolution) in deferred {
+    for (position, (owner, resolution)) in deferred.enumerated() {
       guard owner.applyDeferredDirtySessionResolution(resolution) else {
         // A recorded Discard still has one fallible step: retiring its durable
         // recovery payload. If that fails, keep every window alive rather than
-        // turning a failed cleanup into an apparent successful close.
+        // turning a failed cleanup into an apparent successful close — and
+        // undo the Discards already applied above. Those windows stay on
+        // screen too; left clean over a deleted draft they would show the
+        // discarded text with no crash protection and close on the next try
+        // without asking.
+        for (appliedOwner, appliedResolution) in deferred[..<position] {
+          appliedOwner.revertAppliedDeferredDiscard(appliedResolution)
+        }
         return
       }
     }

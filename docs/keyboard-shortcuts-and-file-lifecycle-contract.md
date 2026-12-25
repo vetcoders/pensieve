@@ -627,8 +627,31 @@ Final recovery contract (Monika + Maciej, 10.08.2026 — decisions 1–6 and 10:
 - **Opening recovery never overwrites the original.** It opens a dirty recovered
   buffer, displays the original path, and waits for an explicit decision:
   **Save to Original / Save As… / Don't Save / Cancel**. Cmd+S on that buffer
-  means Save to Original; Save As writes only the chosen destination. If Save
-  to Original fails, Pensieve immediately refreshes that buffer's existing
+  means Save to Original; Save As writes only the chosen destination. Save to
+  Original only UPDATES the original: the `.source` path was recorded by an
+  earlier process, so if no file is there any more (moved or deleted) it creates
+  neither the file nor its folders and counts as a failed write, leaving Save
+  As… to choose the destination. A record also remembers WHICH file the
+  original was (volume and file number). The identity belongs to the buffer:
+  it is read when the document's bytes are read and refreshed after each of the
+  buffer's own successful writes and in-app moves, never re-read from the path
+  when a draft is written, and a known identity is never replaced by "unknown".
+  It is kept as an extended attribute on the `.source` sidecar, set on the
+  temporary file before the rename that publishes it, best effort. If the file
+  now at the path is a different one — the original moved and another file
+  took its name, or another writer replaced it — Save to Original refuses the
+  same way instead of overwriting it, both before the write and again in the
+  writer right after its swap (a mismatch swaps back; if that fails, the other
+  file's bytes are kept aside and never deleted). An identity that was recorded
+  but cannot be read back also refuses. A refusal can be a false alarm after an
+  identical rewrite by another program; the recovery item survives it. Records
+  written before identities existed (no attribute) keep the existence check
+  only. The guarantee holds on APFS and HFS+; on exFAT, FAT and SMB the file
+  number may be synthetic, so the check there is weaker. The volume's device
+  number can also change when an external disk is reconnected; the original
+  then no longer matches and Save to Original refuses, which is the safe side.
+  An in-app move or rename carries the identity over only when the file moved
+  is the buffer's known original. If Save to Original fails, Pensieve immediately refreshes that buffer's existing
   recovery item with the latest bytes while preserving the same recovery ID and
   original-path association. The buffer remains dirty and the original remains
   stale. Later edits keep updating that same item without clearing the honest
@@ -645,7 +668,10 @@ Final recovery contract (Monika + Maciej, 10.08.2026 — decisions 1–6 and 10:
   write leave both the buffer and recovery item intact. If the filesystem
   refuses to retire the recovery payload after Don't Save, document/tab close
   and Clear Open Files veto teardown: the buffer stays dirty and the item remains
-  claimed for a safe retry. Global quit alone may continue after the explicit
+  claimed for a safe retry. Clear Open Files also undoes the Don't Save
+  decisions it had already applied to earlier windows in that pass: those
+  windows stay on screen, so each becomes dirty again with its recovery item
+  re-written under the same ID. Global quit alone may continue after the explicit
   **Quit Anyway** confirmation; it then retains the claimed payload through
   process exit and warns that the copy may return in Recovered Drafts on relaunch.
 - **An untouched empty draft closes silently.** A draft asks where to save only
@@ -757,11 +783,15 @@ Three rules follow, and each is pinned:
    — dismissal included. A genuinely different failure arriving while the first
    is still unresolved also re-arms.
 
-**What retires the latch.** Only `AppState.resolveError()`, called where a
-durable write for that buffer actually lands: a successful original-file save,
-`saveAs`, or recovery write. When the original stays stale but recovery lands,
-the data-loss latch is retired and replaced by a status that explicitly says
-the original was not overwritten.
+**What retires the latch.** Two things, both about the buffer itself.
+`AppState.resolveError()`, called where a durable write for that buffer actually
+lands: a successful original-file save, `saveAs`, or recovery write. When the
+original stays stale but recovery lands, the data-loss latch is retired and
+replaced by a status that explicitly says the original was not overwritten.
+And `AppState.resolveDataLossByConsciousDiscard()`, called once a conscious
+Don't Save has retired the buffer's recovery copy: the text at risk is the text
+the user chose to throw away. It clears only the latch; the status line stays,
+because nothing was written and an unrelated message is still true.
 
 Tests. `WindowErrorChromeRenderTests` drives a real window hosting the real
 `ContentView` and measures the live layout, so "the banner is mounted" is read
