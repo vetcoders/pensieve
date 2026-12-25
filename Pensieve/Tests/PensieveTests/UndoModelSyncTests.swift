@@ -7,8 +7,9 @@ import XCTest
 ///
 /// AppKit registers typing undo against the TEXT STORAGE
 /// (`-[NSTextStorage _undoRedoTextOperation:]`, see `MarkdownTextView`), so an
-/// undo rewrites the storage without going through the text view and posts no
-/// `NSText.didChangeNotification`. `textDidChange` was the only road from the
+/// undo of typing rewrites the storage without going through the text view and
+/// posts no `NSText.didChangeNotification`. (The editor's own "Tidy Table Paste"
+/// undo does post it; one update is still one update, see below.) `textDidChange` was the only road from the
 /// buffer to `DocumentSession.text`, so after an undo the model kept the text
 /// the user had just taken back: a save, an autosave or a close wrote it to
 /// disk, and the next SwiftUI pass pushed it back into the editor.
@@ -28,7 +29,9 @@ final class UndoModelSyncTests: XCTestCase {
     let fileURL: URL
   }
 
-  private func makeRig(autoSave: Bool, autosaveDelayMs: UInt64 = 20) throws -> Rig {
+  private func makeRig(
+    autoSave: Bool, autosaveDelayMs: UInt64 = 20, groupsByEvent: Bool = false
+  ) throws -> Rig {
     let folder = FileManager.default.temporaryDirectory
       .appendingPathComponent("PensieveUndoModelSync-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -58,7 +61,7 @@ final class UndoModelSyncTests: XCTestCase {
     window.contentView = surface.scrollView
     window.makeFirstResponder(surface.textView)
     XCTAssertTrue(surface.textView.undoManager === window.undoManager)
-    window.undoManager?.groupsByEvent = false
+    window.undoManager?.groupsByEvent = groupsByEvent
     return Rig(
       surface: surface, window: window, appState: appState, store: store, fileURL: fileURL)
   }
@@ -68,7 +71,9 @@ final class UndoModelSyncTests: XCTestCase {
     // One undo group per call, the way one key event is one group in the app.
     // Headless there is no event to close the manager's automatic group, so the
     // rig opens and closes it explicitly (`groupsByEvent` is off, see `makeRig`).
-    let manager = rig.surface.textView.undoManager
+    let manager =
+      rig.surface.textView.undoManager?.groupsByEvent == false
+      ? rig.surface.textView.undoManager : nil
     manager?.beginUndoGrouping()
     rig.surface.textView.setSelectedRange(NSRange(location: end, length: 0))
     rig.surface.textView.insertText(text, replacementRange: NSRange(location: end, length: 0))
@@ -208,5 +213,124 @@ final class UndoModelSyncTests: XCTestCase {
 
     XCTAssertEqual(updates, 0)
     XCTAssertFalse(rig.appState.documentSession.isDirty)
+  }
+
+  // MARK: - Undo history across a text replacement that is not an edit
+
+  private func switchModel(to text: String, file: URL? = nil, _ rig: Rig) {
+    rig.appState.documentSession.load(
+      document: DocumentRef(id: file ?? rig.fileURL), text: text)
+    renderPass(rig)
+  }
+
+  /// ⌘Z after switching to another document in the same window must not replay
+  /// the first document's typing onto the second one — and, now that undo
+  /// reaches the model, must not save the result.
+  func testUndoAfterSwitchingDocumentLeavesTheNewDocumentAlone() throws {
+    let rig = try makeRig(autoSave: true)
+    let other = rig.fileURL.deletingLastPathComponent().appendingPathComponent("other.md")
+    try "other text here".write(to: other, atomically: true, encoding: .utf8)
+    type("!", rig)
+    switchModel(to: "other text here", file: other.standardizedFileURL, rig)
+    XCTAssertEqual(rig.surface.textStorage.string, "other text here")
+
+    send("undo:", rig)
+
+    XCTAssertEqual(rig.surface.textStorage.string, "other text here")
+    XCTAssertEqual(rig.appState.documentSession.text, "other text here")
+    XCTAssertFalse(rig.appState.documentSession.isDirty)
+  }
+
+  /// The same file reloaded after an external change: the old history no longer
+  /// describes the text.
+  func testUndoAfterAnExternalReloadLeavesTheReloadedTextAlone() throws {
+    let rig = try makeRig(autoSave: false)
+    type("!", rig)
+    switchModel(to: "hello world, changed elsewhere", rig)
+
+    send("undo:", rig)
+
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world, changed elsewhere")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world, changed elsewhere")
+  }
+
+  /// Back to the first document: its history went with the switch, so ⌘Z is a
+  /// no-op rather than an undo against a buffer it no longer owns.
+  func testUndoAfterReturningToTheFirstDocumentIsANoOp() throws {
+    let rig = try makeRig(autoSave: false)
+    let other = rig.fileURL.deletingLastPathComponent().appendingPathComponent("other.md")
+    type("!", rig)
+    switchModel(to: "other text here", file: other.standardizedFileURL, rig)
+    switchModel(to: "hello world!", rig)
+
+    send("undo:", rig)
+
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world!")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world!")
+  }
+
+  /// An ordinary render pass (the model echoing the editor) keeps the history.
+  func testRenderPassBeforeUndoKeepsTheHistory() throws {
+    let rig = try makeRig(autoSave: false)
+    type("!", rig)
+    renderPass(rig)
+    renderPass(rig)
+
+    send("undo:", rig)
+
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world")
+  }
+
+  // MARK: - Undo entries that do post the notification
+
+  /// "Tidy Table Paste" registers its own undo, which goes through
+  /// `didChangeText()` and posts the notification itself: still one update.
+  func testTidyTablePasteUndoIsOneModelUpdate() throws {
+    let rig = try makeRig(autoSave: false)
+    var updates = 0
+    let wired = rig.surface.onTextChanged
+    rig.surface.onTextChanged = { text in
+      updates += 1
+      wired?(text)
+    }
+    rig.surface.textView.tableTidyOnPaste = true
+    type("\n", rig)
+    let end = rig.surface.textStorage.length
+    rig.surface.textView.setSelectedRange(NSRange(location: end, length: 0))
+    let pasteboard = NSPasteboard(
+      name: NSPasteboard.Name("PensieveUndoModelSync-\(UUID().uuidString)"))
+    pasteboard.clearContents()
+    pasteboard.setString("│ a │ b │\n│ c │ d │", forType: .string)
+    let manager = try XCTUnwrap(rig.surface.textView.undoManager)
+    manager.beginUndoGrouping()
+    XCTAssertTrue(rig.surface.textView.pasteTableIfNeeded(from: pasteboard))
+    manager.endUndoGrouping()
+    let pasted = rig.surface.textStorage.string
+    let before = updates
+
+    send("undo:", rig)
+
+    XCTAssertNotEqual(rig.surface.textStorage.string, pasted)
+    XCTAssertEqual(updates - before, 1, "one undo, one model update")
+    XCTAssertEqual(rig.appState.documentSession.text, rig.surface.textStorage.string)
+  }
+
+  // MARK: - The app's own grouping
+
+  /// Undo, type, undo, redo with the manager grouping by event as in the app.
+  func testUndoTypeUndoRedoWithEventGrouping() throws {
+    let rig = try makeRig(autoSave: false, groupsByEvent: true)
+    type("!", rig)
+    send("undo:", rig)
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world")
+    type("?", rig)
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world?")
+    send("undo:", rig)
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world")
+    send("redo:", rig)
+    XCTAssertEqual(rig.surface.textStorage.string, "hello world?")
+    XCTAssertEqual(rig.appState.documentSession.text, "hello world?")
   }
 }

@@ -949,6 +949,11 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
       // and scrolls there (the "screen goes wild on every letter" regression).
       let savedSelection = textView.selectedRange()
       let savedOrigin = scrollView.contentView.bounds.origin
+      // The undo history describes the text being thrown away. Left in place,
+      // ⌘Z would replay its ranges onto this text — and since undo now reaches
+      // the model (`editorDidUndoOrRedo`), the damage would be saved. Only this
+      // path is a replacement; an echo of the editor's own text never gets here.
+      textView.discardTextUndoHistory()
       textStorage.replaceCharacters(
         in: NSRange(location: 0, length: textStorage.length), with: text)
       // The buffer now holds these exact code units. Recorded AFTER the mutation,
@@ -1060,10 +1065,12 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   /// the whole filter: it is re-read per notification, so it follows the surface
   /// from the windowless fallback manager to whichever window hosts it.
   ///
-  /// This is the ONLY undo invalidation. An undo posts no
-  /// `NSText.didChangeNotification` — measured windowless and window-hosted,
-  /// synchronously and after a run-loop turn — so the `isUndoing` check that used
-  /// to sit in `textDidChange` was dead. The model sync after an undo now goes
+  /// This is the ONLY undo invalidation. Undoing TYPING posts no
+  /// `NSText.didChangeNotification` — AppKit runs it on the text storage;
+  /// measured windowless and window-hosted, synchronously and after a run-loop
+  /// turn — so the `isUndoing` check that used to sit in `textDidChange` never
+  /// saw a typing undo. (The editor's own "Tidy Table Paste" undo does post it,
+  /// through `didChangeText()`.) The model sync after an undo now goes
   /// through `editorDidUndoOrRedo` → `textDidChange`, which does not touch the
   /// continuation, so one undo is still exactly one invalidation.
   @objc private func editorWillUndo(_ notification: Notification) {
@@ -1090,8 +1097,9 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   /// Hands the buffer to the model after an undo or redo that changed it.
   ///
   /// AppKit registers typing undo against the TEXT STORAGE, not the text view
-  /// (see `MarkdownTextView`), so ⌘Z / ⇧⌘Z rewrite the storage and post no
-  /// `NSText.didChangeNotification`. `textDidChange` is the only road from the
+  /// (see `MarkdownTextView`), so ⌘Z / ⇧⌘Z of typing rewrite the storage and
+  /// post no `NSText.didChangeNotification`. (Undo entries the editor registers
+  /// itself, like "Tidy Table Paste", call `didChangeText()` and do post it.) `textDidChange` is the only road from the
   /// buffer to `DocumentSession.text`, so without this the model kept the text
   /// the user had just taken back: a save, an autosave or a close wrote it,
   /// and the next `update` pass pushed it back into the editor.

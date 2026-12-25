@@ -77,6 +77,16 @@ class MarkdownTextView: NSTextView {
     return targets
   }
 
+  /// Drops this editor's text undo entries from the manager it undoes through
+  /// now. Called when the buffer's text is replaced by something that is not an
+  /// edit of it (another document, an external reload): every entry recorded
+  /// against the old text would otherwise replay its ranges onto the new one.
+  /// Entries of other fields and of other targets (an agent edit registered on
+  /// the controller) stay.
+  func discardTextUndoHistory() {
+    scrubUndoEntries(from: undoManager)
+  }
+
   private func scrubUndoEntries(from manager: UndoManager?) {
     guard let manager else { return }
     for target in undoTargets {

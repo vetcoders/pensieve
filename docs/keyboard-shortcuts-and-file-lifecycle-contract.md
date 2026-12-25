@@ -294,6 +294,14 @@ manager reports the undo/redo finished (`UndoModelSyncTests`). The document
 stays dirty after an undo that returns to the on-disk text; there is no
 saved-state change count.
 
+The editor's undo history belongs to the text it was recorded on. When the
+buffer is replaced by something that is not an edit of it — another document
+in the same window, an external reload of the same file — the editor's text
+undo entries are dropped, so `Cmd+Z` cannot replay one document's typing onto
+another and save the result. Returning to the first document does not bring its
+history back. Other fields' entries and agent edits (registered on the
+controller) are kept; an ordinary re-render does not touch the history.
+
 ### `Shift+Cmd+W` — Close Window
 
 Closes the whole window with all its tabs — the equivalent of the red button.
