@@ -285,6 +285,32 @@ in another window/launcher is a safe no-op — it must never target
 a closed editor (lesson from the 03.08 crash, PR #29: the undo stack must
 be cleared of ALL targets of a dying editor during teardown).
 
+An undo or redo that changes the buffer reaches the document model exactly
+like a keystroke: the next save, autosave or close writes the undone/redone
+text, and a re-render never pushes the taken-back text into the editor again.
+AppKit runs typing undo against the text storage and posts no text-did-change
+notification for it, so the editor syncs the model itself when the undo
+manager reports the undo/redo finished (`UndoModelSyncTests`). The document
+stays dirty after an undo that returns to the on-disk text; there is no
+saved-state change count.
+
+The editor's undo history belongs to the text it was recorded on. When the
+buffer is replaced by something that cannot itself be undone — another
+document in the same window, a reload of the same file from disk, any other
+wholesale swap — the editor's text undo entries are dropped, so `Cmd+Z` cannot
+replay one document's typing onto another and save the result. Returning to the
+first document does not bring its history back.
+
+An undoable model edit — an agent edit or a task checkbox toggled in the
+preview (`AppController.applyAgentDocumentEdit`), and its undo and redo — is
+different: its own undo entry restores the text the typing entries were
+recorded on, so typing, toggle and agent edits share one undo stack, in order.
+The controller marks that one replacement; the marker is consumed by the next
+buffer replacement whatever it is and forgotten by the next typed change, so a
+document switch right after an agent edit still drops the history. Other
+fields' entries are always kept, and an ordinary re-render never touches the
+history.
+
 ### `Shift+Cmd+W` — Close Window
 
 Closes the whole window with all its tabs — the equivalent of the red button.

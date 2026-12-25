@@ -322,4 +322,244 @@ final class LargeDocumentHighlightChunkCostTests: XCTestCase {
     XCTAssertGreaterThan(content.rethemeChunkCount, 1, "the sweep must actually be cut up")
     XCTAssertEqual(completions, 1, "one sweep, one completion")
   }
+
+  // MARK: - Retheme of an already coloured document
+
+  /// Mixed markdown, emoji and Polish letters, a small fence per section: the
+  /// shape that leaves the most attribute runs behind a full colouring.
+  private func makeColourableDocument() -> String {
+    String(
+      repeating:
+        "## Heading 🙂 zażółć\n\nSome **bold** and _italic_ prose with `code`, ==mark== and"
+        + " a [link](https://x.dev) 👩‍👩‍👧.\n\n```swift\nlet x = \"ą\" // note\n```\n\n",
+      count: 1_000)
+  }
+
+  private func rethemeAndSweep(_ content: MarkdownTextStorage) {
+    content.visibleRangeProvider = { NSRange(location: 0, length: 2_000) }
+    content.rethemeChunkTimeBudget = 0
+    content.scheduleRethemeChunk = { [weak self] _, work in self?.queued.append(work) }
+    content.tokens = PensieveTheme.ink.tokens
+    pump(content)
+    content.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler
+    XCTAssertFalse(content.isRethemeSweepInFlight, "the sweep never finished")
+  }
+
+  /// THE pin for a skin switch on a document that is already coloured. Every
+  /// attribute change moves all the runs behind it, so a chunk painted in front
+  /// of a fully coloured tail costs in proportion to the whole document
+  /// (2048 characters: 0.6 ms at the end of a coloured 3 MB note, 30 ms at its
+  /// start). Stated as work: no repaint of the sweep may have more than a
+  /// bounded number of runs behind it, whatever the document's length.
+  func testRethemeOfAColouredDocumentPaintsEveryChunkAgainstABoundedTail() {
+    let (content, storage) = makeStorage()
+    storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: makeColourableDocument())
+    content.refreshHighlighting()
+    content.measuresRunsBehindPaints = true
+
+    rethemeAndSweep(content)
+
+    XCTAssertGreaterThan(content.rethemeChunkCount, 10, "precondition: a many-chunk sweep")
+    XCTAssertLessThanOrEqual(
+      content.mostRunsBehindAPaint, 400,
+      "a repaint had \(content.mostRunsBehindAPaint) attribute runs behind it — the sweep"
+        + " paints in front of the old colouring, O(document) per chunk")
+  }
+
+  /// The cheaper sweep must end exactly where a sweep over an uncoloured copy
+  /// of the same text ends: same chunks, same attributes, run for run.
+  func testRethemeOfAColouredDocumentEndsWithTheAttributesOfAFreshSweep() {
+    let text = makeColourableDocument()
+    let (coloured, colouredStorage) = makeStorage()
+    colouredStorage.replaceCharacters(in: NSRange(location: 0, length: 0), with: text)
+    coloured.refreshHighlighting()
+    rethemeAndSweep(coloured)
+
+    let (fresh, freshStorage) = makeStorage()
+    freshStorage.replaceCharacters(in: NSRange(location: 0, length: 0), with: text)
+    rethemeAndSweep(fresh)
+
+    XCTAssertEqual(colouredStorage.string, freshStorage.string)
+    var location = 0
+    while location < freshStorage.length {
+      var freshRun = NSRange()
+      var colouredRun = NSRange()
+      let whole = NSRange(location: 0, length: freshStorage.length)
+      let freshAttributes = freshStorage.attributes(
+        at: location, longestEffectiveRange: &freshRun, in: whole)
+      let colouredAttributes = colouredStorage.attributes(
+        at: location, longestEffectiveRange: &colouredRun, in: whole)
+      guard
+        NSDictionary(dictionary: freshAttributes).isEqual(to: colouredAttributes),
+        NSMaxRange(freshRun) == NSMaxRange(colouredRun)
+      else {
+        return XCTFail("attributes differ from offset \(location)")
+      }
+      location = NSMaxRange(freshRun)
+    }
+  }
+
+  /// Runs `ticks` queued sweep steps, or fewer if the sweep finishes.
+  private func pump(_ content: MarkdownTextStorage, ticks: Int) {
+    var done = 0
+    while done < ticks, !queued.isEmpty {
+      let work = queued.removeFirst()
+      guard !work.isCancelled else { continue }
+      work.perform()
+      done += 1
+    }
+  }
+
+  private func startRetheme(
+    _ content: MarkdownTextStorage, to skin: PensieveTheme, visible: NSRange
+  ) {
+    content.visibleRangeProvider = { visible }
+    content.rethemeChunkTimeBudget = 0
+    content.scheduleRethemeChunk = { [weak self] _, work in self?.queued.append(work) }
+    content.tokens = skin.tokens
+  }
+
+  /// Attribute-by-attribute equality with a sweep over an uncoloured copy of the
+  /// same final text, with the same skin and chunking.
+  private func assertSameAttributesAsAFreshSweep(
+    _ storage: NSTextStorage, skin: PensieveTheme, file: StaticString = #filePath,
+    line: UInt = #line
+  ) {
+    let (fresh, freshStorage) = makeStorage()
+    freshStorage.replaceCharacters(in: NSRange(location: 0, length: 0), with: storage.string)
+    startRetheme(fresh, to: skin, visible: NSRange(location: 0, length: 2_000))
+    pump(fresh)
+    fresh.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler
+    let whole = NSRange(location: 0, length: freshStorage.length)
+    var location = 0
+    while location < freshStorage.length {
+      var a = NSRange()
+      var b = NSRange()
+      let expected = freshStorage.attributes(at: location, longestEffectiveRange: &a, in: whole)
+      let actual = storage.attributes(at: location, longestEffectiveRange: &b, in: whole)
+      guard NSDictionary(dictionary: expected).isEqual(to: actual), NSMaxRange(a) == NSMaxRange(b)
+      else {
+        return XCTFail("attributes differ from offset \(location)", file: file, line: line)
+      }
+      location = NSMaxRange(a)
+    }
+  }
+
+  private func colouredStorage() -> (MarkdownTextStorage, NSTextStorage) {
+    let (content, storage) = makeStorage()
+    storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: makeColourableDocument())
+    content.refreshHighlighting()
+    return (content, storage)
+  }
+
+  /// A scroll in the middle of the clearing phase: the newly visible text, once
+  /// it lies in the cleared tail, is painted in the new skin on the very next
+  /// tick — long before the front-to-back painting would reach it.
+  func testAScrollDuringTheSweepPaintsTheNewViewportFirst() {
+    let (content, storage) = colouredStorage()
+    var visible = NSRange(location: 0, length: 2_000)
+    content.visibleRangeProvider = { visible }
+    content.rethemeChunkTimeBudget = 0
+    content.scheduleRethemeChunk = { [weak self] _, work in self?.queued.append(work) }
+    defer { content.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler }
+    content.tokens = PensieveTheme.ink.tokens
+    pump(content, ticks: 3)
+    XCTAssertTrue(content.isRethemeSweepInFlight)
+
+    let ns = storage.string as NSString
+    let lastHeading = ns.range(of: "## Heading", options: .backwards).location
+    visible = NSRange(location: lastHeading, length: 200)
+    pump(content, ticks: 1)
+
+    XCTAssertTrue(content.isRethemeSweepInFlight, "the sweep is still far from the end")
+    let color =
+      storage.attribute(.foregroundColor, at: lastHeading, effectiveRange: nil) as? NSColor
+    XCTAssertEqual(
+      color.map(srgb), srgb(PensieveTheme.ink.tokens.srcHeading.nsColor),
+      "the scrolled-to heading is not in the new skin yet")
+    pump(content)
+    assertSameAttributesAsAFreshSweep(storage, skin: .ink)
+  }
+
+  /// Typing in the middle of the clearing phase moves every offset the sweep
+  /// still holds; the end result is the one a sweep of the final text gives.
+  func testTypingDuringTheSweepEndsWithTheAttributesOfAFreshSweep() {
+    let (content, storage) = colouredStorage()
+    startRetheme(content, to: .ink, visible: NSRange(location: 0, length: 2_000))
+    defer { content.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler }
+    pump(content, ticks: 4)
+    XCTAssertTrue(content.isRethemeSweepInFlight)
+    let middle = (storage.string as NSString).range(
+      of: "prose", range: NSRange(location: storage.length / 2, length: storage.length / 2)
+    ).location
+    storage.replaceCharacters(in: NSRange(location: middle, length: 0), with: "typed 🙂 ")
+    storage.replaceCharacters(in: NSRange(location: 10, length: 3), with: "")
+    pump(content)
+    XCTAssertFalse(content.isRethemeSweepInFlight)
+    assertSameAttributesAsAFreshSweep(storage, skin: .ink)
+  }
+
+  /// A second skin switch in the middle of the first sweep restarts it and ends
+  /// on the second skin, exactly.
+  func testASecondSwitchDuringTheSweepEndsOnTheSecondSkin() {
+    let (content, storage) = colouredStorage()
+    startRetheme(content, to: .ink, visible: NSRange(location: 0, length: 2_000))
+    defer { content.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler }
+    pump(content, ticks: 5)
+    content.tokens = PensieveTheme.porcelain.tokens
+    pump(content)
+    XCTAssertFalse(content.isRethemeSweepInFlight)
+    assertSameAttributesAsAFreshSweep(storage, skin: .porcelain)
+  }
+
+  /// Closing the document in the middle of the sweep: the storage goes away and
+  /// the queued steps that outlive it do nothing.
+  func testAClosedDocumentStopsItsSweepQuietly() {
+    weak var released: MarkdownTextStorage?
+    autoreleasepool {
+      let (content, _) = colouredStorage()
+      startRetheme(content, to: .ink, visible: NSRange(location: 0, length: 2_000))
+      pump(content, ticks: 2)
+      XCTAssertTrue(content.isRethemeSweepInFlight)
+      released = content
+    }
+    XCTAssertNil(released, "the storage outlived its document")
+    pump(MarkdownTextStorage(), ticks: 1_000)
+    XCTAssertTrue(queued.isEmpty)
+  }
+
+  /// ⌘Z in the middle of the clearing phase, through a real editor surface and
+  /// its undo manager: the end result is the sweep of the restored text.
+  func testAnUndoDuringTheSweepEndsWithTheAttributesOfAFreshSweep() throws {
+    let original = makeColourableDocument()
+    let surface = MarkdownEditorSurface(text: original, fontSize: 14)
+    let content = surface.textContentStorage
+    let storage = surface.textStorage
+    content.scheduleRethemeChunk = { [weak self] _, work in self?.queued.append(work) }
+    defer { content.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler }
+    content.tokens = PensieveTheme.parchment.tokens
+    content.refreshHighlighting()
+    queued.removeAll()
+
+    let manager = try XCTUnwrap(surface.textView.undoManager)
+    manager.groupsByEvent = false
+    let middle = (storage.string as NSString).range(
+      of: "prose", range: NSRange(location: storage.length / 2, length: storage.length / 2)
+    ).location
+    manager.beginUndoGrouping()
+    surface.textView.setSelectedRange(NSRange(location: middle, length: 0))
+    surface.textView.insertText("typed 🙂 ", replacementRange: NSRange(location: middle, length: 0))
+    manager.endUndoGrouping()
+
+    content.visibleRangeProvider = { NSRange(location: 0, length: 2_000) }
+    content.rethemeChunkTimeBudget = 0
+    content.tokens = PensieveTheme.ink.tokens
+    pump(content, ticks: 4)
+    XCTAssertTrue(content.isRethemeSweepInFlight, "precondition: undo lands mid-sweep")
+    manager.undo()
+    pump(content)
+
+    XCTAssertEqual(storage.string, original)
+    assertSameAttributesAsAFreshSweep(storage, skin: .ink)
+  }
 }

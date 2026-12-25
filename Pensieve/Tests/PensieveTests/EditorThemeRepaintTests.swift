@@ -476,6 +476,215 @@ final class EditorThemeRepaintTests: XCTestCase {
         + " O(document) rescan the cache was introduced to remove")
   }
 
+  /// Keeping the cache WARM is not the same as keeping it CHEAP. Rebasing it
+  /// rewrote every cached fence after the caret on each keystroke, so typing at
+  /// the top of a document full of code blocks cost O(fences) per character:
+  /// sampled on a 3 MB note with ~15 000 fence lines, that loop was the largest
+  /// single item on the main thread under `insertText`.
+  ///
+  /// Stated as work: typing 100 characters in one place may rewrite at most one
+  /// cache's worth of entries in total, not one per keystroke.
+  @MainActor
+  func testTypingInOnePlaceDoesNotRewriteEveryCachedFenceAfterIt() {
+    let block = "```swift\nlet x = 1\n```\n\nprose between blocks\n\n"
+    let text = "intro paragraph\n\n" + String(repeating: block, count: 400)
+    let (content, storage) = makeStorage(text: text, skin: .parchment)
+
+    storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: "x")
+    settleTypingDebounce()
+    let fenceCount = content.cachedFenceLineRanges?.count ?? 0
+    XCTAssertEqual(fenceCount, 800, "precondition: the cache is warm and holds every fence")
+    let before = content.rebasedFenceEntryCount
+
+    for _ in 0..<100 {
+      storage.replaceCharacters(in: NSRange(location: 1, length: 0), with: "y")
+    }
+
+    XCTAssertLessThanOrEqual(
+      content.rebasedFenceEntryCount - before, fenceCount,
+      "100 keystrokes rewrote \(content.rebasedFenceEntryCount - before) cached fence"
+        + " entries — the cache is being rebased per keystroke, O(fences) each")
+  }
+
+  /// The cheaper rebase must still say exactly what a fresh scan says, after
+  /// edits that move the caret across fences, insert and delete.
+  @MainActor
+  func testRebasedFenceCacheMatchesAFreshScanAfterScatteredEdits() {
+    let block = "```swift\nlet x = 1 // ą🙂\n```\n\nprose between blocks 👩‍👩‍👧\n\n"
+    let text = "intro paragraph\n\n" + String(repeating: block, count: 40)
+    let (content, storage) = makeStorage(text: text, skin: .parchment)
+
+    storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: "x")
+    settleTypingDebounce()
+    XCTAssertNotNil(content.cachedFenceLineRanges, "precondition: the cache is warm")
+
+    // Insertions and deletions in prose lines between different fences, in an
+    // order that keeps changing which fences sit after the edit.
+    let anchors = ["intro", "prose between", "prose between", "intro", "prose between"]
+    for (step, anchor) in anchors.enumerated() {
+      let ns = storage.string as NSString
+      let options: NSString.CompareOptions = step % 2 == 0 ? [] : .backwards
+      let at = ns.range(of: anchor, options: options).location
+      XCTAssertNotEqual(at, NSNotFound)
+      guard at != NSNotFound else { return }
+      // Insert in front of the anchor and delete part of what was inserted, so
+      // the anchor survives for the next step.
+      storage.replaceCharacters(in: NSRange(location: at, length: 0), with: "inserted 🙂 ")
+      storage.replaceCharacters(in: NSRange(location: at, length: 3), with: "")
+      XCTAssertEqual(
+        content.cachedFenceLineRanges, Self.scanFenceLines(in: storage.string as NSString),
+        "after edit \(step) the cached fences no longer match the document")
+    }
+  }
+
+  /// Folding a pending shift must not clamp offsets that still describe the
+  /// text BEFORE the current edit to the length AFTER it. Recipe from review:
+  /// typing in Q leaves a shift pending on the closing block; deleting the long
+  /// first line then folds it while the text is shorter than those offsets.
+  @MainActor
+  func testFoldingAPendingShiftDuringALongDeletionKeepsTheFencesExact() {
+    let p0 = String(repeating: "long first line ", count: 16) + "\n"
+    let text =
+      p0 + "prose one\nprose two\n```swift\nlet a = 1\n```\n\nparagraph Q here\n\n"
+      + "```swift\nlet b = 2\n```\n"
+    let (content, storage) = makeStorage(text: text, skin: .parchment)
+    storage.replaceCharacters(in: NSRange(location: 0, length: 0), with: "x")
+    settleTypingDebounce()
+    XCTAssertNotNil(content.cachedFenceLineRanges, "precondition: the cache is warm")
+
+    let q = (storage.string as NSString).range(of: "paragraph Q").location
+    storage.replaceCharacters(in: NSRange(location: q + 3, length: 0), with: "z")
+    let p0End = NSMaxRange(
+      (storage.string as NSString).lineRange(for: NSRange(location: 0, length: 0)))
+    XCTAssertGreaterThanOrEqual(p0End, 200)
+    storage.replaceCharacters(in: NSRange(location: 0, length: p0End), with: "")
+
+    XCTAssertEqual(
+      content.cachedFenceLineRanges, Self.scanFenceLines(in: storage.string as NSString))
+  }
+
+  /// Differential: a fixed-seed stream of edits of every size — keystrokes,
+  /// pastes with emoji, long deletions near the end, edits on block boundaries
+  /// and their reversal, standing in for undo — with the cached fences compared
+  /// to a fresh scan after every one. An edit that touches a fence drops the
+  /// cache by design; the pin then re-warms it and keeps going.
+  @MainActor
+  func testFenceCacheMatchesAFreshScanAcrossARandomEditStream() {
+    // Each section has one LONG prose line: deleting most of it without touching
+    // a fence is what folds a pending shift while the text shrinks past it.
+    let longLine = String(repeating: "long words ", count: 28)
+    let section =
+      "## Section 🙂\n\n\(longLine)ąę 👩‍👩‍👧\n\n```swift\nlet x = 1\n```\n\n"
+    let (content, storage) = makeStorage(
+      text: String(repeating: section, count: 200) + "tail paragraph\n", skin: .parchment)
+    content.visibleRangeProvider = { NSRange(location: 0, length: 400) }
+    content.scheduleRethemeChunk = { _, _ in }
+    defer { content.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler }
+    var skinFlip = false
+    func warm() {
+      skinFlip.toggle()
+      content.tokens = (skinFlip ? PensieveTheme.ink : PensieveTheme.parchment).tokens
+    }
+    warm()
+    XCTAssertNotNil(content.cachedFenceLineRanges, "precondition: the cache is warm")
+
+    var seed: UInt64 = 0x5EED_2026_1225
+    func next(_ bound: Int) -> Int {
+      seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      return Int((seed >> 33) % UInt64(max(bound, 1)))
+    }
+    let pastes = ["a", "xyz", "🙂", "word ", "line\nnext line\n", "👩‍👩‍👧 ą\n\n", "  "]
+    var inverse: (NSRange, String)?
+    for step in 0..<400 {
+      let ns = storage.string as NSString
+      let length = ns.length
+      var range: NSRange
+      var replacement: String
+      // Re-warming goes through the retheme's viewport-first path, which only
+      // large documents take; keep the document comfortably above that budget.
+      let refill = length < 3 * MarkdownTextStorage.synchronousRethemeCharacterBudget / 2
+      switch refill ? -1 : next(8) {
+      case -1:  // a big paste of whole sections
+        range = NSRange(location: next(length + 1), length: 0)
+        replacement = String(repeating: section, count: 50)
+      case 0, 1:  // keystroke or paste somewhere
+        range = NSRange(location: next(length + 1), length: 0)
+        replacement = pastes[next(pastes.count)]
+      case 2:  // long deletion near the end
+        let size = 1 + next(min(600, length))
+        range = NSRange(location: max(0, length - size - next(200)), length: size)
+        replacement = ""
+      case 3:  // edit right at a block boundary
+        let start = next(length)
+        let fence = ns.range(
+          of: "```\n", options: [], range: NSRange(location: start, length: length - start))
+        range = NSRange(location: fence.location == NSNotFound ? 0 : fence.location, length: 0)
+        replacement = pastes[next(pastes.count)]
+      case 4:  // deletion of any size anywhere
+        let location = next(length)
+        range = NSRange(location: location, length: min(length - location, next(300)))
+        replacement = ""
+      case 5:  // type in the last paragraph, after the last block
+        range = NSRange(location: max(0, length - 3), length: 0)
+        replacement = pastes[next(pastes.count)]
+      case 6:  // delete most of the long line in front of the last block
+        let lastFence = ns.range(of: "```swift", options: .backwards)
+        guard lastFence.location != NSNotFound else { continue }
+        let long = ns.range(
+          of: "long words", options: .backwards,
+          range: NSRange(location: 0, length: lastFence.location))
+        guard long.location != NSNotFound else { continue }
+        let line = ns.lineRange(for: long)
+        guard line.length > 4 else { continue }
+        range = NSRange(location: line.location + 1, length: line.length - 3)
+        replacement = ""
+      default:  // revert the previous edit, as an undo would
+        guard let (undoRange, undoText) = inverse else { continue }
+        range = undoRange
+        replacement = undoText
+      }
+      // Never split a surrogate pair; the editor never does either.
+      range = ns.rangeOfComposedCharacterSequences(for: range)
+      guard NSMaxRange(range) <= length else { continue }
+      let removed = ns.substring(with: range)
+      storage.replaceCharacters(in: range, with: replacement)
+      inverse = (
+        NSRange(location: range.location, length: (replacement as NSString).length), removed
+      )
+      if content.cachedFenceLineRanges == nil {
+        warm()
+        guard content.cachedFenceLineRanges != nil else {
+          return XCTFail("the cache could not be re-warmed after edit \(step)")
+        }
+      }
+      guard
+        content.cachedFenceLineRanges == Self.scanFenceLines(in: storage.string as NSString)
+      else {
+        return XCTFail("cached fences drifted from the text after edit \(step) at \(range)")
+      }
+    }
+  }
+
+  /// Every line whose content starts with ``` (after spaces), as `lineRange`s —
+  /// the definition the storage's own scan uses.
+  private static func scanFenceLines(in string: NSString) -> [NSRange] {
+    var fences: [NSRange] = []
+    var location = 0
+    while location < string.length {
+      let line = string.lineRange(for: NSRange(location: location, length: 0))
+      var start = 0
+      var end = 0
+      var contentsEnd = 0
+      string.getLineStart(&start, end: &end, contentsEnd: &contentsEnd, for: line)
+      let content = string.substring(
+        with: NSRange(location: start, length: contentsEnd - start)
+      ).trimmingCharacters(in: .whitespaces)
+      if content.hasPrefix("```") { fences.append(line) }
+      location = NSMaxRange(line)
+    }
+    return fences
+  }
+
   /// Decision (d), settled by measurement rather than taste: the first chunk
   /// rides the chunk budget, not the 70 ms typing debounce the previous cut
   /// reused. The viewport is already repainted synchronously by then, so nothing

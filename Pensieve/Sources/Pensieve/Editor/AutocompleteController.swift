@@ -50,6 +50,11 @@ final class AutocompleteController: ObservableObject {
   // on every keystroke cannot succeed. cancel() clears the latch so the user
   // keeps a deliberate retry path.
   private var engineUnavailable = false
+  /// Completion requests whose task has made its final hop back to the main
+  /// actor — published, discarded as stale, cancelled or failed. Tests wait on
+  /// it to know a request is OVER, which "a value was published" cannot tell
+  /// them for a request that is supposed to publish nothing.
+  private(set) var settledRequestCount = 0
   private var engineUnavailableDetail: String?
 
   init(
@@ -145,7 +150,10 @@ final class AutocompleteController: ObservableObject {
         try Task.checkCancellation()
         // Resolve through the weak reference without retaining the controller
         // across the provider await. This lets deinit cancel a hung request.
-        guard let backend = self?.resolveCompletionBackend() else { return }
+        guard let backend = self?.resolveCompletionBackend() else {
+          await MainActor.run { [weak self] in self?.settledRequestCount += 1 }
+          return
+        }
         let produced: AICandidate
         if let sessionBackend = backend as? any SessionAutocompleteCompleting {
           produced = try await sessionBackend.complete(
@@ -171,6 +179,7 @@ final class AutocompleteController: ObservableObject {
 
         await MainActor.run { [weak self] in
           guard let self else { return }
+          self.settledRequestCount += 1
           guard self.requestID == currentRequestID else { return }
           self.completionTask = nil
           if produced.invalidatedOpaqueContinuation {
@@ -195,7 +204,9 @@ final class AutocompleteController: ObservableObject {
         }
       } catch is CancellationError {
         await MainActor.run { [weak self] in
-          guard let self, self.requestID == currentRequestID else { return }
+          guard let self else { return }
+          self.settledRequestCount += 1
+          guard self.requestID == currentRequestID else { return }
           self.completionTask = nil
         }
       } catch {
@@ -203,6 +214,7 @@ final class AutocompleteController: ObservableObject {
         let latchesUnavailable = Self.isTypedUnavailable(error)
         await MainActor.run { [weak self] in
           guard let self else { return }
+          self.settledRequestCount += 1
           // Every completion outcome is request-scoped. In particular, a
           // cancelled request must never silently re-arm the unavailable latch
           // after cancel() opened the explicit retry path.

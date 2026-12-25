@@ -25,6 +25,14 @@ final class AutocompleteControllerTests: XCTestCase {
     }
   }
 
+  /// Runs every block already queued on the main queue (FIFO) by queueing one
+  /// more and waiting for it. The timeout bounds only a failure.
+  private func drainMainQueue() async {
+    let drained = expectation(description: "main queue drained")
+    DispatchQueue.main.async { drained.fulfill() }
+    await fulfillment(of: [drained], timeout: 10)
+  }
+
   func testTypingPauseYieldsSuggestion() async {
     let engine = StubAutocompleteBackend(completionHandler: { prefix, maxTokens in
       XCTAssertEqual(prefix, "hello")
@@ -45,21 +53,33 @@ final class AutocompleteControllerTests: XCTestCase {
   }
 
   func testNewKeystrokeSuppressesPriorCompletion() async {
+    // Ordered by gates and conditions, not durations: the stale request is held
+    // inside the provider until the fresh one has published, then released, so
+    // "stale answers last" is guaranteed instead of hoped for under load.
+    let staleStarted = expectation(description: "stale completion started")
+    let staleGate = AsyncGate()
+    let staleReturned = AttemptCounter()
     let engine = StubAutocompleteBackend(completionHandler: { prefix, _ in
       if prefix == "alpha" {
-        await nonCancellableSleep(nanoseconds: 150_000_000)
+        staleStarted.fulfill()
+        await staleGate.wait()
+        staleReturned.increment()
         return " stale"
       }
-      await nonCancellableSleep(nanoseconds: 10_000_000)
       return " fresh"
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 10_000_000)
 
     controller.textDidChange(prefix: "alpha")
-    try? await Task.sleep(nanoseconds: 30_000_000)
+    await fulfillment(of: [staleStarted], timeout: 10)
     controller.textDidChange(prefix: "alpha b")
+    await waitUntil { controller.suggestion == " fresh" }
 
-    try? await Task.sleep(nanoseconds: 260_000_000)
+    await staleGate.open()
+    await waitUntil { staleReturned.value == 1 }
+    // Both requests OVER — the stale one included, whatever it would have done
+    // on its last hop — not merely one main-queue turn later.
+    await waitUntil { controller.settledRequestCount == 2 }
 
     XCTAssertEqual(controller.suggestion, " fresh")
     XCTAssertNotEqual(controller.suggestion, " stale")
@@ -778,8 +798,15 @@ final class AutocompleteControllerTests: XCTestCase {
     XCTAssertTrue(surface.textView.hasMarkedText())
     XCTAssertEqual(surface.textView.selectedRange().length, 0)
 
+    // The request is OVER (its last main-actor hop has run), then drain twice:
+    // the ghost render is two main-queue hops after the publication — the
+    // `.receive(on: .main)` sink, which queues `scheduleAutocompleteRender`'s own
+    // `main.async`. Each drain runs everything queued before it, so the second
+    // one runs the render block the first one let the sink enqueue.
     surface.autocompleteController.textDidChange(prefix: "hello")
-    try? await Task.sleep(nanoseconds: 250_000_000)
+    await waitUntil { surface.autocompleteController.settledRequestCount == 1 }
+    await drainMainQueue()
+    await drainMainQueue()
 
     XCTAssertEqual(surface.autocompleteController.suggestion, " world")
     XCTAssertFalse(
@@ -985,8 +1012,11 @@ final class AutocompleteControllerTests: XCTestCase {
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 10_000_000)
 
+    // Wait for the publication itself, not a duration: the suggestion travels a
+    // debounce, a detached task and a `MainActor` hop, so a fixed 100 ms only
+    // asked how loaded the machine was (CI run 31791442752 read `nil` here).
     controller.textDidChange(prefix: "hello")
-    try? await Task.sleep(nanoseconds: 100_000_000)
+    await waitUntil { controller.suggestion != nil }
 
     XCTAssertEqual(controller.suggestion, " world")
   }
