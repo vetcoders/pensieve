@@ -102,7 +102,48 @@ final class MarkdownTextStorage: NSTextContentStorage {
 
   /// Whether a sweep still has ranges to paint. Exposed so a pin can land an
   /// edit at a moment that is provably MID-sweep instead of guessing a delay.
-  var isRethemeSweepInFlight: Bool { rethemeSweepCursor != nil }
+  var isRethemeSweepInFlight: Bool { rethemeSweepCursor != nil || !clearingSteps.isEmpty }
+
+  // MARK: Clearing phase of the sweep
+
+  /// Work the sweep does BEFORE it paints, in order: strip the old colouring
+  /// off a range back to front, or paint the viewport. See `startRethemeSweep`.
+  enum SweepStep: Equatable {
+    case clear(NSRange)
+    case paintViewport(NSRange)
+  }
+
+  /// Pending clearing-phase steps; empty once the painting phase runs.
+  private(set) var clearingSteps: [SweepStep] = []
+
+  /// Everything from this offset to the end of the document carries no old
+  /// colouring any more (it is cleared, or already painted). Painting at or
+  /// after it is cheap; `nil` when nothing has been cleared yet.
+  private var clearedFrom: Int?
+
+  /// The last viewport painted ahead of the sweep, so a still viewport is not
+  /// repainted on every tick.
+  private var lastViewportPaint: NSRange?
+
+  /// Characters one clearing step strips. Back to front, every run behind the
+  /// block is already a single cleared run, so a block costs its own runs only:
+  /// measured linear, 0.4 s for a coloured 3 MB debug document in total, where
+  /// the same strip done front to back took 18 s.
+  static let clearingBlockLength = 4_096
+
+  /// Pins only: when set, every scoped repaint counts the attribute runs that
+  /// lie AFTER the range it paints (capped at `tailRunCountCap`) into
+  /// `mostRunsBehindAPaint`.
+  ///
+  /// That count, not the length of the range, is what a repaint costs on a
+  /// coloured document: `NSTextStorage` keeps its runs in one contiguous array,
+  /// and every attribute change that splits or merges a run moves the whole rest
+  /// of it. A chunk of 2048 characters measured 0.6 ms at the end of a coloured
+  /// 3 MB document and 30 ms at its start. The count is off in production
+  /// because it is itself a walk over those runs.
+  var measuresRunsBehindPaints = false
+  private(set) var mostRunsBehindAPaint = 0
+  static let tailRunCountCap = 5_000
 
   /// Wall time one chunk of the deferred sweep may spend on the main thread.
   ///
@@ -367,8 +408,7 @@ final class MarkdownTextStorage: NSTextContentStorage {
 
     let scope = codeBlockAwareScope(
       for: scopedHighlightRange(for: viewportRange, in: string))
-    refreshHighlighting(in: scope)
-    startRethemeSweep()
+    startRethemeSweep(viewport: scope.range)
   }
 
   /// Starts (or restarts) the deferred sweep that carries the new palette across
@@ -382,26 +422,144 @@ final class MarkdownTextStorage: NSTextContentStorage {
   ///
   /// So the pass is cut into chunks sized from a TIME budget — one frame — and
   /// each chunk rides its own timer, yielding the main thread in between. The
-  /// document is swept front to back; the viewport region is re-covered on the
+  /// document is painted front to back; the viewport region is re-covered on the
   /// way past, which is wasted work but never a wrong colour, and it keeps the
   /// cursor arithmetic to a single monotonic offset.
+  ///
+  /// Chunking alone did not bound a chunk on a document that is ALREADY
+  /// coloured — a skin switch after the open, the debounce after a fence edit.
+  /// `NSTextStorage` keeps attribute runs in one contiguous array and every
+  /// change that splits or merges a run moves all the runs behind it, so a chunk
+  /// painted in front of the old colouring cost in proportion to the document:
+  /// 2048 characters took 4.7 ms on a coloured 600 KB note and 22–87 ms on 3 MB.
+  /// The sweep therefore first CLEARS the old colouring, back to front so every
+  /// block has an already-cleared tail, leaving the viewport untouched; paints
+  /// the viewport as soon as the text after it is cleared; clears the text before
+  /// it; and only then paints front to back, always against a cleared tail.
+  /// Text off screen shows the new skin's base style, not the old skin's colours,
+  /// until the sweep reaches it. Ranges that carry a single run already (a fresh
+  /// open) need no clearing, so the open path paints its viewport at once, as
+  /// before. Clearing as much of the text after the viewport as one budget allows
+  /// happens inline, so an ordinary document still repaints its viewport in the
+  /// same turn.
   ///
   /// Restarting cancels whatever is in flight, so a burst of skin switches
   /// leaves exactly one sweep — the coalescing the previous cut got from
   /// cancelling its single work item.
-  private func startRethemeSweep() {
+  private func startRethemeSweep(viewport: NSRange) {
     rethemeWorkItem?.cancel()
-    rethemeSweepCursor = 0
+    rethemeWorkItem = nil
+    rethemeSweepCursor = nil
+    clearingSteps = []
+    clearedFrom = nil
+    lastViewportPaint = nil
     rethemeChunkCount = 0
     longestRethemeChunkDuration = 0
     longestRethemeChunkLength = 0
+    guard let textStorage = textStorage else { return }
+
+    let length = textStorage.length
+    let hole = clampedRange(viewport, textLength: length)
+    let before = NSRange(location: 0, length: hole.location)
+    var after = NSRange(location: NSMaxRange(hole), length: length - NSMaxRange(hole))
+
+    if carriesOneRun(after, in: textStorage) {
+      after.length = 0
+      clearedFrom = NSMaxRange(hole)
+    } else {
+      let started = Date()
+      while after.length > 0, Date().timeIntervalSince(started) < rethemeChunkTimeBudget {
+        after = clearLastBlock(of: after, in: textStorage)
+      }
+    }
+    if after.length == 0 {
+      paintViewport(hole)
+    } else {
+      clearingSteps = [.clear(after), .paintViewport(hole)]
+    }
+    if !carriesOneRun(before, in: textStorage) {
+      clearingSteps.append(.clear(before))
+    }
+    if clearingSteps.isEmpty {
+      rethemeSweepCursor = 0
+    }
     scheduleNextRethemeChunk()
+  }
+
+  /// Whether `range` is a single attribute run — nothing to clear. Stops at the
+  /// first run boundary, so it is cheap either way.
+  private func carriesOneRun(_ range: NSRange, in textStorage: NSTextStorage) -> Bool {
+    guard range.length > 0 else { return true }
+    var run = NSRange()
+    _ = textStorage.attributes(at: range.location, longestEffectiveRange: &run, in: range)
+    return NSMaxRange(run) >= NSMaxRange(range)
+  }
+
+  /// Strips the old colouring off the last block of `range`; returns the rest.
+  private func clearLastBlock(of range: NSRange, in textStorage: NSTextStorage) -> NSRange {
+    let range = clampedRange(range, textLength: textStorage.length)
+    guard range.length > 0 else { return range }
+    let start = max(range.location, NSMaxRange(range) - Self.clearingBlockLength)
+    let block = NSRange(location: start, length: NSMaxRange(range) - start)
+    textStorage.beginEditing()
+    highlighter.resetBaseAttributes(textStorage, range: block)
+    textStorage.endEditing()
+    clearedFrom = min(clearedFrom ?? start, start)
+    return NSRange(location: range.location, length: start - range.location)
+  }
+
+  private func paintViewport(_ range: NSRange) {
+    let scope = codeBlockAwareScope(for: range)
+    refreshHighlighting(in: scope)
+    lastViewportPaint = scope.range
+    if let cleared = clearedFrom, cleared <= NSMaxRange(scope.range) {
+      clearedFrom = min(cleared, scope.range.location)
+    } else if clearedFrom == nil, NSMaxRange(scope.range) >= (textStorage?.length ?? 0) {
+      clearedFrom = scope.range.location
+    }
+  }
+
+  /// One clearing-phase step: a block of a `.clear`, or the viewport paint.
+  private func advanceClearing(in textStorage: NSTextStorage) {
+    guard let step = clearingSteps.first else { return }
+    switch step {
+    case .clear(let range):
+      let rest = clearLastBlock(of: range, in: textStorage)
+      if rest.length == 0 {
+        clearingSteps.removeFirst()
+      } else {
+        clearingSteps[0] = .clear(rest)
+      }
+    case .paintViewport(let range):
+      clearingSteps.removeFirst()
+      paintViewport(clampedRange(range, textLength: textStorage.length))
+    }
+  }
+
+  /// Paints what is on screen now when that is cheap: during the painting phase
+  /// anywhere not painted yet, during clearing only in the already-cleared tail.
+  /// This is what gives a scroll in the middle of a sweep its priority.
+  private func paintVisibleIfCheap(in textStorage: NSTextStorage) {
+    guard let visible = visibleRangeProvider?() else { return }
+    let length = textStorage.length
+    let range = clampedRange(visible, textLength: length)
+    guard range.length > 0 else { return }
+    if let last = lastViewportPaint, NSIntersectionRange(last, range) == range { return }
+    if let cursor = rethemeSweepCursor, NSMaxRange(range) <= cursor { return }
+    if !clearingSteps.isEmpty {
+      guard let cleared = clearedFrom, range.location >= cleared else { return }
+    }
+    let string = textStorage.string as NSString
+    paintViewport(scopedHighlightRange(for: range, in: string))
   }
 
   private func cancelRethemeSweep() {
     rethemeWorkItem?.cancel()
     rethemeWorkItem = nil
     rethemeSweepCursor = nil
+    clearingSteps = []
+    clearedFrom = nil
+    lastViewportPaint = nil
   }
 
   /// A chunk is scheduled on a TIMER, never `main.async`. Blocks enqueued on the
@@ -425,10 +583,26 @@ final class MarkdownTextStorage: NSTextContentStorage {
 
   private func applyNextRethemeChunk() {
     rethemeWorkItem = nil
-    guard let cursor = rethemeSweepCursor, let textStorage = textStorage else {
-      rethemeSweepCursor = nil
+    guard let textStorage = textStorage else {
+      cancelRethemeSweep()
       return
     }
+    if !clearingSteps.isEmpty {
+      let started = Date()
+      repeat {
+        advanceClearing(in: textStorage)
+      } while !clearingSteps.isEmpty && Date().timeIntervalSince(started) < rethemeChunkTimeBudget
+      paintVisibleIfCheap(in: textStorage)
+      longestRethemeChunkDuration = max(
+        longestRethemeChunkDuration, Date().timeIntervalSince(started))
+      if clearingSteps.isEmpty {
+        rethemeSweepCursor = 0
+      }
+      scheduleNextRethemeChunk()
+      return
+    }
+    guard let cursor = rethemeSweepCursor else { return }
+    paintVisibleIfCheap(in: textStorage)
 
     let string = textStorage.string as NSString
     guard cursor < string.length else {
@@ -568,6 +742,8 @@ final class MarkdownTextStorage: NSTextContentStorage {
       let rebased = editedRange.location <= cursor ? max(0, cursor + delta) : cursor
       rethemeSweepCursor = min(rebased, textStorage?.length ?? rebased)
     }
+    // The clearing phase holds offsets too; they move with the text the same way.
+    rebaseClearingState(editedRange: editedRange, delta: delta)
     if requiresFullRefresh {
       pendingRequiresFullRefresh = true
       pendingHighlightRange = nil
@@ -606,6 +782,30 @@ final class MarkdownTextStorage: NSTextContentStorage {
     highlightWorkItem = workItem
     DispatchQueue.main.asyncAfter(
       deadline: .now() + Self.highlightRefreshDelay, execute: workItem)
+  }
+
+  private func rebaseClearingState(editedRange: NSRange, delta: Int) {
+    guard delta != 0 else { return }
+    let textLength = textStorage?.length ?? 0
+    func moved(_ range: NSRange) -> NSRange {
+      var range = range
+      if editedRange.location <= range.location {
+        range.location = max(0, range.location + delta)
+      } else if editedRange.location < NSMaxRange(range) {
+        range.length = max(0, range.length + delta)
+      }
+      return clampedRange(range, textLength: textLength)
+    }
+    clearingSteps = clearingSteps.map { step in
+      switch step {
+      case .clear(let range): return .clear(moved(range))
+      case .paintViewport(let range): return .paintViewport(moved(range))
+      }
+    }
+    if let cleared = clearedFrom, editedRange.location <= cleared {
+      clearedFrom = min(max(0, cleared + delta), textLength)
+    }
+    lastViewportPaint = lastViewportPaint.map(moved)
   }
 
   /// Shifts every cached fence line that sits AFTER the edit by `delta`.
@@ -700,7 +900,7 @@ final class MarkdownTextStorage: NSTextContentStorage {
     // absorbed rather than left running behind it. It still owes its completion
     // callback: this pass strips `.backgroundColor` document-wide exactly like
     // the last chunk would have, and the find washes have to come back.
-    let absorbedSweep = rethemeSweepCursor != nil
+    let absorbedSweep = isRethemeSweepInFlight
     cancelRethemeSweep()
     // Full refresh can follow a wholesale text replacement (document load,
     // font/syntax toggle), so invalidate the fence cache here too.
@@ -724,11 +924,27 @@ final class MarkdownTextStorage: NSTextContentStorage {
     }
   }
 
+  private func runCount(after location: Int, in textStorage: NSTextStorage) -> Int {
+    var runs = 0
+    var cursor = location
+    while cursor < textStorage.length, runs < Self.tailRunCountCap {
+      var effective = NSRange()
+      _ = textStorage.attributes(at: cursor, effectiveRange: &effective)
+      runs += 1
+      cursor = max(NSMaxRange(effective), cursor + 1)
+    }
+    return runs
+  }
+
   private func refreshHighlighting(in scope: HighlightScope) {
     guard let textStorage = textStorage else { return }
     let string = textStorage.string as NSString
     let scopedRange = clampedRange(scope.range, textLength: string.length)
     longestSynchronousHighlightLength = max(longestSynchronousHighlightLength, scopedRange.length)
+    if measuresRunsBehindPaints {
+      mostRunsBehindAPaint = max(
+        mostRunsBehindAPaint, runCount(after: NSMaxRange(scopedRange), in: textStorage))
+    }
 
     textStorage.beginEditing()
     highlighter.resetBaseAttributes(textStorage, range: scopedRange)
