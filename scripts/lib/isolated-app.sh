@@ -1626,9 +1626,9 @@ isolated_app_launchservices_registration_exists() {
 isolated_app_unregister_launchservices_identity() {
   local bundle_id="${1:-}"
   local bundle_path="${2:-}"
-  local registration_status attempt=0 quiet_since=""
+  local registration_status attempt=0 quiet_since="" census_started
   # Bash's SECONDS has whole-second resolution; a difference of 4 guarantees
-  # more than three real seconds of continuous absence.
+  # more than three real seconds between the two bounding censuses.
   local required_quiet_seconds=4
   local maximum_checks=40
   local lsregister_path
@@ -1652,8 +1652,12 @@ isolated_app_unregister_launchservices_identity() {
   # registration is persistent state, so any re-registration inside the
   # interval is still visible to the next census, and on a host whose registry
   # dump takes seconds a fixed count of censuses would hold a CPU core for
-  # minutes per cleanup.
+  # minutes per cleanup. A census observes the registry at an unknown moment
+  # between its start and its return, so the interval is bounded
+  # conservatively: it opens when the first absent census returns and is
+  # judged against the moment the latest absent census started.
   while [[ "$attempt" -lt "$maximum_checks" ]]; do
+    census_started="$SECONDS"
     if isolated_app_launchservices_registration_exists "$bundle_id"; then
       "$lsregister_path" -u "$bundle_path" >/dev/null 2>&1 || true
       quiet_since=""
@@ -1662,7 +1666,7 @@ isolated_app_unregister_launchservices_identity() {
       [[ "$registration_status" -eq 1 ]] || return 1
       if [[ -z "$quiet_since" ]]; then
         quiet_since="$SECONDS"
-      elif [[ $((SECONDS - quiet_since)) -ge "$required_quiet_seconds" ]]; then
+      elif [[ $((census_started - quiet_since)) -ge "$required_quiet_seconds" ]]; then
         return 0
       fi
     fi
