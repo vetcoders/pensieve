@@ -155,12 +155,95 @@ final class MarkdownTextStorage: NSTextContentStorage {
   /// changes when an edit touches a fence line, which the `requiresFullRefresh`
   /// path already detects, so we rebuild the cache there and reuse it for plain
   /// keystrokes. `nil` means "stale / not yet built" — rebuild on next use.
-  private var fenceLineRangesCache: [NSRange]?
+  private var fenceLineRangesCache: FenceLineIndex?
 
   /// Whether the fence cache is currently warm. Exposed so a pin can tell
   /// "rebased" from "dropped": both leave the colours right, but dropping puts
   /// the O(document) rescan back on every keystroke.
   var hasCachedFenceLineRanges: Bool { fenceLineRangesCache != nil }
+
+  /// The cached fence lines as they stand now, for pins that compare them with a
+  /// fresh scan. `nil` when the cache is cold. O(fences); pins only.
+  var cachedFenceLineRanges: [NSRange]? {
+    guard let cache = fenceLineRangesCache else { return nil }
+    let textLength = textStorage?.length ?? 0
+    return (0..<cache.count).map { cache.range(at: $0, textLength: textLength) }
+  }
+
+  /// Document-order fence lines with ONE pending shift: every entry from
+  /// `shiftedFrom` on reads `shiftDelta` further along than it is stored.
+  ///
+  /// Typing in one place moves the same suffix of fences keystroke after
+  /// keystroke, so that suffix's shift is accumulated here in O(log fences)
+  /// instead of rewritten entry by entry. Only an edit that lands in front of a
+  /// DIFFERENT suffix folds the pending shift into the stored entries — once
+  /// per caret move across a fence, not once per keystroke.
+  struct FenceLineIndex {
+    private(set) var stored: [NSRange]
+    private(set) var shiftedFrom: Int
+    private(set) var shiftDelta: Int
+
+    init(_ ranges: [NSRange]) {
+      stored = ranges
+      shiftedFrom = ranges.count
+      shiftDelta = 0
+    }
+
+    var count: Int { stored.count }
+
+    func location(at index: Int) -> Int {
+      stored[index].location + (index >= shiftedFrom ? shiftDelta : 0)
+    }
+
+    /// The fence at `index`, clamped into the current text the way an eager
+    /// rebase clamped it.
+    func range(at index: Int, textLength: Int) -> NSRange {
+      let location = min(max(0, location(at: index)), textLength)
+      let length = min(max(0, stored[index].length), textLength - location)
+      return NSRange(location: location, length: length)
+    }
+
+    /// Index of the first fence whose current `location` is `>= target`.
+    func lowerBound(of target: Int) -> Int {
+      var low = 0
+      var high = stored.count
+      while low < high {
+        let mid = (low + high) / 2
+        if location(at: mid) < target {
+          low = mid + 1
+        } else {
+          high = mid
+        }
+      }
+      return low
+    }
+
+    /// Moves every fence at or after `editLocation` by `delta`. Returns how many
+    /// stored entries had to be rewritten to do it.
+    mutating func shift(from editLocation: Int, by delta: Int, textLength: Int) -> Int {
+      guard delta != 0, !stored.isEmpty else { return 0 }
+      let first = lowerBound(of: editLocation)
+      guard first < stored.count else { return 0 }
+      if shiftDelta == 0 || first == shiftedFrom {
+        shiftedFrom = shiftDelta == 0 ? first : shiftedFrom
+        shiftDelta += delta
+        return 0
+      }
+      let rewritten = stored.count - shiftedFrom
+      for index in shiftedFrom..<stored.count {
+        stored[index] = range(at: index, textLength: textLength)
+      }
+      shiftedFrom = first
+      shiftDelta = delta
+      return rewritten
+    }
+  }
+
+  /// Cached fence entries that edits have had to rewrite, summed over this
+  /// storage's life. The cost of keeping the cache in step with typing, stated
+  /// as work rather than time, so a pin can tell O(1) per keystroke from
+  /// O(fences in the document) per keystroke on any machine.
+  private(set) var rebasedFenceEntryCount = 0
 
   var syntaxHighlightingEnabled: Bool = true {
     didSet {
@@ -532,14 +615,14 @@ final class MarkdownTextStorage: NSTextContentStorage {
   /// so no cached fence can STRADDLE `editedRange`. Every fence is therefore
   /// wholly before it (unmoved) or wholly after it (shifted), and the single
   /// comparison below classifies both correctly.
+  ///
+  /// The shift itself is deferred (see `FenceLineIndex`): rewriting every fence
+  /// after the caret on each keystroke made typing cost O(fences in the
+  /// document) per character.
   private func rebaseFenceLineRangesCache(editedRange: NSRange, delta: Int) {
-    guard delta != 0, var cached = fenceLineRangesCache, !cached.isEmpty else { return }
-    let textLength = textStorage?.length ?? 0
-    for index in cached.indices where cached[index].location >= editedRange.location {
-      cached[index] = clampedRange(
-        NSRange(location: max(0, cached[index].location + delta), length: cached[index].length),
-        textLength: textLength)
-    }
+    guard delta != 0, var cached = fenceLineRangesCache else { return }
+    rebasedFenceEntryCount += cached.shift(
+      from: editedRange.location, by: delta, textLength: textStorage?.length ?? 0)
     fenceLineRangesCache = cached
   }
 
@@ -752,7 +835,7 @@ final class MarkdownTextStorage: NSTextContentStorage {
     // are disjoint and sorted, so binary-search the first fence at/after
     // `result.location` and inspect only the few blocks bracketing `result`
     // instead of walking the whole document.
-    let pivot = lowerBound(of: result.location, in: fences)
+    let pivot = fences.lowerBound(of: result.location)
 
     // Candidate block-opener indices (even) near the pivot. Looking a couple of
     // pairs to each side covers a block that starts before `result` and the one
@@ -760,8 +843,8 @@ final class MarkdownTextStorage: NSTextContentStorage {
     let firstOpener = max(0, ((pivot - 2) / 2) * 2)
     var openerIndex = firstOpener
     while openerIndex + 1 < fences.count {
-      let open = fences[openerIndex]
-      let close = fences[openerIndex + 1]
+      let open = fences.range(at: openerIndex, textLength: string.length)
+      let close = fences.range(at: openerIndex + 1, textLength: string.length)
       let blockRange = NSRange(
         location: open.location,
         length: NSMaxRange(close) - open.location
@@ -816,11 +899,11 @@ final class MarkdownTextStorage: NSTextContentStorage {
   /// Returns the cached document-order fence-line ranges, rebuilding the cache
   /// with a single full-document walk if it is stale (`nil`). The rebuild only
   /// happens on full-refresh / fence-touching edits, never on plain keystrokes.
-  private func fenceLineRanges(in string: NSString) -> [NSRange] {
+  private func fenceLineRanges(in string: NSString) -> FenceLineIndex {
     if let cached = fenceLineRangesCache {
       return cached
     }
-    let computed = computeFenceLineRanges(in: string)
+    let computed = FenceLineIndex(computeFenceLineRanges(in: string))
     fenceLineRangesCache = computed
     return computed
   }
@@ -839,21 +922,6 @@ final class MarkdownTextStorage: NSTextContentStorage {
       location = NSMaxRange(lineRange)
     }
     return fences
-  }
-
-  /// Index of the first fence whose `location` is `>= target` (binary search).
-  private func lowerBound(of target: Int, in fences: [NSRange]) -> Int {
-    var low = 0
-    var high = fences.count
-    while low < high {
-      let mid = (low + high) / 2
-      if fences[mid].location < target {
-        low = mid + 1
-      } else {
-        high = mid
-      }
-    }
-    return low
   }
 
   private func editTouchesFence(
