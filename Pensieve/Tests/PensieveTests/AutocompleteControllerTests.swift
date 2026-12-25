@@ -25,6 +25,14 @@ final class AutocompleteControllerTests: XCTestCase {
     }
   }
 
+  /// Runs every block already queued on the main queue (FIFO) by queueing one
+  /// more and waiting for it. The timeout bounds only a failure.
+  private func drainMainQueue() async {
+    let drained = expectation(description: "main queue drained")
+    DispatchQueue.main.async { drained.fulfill() }
+    await fulfillment(of: [drained], timeout: 10)
+  }
+
   func testTypingPauseYieldsSuggestion() async {
     let engine = StubAutocompleteBackend(completionHandler: { prefix, maxTokens in
       XCTAssertEqual(prefix, "hello")
@@ -778,8 +786,12 @@ final class AutocompleteControllerTests: XCTestCase {
     XCTAssertTrue(surface.textView.hasMarkedText())
     XCTAssertEqual(surface.textView.selectedRange().length, 0)
 
+    // Condition, then drain: the ghost renders from a `.receive(on: .main)` sink,
+    // so once the suggestion is published its render block is already queued
+    // and one more main-queue turn has run it — no duration involved.
     surface.autocompleteController.textDidChange(prefix: "hello")
-    try? await Task.sleep(nanoseconds: 250_000_000)
+    await waitUntil { surface.autocompleteController.suggestion != nil }
+    await drainMainQueue()
 
     XCTAssertEqual(surface.autocompleteController.suggestion, " world")
     XCTAssertFalse(
@@ -985,8 +997,11 @@ final class AutocompleteControllerTests: XCTestCase {
     })
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 10_000_000)
 
+    // Wait for the publication itself, not a duration: the suggestion travels a
+    // debounce, a detached task and a `MainActor` hop, so a fixed 100 ms only
+    // asked how loaded the machine was (CI run 31791442752 read `nil` here).
     controller.textDidChange(prefix: "hello")
-    try? await Task.sleep(nanoseconds: 100_000_000)
+    await waitUntil { controller.suggestion != nil }
 
     XCTAssertEqual(controller.suggestion, " world")
   }
