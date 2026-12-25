@@ -472,7 +472,8 @@ final class LargeDocumentHighlightChunkCostTests: XCTestCase {
     pump(content, ticks: 1)
 
     XCTAssertTrue(content.isRethemeSweepInFlight, "the sweep is still far from the end")
-    let color = storage.attribute(.foregroundColor, at: lastHeading, effectiveRange: nil) as? NSColor
+    let color =
+      storage.attribute(.foregroundColor, at: lastHeading, effectiveRange: nil) as? NSColor
     XCTAssertEqual(
       color.map(srgb), srgb(PensieveTheme.ink.tokens.srcHeading.nsColor),
       "the scrolled-to heading is not in the new skin yet")

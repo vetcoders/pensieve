@@ -1110,7 +1110,6 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     textView.didChangeText()
   }
 
-
   func scheduleScrollSyncSample() {
     guard scrollSyncEnabled, scrollSyncCoordinator?.isEnabled == true else { return }
 

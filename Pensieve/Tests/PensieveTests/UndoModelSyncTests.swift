@@ -101,7 +101,8 @@ final class UndoModelSyncTests: XCTestCase {
     send("undo:", rig)
 
     XCTAssertEqual(rig.surface.textStorage.string, "hello world")
-    XCTAssertEqual(rig.appState.documentSession.text, "hello world", "the model kept the undone '!'")
+    XCTAssertEqual(
+      rig.appState.documentSession.text, "hello world", "the model kept the undone '!'")
     XCTAssertEqual(rig.surface.textView.selectedRange(), NSRange(location: 11, length: 0))
     rig.store.save(appState: rig.appState)
     XCTAssertEqual(disk(rig), "hello world")
