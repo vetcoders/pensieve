@@ -527,4 +527,39 @@ final class LargeDocumentHighlightChunkCostTests: XCTestCase {
     pump(MarkdownTextStorage(), ticks: 1_000)
     XCTAssertTrue(queued.isEmpty)
   }
+
+  /// ⌘Z in the middle of the clearing phase, through a real editor surface and
+  /// its undo manager: the end result is the sweep of the restored text.
+  func testAnUndoDuringTheSweepEndsWithTheAttributesOfAFreshSweep() throws {
+    let original = makeColourableDocument()
+    let surface = MarkdownEditorSurface(text: original, fontSize: 14)
+    let content = surface.textContentStorage
+    let storage = surface.textStorage
+    content.scheduleRethemeChunk = { [weak self] _, work in self?.queued.append(work) }
+    defer { content.scheduleRethemeChunk = MarkdownTextStorage.timerRethemeChunkScheduler }
+    content.tokens = PensieveTheme.parchment.tokens
+    content.refreshHighlighting()
+    queued.removeAll()
+
+    let manager = try XCTUnwrap(surface.textView.undoManager)
+    manager.groupsByEvent = false
+    let middle = (storage.string as NSString).range(
+      of: "prose", range: NSRange(location: storage.length / 2, length: storage.length / 2)
+    ).location
+    manager.beginUndoGrouping()
+    surface.textView.setSelectedRange(NSRange(location: middle, length: 0))
+    surface.textView.insertText("typed 🙂 ", replacementRange: NSRange(location: middle, length: 0))
+    manager.endUndoGrouping()
+
+    content.visibleRangeProvider = { NSRange(location: 0, length: 2_000) }
+    content.rethemeChunkTimeBudget = 0
+    content.tokens = PensieveTheme.ink.tokens
+    pump(content, ticks: 4)
+    XCTAssertTrue(content.isRethemeSweepInFlight, "precondition: undo lands mid-sweep")
+    manager.undo()
+    pump(content)
+
+    XCTAssertEqual(storage.string, original)
+    assertSameAttributesAsAFreshSweep(storage, skin: .ink)
+  }
 }
