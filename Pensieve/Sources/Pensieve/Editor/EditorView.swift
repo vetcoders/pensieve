@@ -1047,6 +1047,11 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
   /// identity check against the manager this editor currently undoes through is
   /// the whole filter: it is re-read per notification, so it follows the surface
   /// from the windowless fallback manager to whichever window hosts it.
+  ///
+  /// This is the ONLY undo invalidation. An undo posts no
+  /// `NSText.didChangeNotification` — measured windowless and window-hosted,
+  /// synchronously and after a run-loop turn — so `textDidChange` never runs
+  /// with `isUndoing` set, and the check that used to sit there was dead.
   @objc private func editorWillUndo(_ notification: Notification) {
     guard notification.object as? UndoManager === textView.undoManager else { return }
     autocompleteController.invalidateContinuation()
@@ -1091,9 +1096,6 @@ final class MarkdownEditorSurface: NSObject, NSTextViewDelegate {
     // `updateNSView` pass answer "unchanged" from identity instead of a scan.
     recordSyncedText(latestText)
     documentRevision &+= 1
-    if textView.undoManager?.isUndoing == true {
-      autocompleteController.invalidateContinuation()
-    }
     invalidateAutocomplete()
     onTextChanged?(latestText)
     if aiAutocompleteEnabled {
