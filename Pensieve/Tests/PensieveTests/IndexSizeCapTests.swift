@@ -158,7 +158,8 @@ final class IndexSizeCapTests: XCTestCase {
     let store = makeTestDocumentStore(indexDatabase: database, bookmarkStore: bookmarks)
 
     let noteURL = sandbox.root.appendingPathComponent("multibyte-utf8.md").standardizedFileURL
-    try "# UTF8Note\n\nutf8priorindexedneedle\n".write(to: noteURL, atomically: true, encoding: .utf8)
+    try "# UTF8Note\n\nutf8priorindexedneedle\n".write(
+      to: noteURL, atomically: true, encoding: .utf8)
     let noteRef = DocumentRef(id: noteURL, isAdHoc: true)
 
     let appState = AppState()
@@ -218,7 +219,7 @@ final class IndexSizeCapTests: XCTestCase {
 
     let wsID = WorkspaceIdentity.make(rootURL: workspace, bookmarkData: nil).workspaceID
     let seeder = try DatabaseQueue(path: sandbox.databaseURL.path)
-    try seeder.write { db in
+    try await seeder.write { db in
       try db.execute(
         sql: """
           INSERT INTO workspaces (workspace_id, canonical_path, first_seen_at, last_seen_at, status)
@@ -371,7 +372,8 @@ final class IndexSizeCapTests: XCTestCase {
     try seeder.close()
 
     // Confirm both rows are present in FTS5 before the v7 purge migration runs.
-    XCTAssertEqual(try ftsMatchCount(for: "postbm25exactboundaryneedle", in: sandbox.databaseURL), 1)
+    XCTAssertEqual(
+      try ftsMatchCount(for: "postbm25exactboundaryneedle", in: sandbox.databaseURL), 1)
     XCTAssertEqual(try ftsMatchCount(for: "postbm25overbyoneneedle", in: sandbox.databaseURL), 1)
 
     let appState = AppState()
@@ -459,14 +461,15 @@ final class IndexSizeCapTests: XCTestCase {
     XCTAssertEqual(measurement.updateCount, documentCount)
     XCTAssertLessThan(
       measurement.backfillDelta, 128 * 1024 * 1024,
-      "heading backfill over 250 × 1 MiB rows must materialize one body at a time, not batch 250+ MiB")
+      "heading backfill over 250 × 1 MiB rows must materialize one body at a time, not batch 250+ MiB"
+    )
 
     let reader = try DatabaseQueue(path: databaseURL.path)
     defer { try? reader.close() }
-    let firstHeading = try reader.read { db in
+    let firstHeading = try await reader.read { db in
       try String.fetchOne(db, sql: "SELECT headings FROM documents WHERE path = 'doc-0.md'")
     }
-    let lastHeading = try reader.read { db in
+    let lastHeading = try await reader.read { db in
       try String.fetchOne(
         db, sql: "SELECT headings FROM documents WHERE path = 'doc-\(documentCount - 1).md'")
     }

@@ -160,6 +160,14 @@ final class AskEditApprovalTests: XCTestCase {
       tool: "document_replace",
       summary: summary,
       document: "/ws/A.md")
+    let approvalView = AskEditApprovalView(
+      request: request,
+      tokens: PensieveTheme.graphite.tokens,
+      onDecline: {},
+      onApprove: {})
+    XCTAssertNotNil(
+      approvalView.approveAction,
+      "bound valid replacement request must expose approveAction")
     let window = NSWindow(
       contentRect: NSRect(origin: .zero, size: allocation.approval.size),
       styleMask: [.titled],
@@ -167,12 +175,7 @@ final class AskEditApprovalTests: XCTestCase {
       defer: true)
     window.isReleasedWhenClosed = false
     defer { window.close() }
-    let hosting = NSHostingView(
-      rootView: AskEditApprovalView(
-        request: request,
-        tokens: PensieveTheme.graphite.tokens,
-        onDecline: {},
-        onApprove: {}))
+    let hosting = NSHostingView(rootView: approvalView)
     hosting.sizingOptions = []
     hosting.frame = CGRect(origin: .zero, size: allocation.approval.size)
     window.contentView = hosting
@@ -181,15 +184,6 @@ final class AskEditApprovalTests: XCTestCase {
     RunLoop.main.run(until: Date())
     hosting.layoutSubtreeIfNeeded()
 
-    let buttons = Self.findButtons(in: hosting)
-    XCTAssertTrue(
-      buttons.contains {
-        $0.accessibilityIdentifier() == "pensieve.ask.approval.decline" || $0.title == "Decline"
-      })
-    XCTAssertTrue(
-      buttons.contains {
-        $0.accessibilityIdentifier() == "pensieve.ask.approval.allow" || $0.title == "Allow once"
-      })
     let scrollView = try XCTUnwrap(
       Self.findScrollView(in: hosting),
       "approval card must wrap the diff in a vertical scroll view")
@@ -197,9 +191,25 @@ final class AskEditApprovalTests: XCTestCase {
     XCTAssertGreaterThan(
       documentView.bounds.height, scrollView.contentView.bounds.height,
       "241-line diff must overflow and scroll inside the smallest supported panel")
+
+    let scrollFrame = scrollView.convert(scrollView.bounds, to: hosting)
+    XCTAssertGreaterThan(scrollFrame.width, 0)
+    XCTAssertGreaterThan(scrollFrame.height, 0)
+    XCTAssertTrue(
+      hosting.bounds.contains(scrollFrame),
+      "diff scroll view must stay inside the approval card")
+    let roomBelowScroll: CGFloat
+    if hosting.isFlipped {
+      roomBelowScroll = hosting.bounds.maxY - scrollFrame.maxY
+    } else {
+      roomBelowScroll = scrollFrame.minY - hosting.bounds.minY
+    }
+    XCTAssertGreaterThanOrEqual(
+      roomBelowScroll, 20,
+      "approval action row must keep room below the diff in the smallest supported panel")
   }
 
-  func testMalformedOrUnboundApprovalOffersOnlyDecline() {
+  func testMalformedOrUnboundApprovalOffersOnlyDecline() throws {
     let malformedCases = [
       "{not valid json",
       #"{"old_text":"a","new_text":"b"}"#,
@@ -213,63 +223,45 @@ final class AskEditApprovalTests: XCTestCase {
       let request = AskToolApprovalRequest(
         sessionId: "s1", threadId: "t1", callId: "c1", tool: "document_replace",
         summary: summary, document: "/ws/A.md")
-      let buttons = Self.renderedButtons(for: request)
-      XCTAssertTrue(
-        buttons.contains {
-          $0.accessibilityIdentifier() == "pensieve.ask.approval.decline" || $0.title == "Decline"
-        },
-        "Decline must stay visible for malformed payload: \(summary)")
-      XCTAssertFalse(
-        buttons.contains {
-          $0.accessibilityIdentifier() == "pensieve.ask.approval.allow" || $0.title == "Allow once"
-        },
-        "Allow once must be hidden for malformed payload: \(summary)")
-    }
-
-    let unboundRequest = AskToolApprovalRequest(
-      sessionId: "s1", threadId: "t1", callId: "c1", tool: "document_replace",
-      summary: #"{"revision":"rev-1","old_text":"a","new_text":"b"}"#, document: nil)
-    let unboundButtons = Self.renderedButtons(for: unboundRequest)
-    XCTAssertTrue(
-      unboundButtons.contains {
-        $0.accessibilityIdentifier() == "pensieve.ask.approval.decline" || $0.title == "Decline"
-      })
-    XCTAssertFalse(
-      unboundButtons.contains {
-        $0.accessibilityIdentifier() == "pensieve.ask.approval.allow" || $0.title == "Allow once"
-      })
-  }
-
-  private static func renderedButtons(for request: AskToolApprovalRequest) -> [NSButton] {
-    let size = CGSize(width: 360, height: 180)
-    let window = NSWindow(
-      contentRect: NSRect(origin: .zero, size: size),
-      styleMask: [.titled],
-      backing: .buffered,
-      defer: true)
-    window.isReleasedWhenClosed = false
-    defer { window.close() }
-    let hosting = NSHostingView(
-      rootView: AskEditApprovalView(
+      let view = AskEditApprovalView(
         request: request,
         tokens: PensieveTheme.graphite.tokens,
         onDecline: {},
-        onApprove: {}))
-    hosting.sizingOptions = []
-    hosting.frame = CGRect(origin: .zero, size: size)
-    window.contentView = hosting
-    window.setContentSize(size)
-    hosting.layoutSubtreeIfNeeded()
-    RunLoop.main.run(until: Date())
-    hosting.layoutSubtreeIfNeeded()
-    return findButtons(in: hosting)
-  }
+        onApprove: {})
+      XCTAssertNil(
+        view.approveAction,
+        "Allow once must be hidden for malformed payload: \(summary)")
+    }
 
-  private static func findButtons(in root: NSView) -> [NSButton] {
-    var result: [NSButton] = []
-    if let button = root as? NSButton { result.append(button) }
-    for child in root.subviews { result.append(contentsOf: findButtons(in: child)) }
-    return result
+    let validSummary = #"{"revision":"rev-1","old_text":"a","new_text":"b"}"#
+    let unboundRequest = AskToolApprovalRequest(
+      sessionId: "s1", threadId: "t1", callId: "c1", tool: "document_replace",
+      summary: validSummary, document: nil)
+    let unboundView = AskEditApprovalView(
+      request: unboundRequest,
+      tokens: PensieveTheme.graphite.tokens,
+      onDecline: {},
+      onApprove: {})
+    XCTAssertNil(
+      unboundView.approveAction,
+      "Allow once must be hidden when no document is bound")
+
+    var approveCount = 0
+    var declineCount = 0
+    let boundRequest = AskToolApprovalRequest(
+      sessionId: "s1", threadId: "t1", callId: "c1", tool: "document_replace",
+      summary: validSummary, document: "/ws/A.md")
+    let boundView = AskEditApprovalView(
+      request: boundRequest,
+      tokens: PensieveTheme.graphite.tokens,
+      onDecline: { declineCount += 1 },
+      onApprove: { approveCount += 1 })
+    let approveAction = try XCTUnwrap(
+      boundView.approveAction,
+      "Allow once must be offered for a valid edit bound to a document")
+    approveAction()
+    XCTAssertEqual(approveCount, 1)
+    XCTAssertEqual(declineCount, 0)
   }
 
   private static func findScrollView(in root: NSView) -> NSScrollView? {

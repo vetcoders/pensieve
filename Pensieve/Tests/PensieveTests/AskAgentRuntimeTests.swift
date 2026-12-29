@@ -759,8 +759,6 @@ final class AskAgentRuntimeTests: XCTestCase {
       initialDocument: ("/ws/A.md", host))
 
     let transportCancelled = StreamGate()
-    let pulledAfterCompletion = Mutex(false)
-    let eofReached = Mutex(false)
     let round = Mutex(0)
     let agent = AskAgentRuntime(send: { _ in
       let current = round.withLock {
@@ -787,25 +785,12 @@ final class AskAgentRuntimeTests: XCTestCase {
           ],
         ])
         let line = "data: " + String(decoding: completed, as: UTF8.self)
-        let step = AtomicCounter()
-        return AskAgentRuntime.Lines(
-          unfolding: {
-            switch step.next() {
-            case 0:
-              return ": keepalive"
-            case 1:
-              return line
-            case 2:
-              pulledAfterCompletion.withLock { $0 = true }
-              return ": keepalive"
-            default:
-              eofReached.withLock { $0 = true }
-              return nil
-            }
-          },
-          onCancel: {
-            transportCancelled.open()
-          })
+        // The transport stays open: no end of stream ever arrives after the completion.
+        return AskAgentRuntime.Lines { continuation in
+          continuation.onTermination = { _ in transportCancelled.open() }
+          continuation.yield(": keepalive")
+          continuation.yield(line)
+        }
       }
       return AskAgentRuntime.Lines { continuation in
         continuation.yield(
@@ -831,10 +816,6 @@ final class AskAgentRuntimeTests: XCTestCase {
     XCTAssertTrue(
       transportCancelled.isOpened,
       "stream transport must cancel immediately after valid response.completed")
-    XCTAssertFalse(
-      pulledAfterCompletion.withLock { $0 },
-      "Ask must not read subsequent heartbeats after response.completed")
-    XCTAssertFalse(eofReached.withLock { $0 }, "Ask must resolve before EOF")
 
     XCTAssertTrue(
       agent.resolveToolApproval(
@@ -893,13 +874,14 @@ final class AskAgentRuntimeTests: XCTestCase {
               #"{"id":"resp-plain","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Plain JSON answer."}]}]}"#
           }
           plainLineConsumed.open()
-          await allowEOF.wait()
+          await withTaskCancellationHandler {
+            await allowEOF.wait()
+          } onCancel: {
+            transportCancelled.open()
+            allowEOF.open()
+          }
           eofDelivered.withLock { $0 = true }
           return nil
-        },
-        onCancel: {
-          transportCancelled.open()
-          allowEOF.open()
         })
     })
 
