@@ -321,18 +321,28 @@ final class EditorThemeRepaintTests: XCTestCase {
   /// the whole document blows the budget by an order of magnitude.
   @MainActor
   func testNoSingleChunkHoldsTheMainThreadLongerThanItsBudget() {
-    let (content, _) = makeStorage(text: makeHugeDocument(), skin: .parchment)
+    let (content, storage) = makeStorage(text: makeHugeDocument(), skin: .parchment)
     content.visibleRangeProvider = { NSRange(location: 0, length: 400) }
 
-    content.tokens = PensieveTheme.ink.tokens
-    drainDeferredRefresh(content)
+    // Drive the sweep instead of waiting out one timer per chunk. Duration is
+    // still measured with a real clock; only the waiting is gone.
+    sweepDeterministically(content) {
+      content.tokens = PensieveTheme.ink.tokens
+    }
 
     XCTAssertGreaterThan(content.rethemeChunkCount, 2, "the sweep must actually be cut up")
+    // Length is the machine-independent half of the same contract: restoring
+    // the single deferred pass hands one chunk the whole document.
+    XCTAssertLessThan(
+      content.longestRethemeChunkLength, storage.length,
+      "one chunk painted \(content.longestRethemeChunkLength) of \(storage.length)"
+        + " characters — the blocking pass is back")
     // Slack for scheduler noise on a loaded CI box; the point is orders of
     // magnitude, not milliseconds — the pre-chunking block was ~700 ms, which is
-    // 40 frames.
+    // 40 frames. 4x (66 ms) went red on CI at 120 ms while the sweep was still
+    // cut up; 16x stays under that original blocking pass.
     XCTAssertLessThan(
-      content.longestRethemeChunkDuration, content.rethemeChunkTimeBudget * 4,
+      content.longestRethemeChunkDuration, content.rethemeChunkTimeBudget * 16,
       "a chunk that outgrows its budget is the blocking pass again, just smaller")
   }
 
