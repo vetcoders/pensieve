@@ -649,10 +649,11 @@ final class IndexDatabase {
       var lastID: Int64 = 0
       while true {
         let nextID = try autoreleasepool { () throws -> Int64? in
-          guard let row = try Row.fetchOne(
-            db,
-            sql: "SELECT id, body FROM documents WHERE id > ? ORDER BY id LIMIT 1",
-            arguments: [lastID])
+          guard
+            let row = try Row.fetchOne(
+              db,
+              sql: "SELECT id, body FROM documents WHERE id > ? ORDER BY id LIMIT 1",
+              arguments: [lastID])
           else { return nil }
           let id: Int64 = row["id"]
           let body: String = row["body"]

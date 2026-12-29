@@ -2063,7 +2063,8 @@ final class TerminationQuiescenceTests: XCTestCase {
     let probeReads = Counter()
     Task { @MainActor in
       while !maintenanceFinished.isSet {
-        _ = await database.searchInBackground(query: "barrierrevalidationseed", documents: [seedRef])
+        _ = await database.searchInBackground(
+          query: "barrierrevalidationseed", documents: [seedRef])
         probeReads.increment()
       }
     }

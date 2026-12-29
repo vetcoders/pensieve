@@ -227,8 +227,7 @@ final class ProviderAPIKeyBindingTests: XCTestCase {
       "Bearer explicit-env-key")
   }
 
-  func testRedirectGuardBlocksCrossOriginSchemePortPathAndMethodRedirectsWithAPIKey() async throws
-  {
+  func testRedirectGuardBlocksCrossOriginSchemePortPathAndMethodRedirectsWithAPIKey() async throws {
     let session = URLSession(configuration: .ephemeral)
     defer { session.invalidateAndCancel() }
 
@@ -390,7 +389,8 @@ final class ProviderAPIKeyBindingTests: XCTestCase {
     // 1. Discovery
     discoveryRecorder.clear()
     await settings.discoverModels()
-    assertNoRequestCarriesKey(discoveryRecorder.all, forbiddenKey: forbiddenKey, context: "\(label) discovery")
+    assertNoRequestCarriesKey(
+      discoveryRecorder.all, forbiddenKey: forbiddenKey, context: "\(label) discovery")
 
     // Build an isolated environment pointing autocomplete/rewrite at the mutated route
     // with no explicit API key in the environment.
@@ -468,7 +468,8 @@ final class ProviderAPIKeyBindingTests: XCTestCase {
       let apiKeyHeader = request.value(forHTTPHeaderField: "x-api-key") ?? ""
       XCTAssertFalse(
         auth.contains(forbiddenKey),
-        "\(context) leaked saved key in Authorization header to \(request.url?.absoluteString ?? "")")
+        "\(context) leaked saved key in Authorization header to \(request.url?.absoluteString ?? "")"
+      )
       XCTAssertFalse(
         apiKeyHeader.contains(forbiddenKey),
         "\(context) leaked saved key in x-api-key header to \(request.url?.absoluteString ?? "")")

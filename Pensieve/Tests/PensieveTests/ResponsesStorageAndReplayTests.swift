@@ -52,9 +52,11 @@ final class ResponsesStorageAndReplayTests: XCTestCase {
     let input = try XCTUnwrap(body["input"] as? [[String: Any]])
     XCTAssertEqual(input.count, 3)
     XCTAssertEqual(input[0]["role"] as? String, "user")
-    XCTAssertEqual((input[0]["content"] as? [[String: Any]])?.first?["text"] as? String, "accepted-in-1")
+    XCTAssertEqual(
+      (input[0]["content"] as? [[String: Any]])?.first?["text"] as? String, "accepted-in-1")
     XCTAssertEqual(input[1]["role"] as? String, "assistant")
-    XCTAssertEqual((input[1]["content"] as? [[String: Any]])?.first?["text"] as? String, "accepted-out-1")
+    XCTAssertEqual(
+      (input[1]["content"] as? [[String: Any]])?.first?["text"] as? String, "accepted-out-1")
     XCTAssertEqual(input[2]["role"] as? String, "user")
   }
 
@@ -105,8 +107,10 @@ final class ResponsesStorageAndReplayTests: XCTestCase {
     try assertStoreIsJSONFalseAndNoPreviousResponseID(body)
     let input = try XCTUnwrap(body["input"] as? [[String: Any]])
     XCTAssertEqual(input.count, 3)
-    XCTAssertEqual((input[0]["content"] as? [[String: Any]])?.first?["text"] as? String, "prev-rw-in")
-    XCTAssertEqual((input[1]["content"] as? [[String: Any]])?.first?["text"] as? String, "prev-rw-out")
+    XCTAssertEqual(
+      (input[0]["content"] as? [[String: Any]])?.first?["text"] as? String, "prev-rw-in")
+    XCTAssertEqual(
+      (input[1]["content"] as? [[String: Any]])?.first?["text"] as? String, "prev-rw-out")
   }
 
   func testAPIKeyAskSetsStoreFalseAndOmitsPreviousResponseID() async throws {
@@ -363,7 +367,8 @@ final class ResponsesStorageAndReplayTests: XCTestCase {
     XCTAssertEqual(replayedCall["call_id"] as? String, "grok-call-1")
     XCTAssertEqual(replayedCall["name"] as? String, "workspace_list")
     XCTAssertEqual(replayedCall["arguments"] as? String, "{}")
-    XCTAssertNil(replayedCall["id"], "server function_call id must be stripped for stateless replay")
+    XCTAssertNil(
+      replayedCall["id"], "server function_call id must be stripped for stateless replay")
 
     let toolOutput = try XCTUnwrap(
       toolRoundInput.first { ($0["type"] as? String) == "function_call_output" })
