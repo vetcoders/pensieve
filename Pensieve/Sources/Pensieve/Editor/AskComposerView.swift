@@ -15,6 +15,7 @@ struct AskComposerView: View {
   let readinessContext: AskEndpointContext?
   var providerError: String? = nil
   var historyError: String? = nil
+  var onSaveAsNote: (([AskSelectedMessage], String?) -> Bool)? = nil
   var onSubmit: @MainActor (String) async -> Bool
 
   nonisolated static let placeholder = "Ask a question"
@@ -35,7 +36,8 @@ struct AskComposerView: View {
       error: thread.isBusy ? historyError : (thread.lastError ?? historyError),
       providerError: providerError,
       activity: thread.isPreparing ? "Preparing context…" : thread.activity,
-      identifierPrefix: Self.accessibilityPrefix
+      identifierPrefix: Self.accessibilityPrefix,
+      onSaveAsNote: onSaveAsNote
     )
     .onAppear { conversation.observe(turns: thread.turns) }
     .onChange(of: thread.turns) { _, turns in conversation.observe(turns: turns) }

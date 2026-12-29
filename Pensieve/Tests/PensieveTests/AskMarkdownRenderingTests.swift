@@ -227,4 +227,131 @@ final class AskMarkdownRenderingTests: XCTestCase {
     AskMarkdownPresentation.attachLink(plain, url: "not a destination")
     XCTAssertNil(plain.attribute(.link, at: 0, effectiveRange: nil))
   }
+
+  func testSegmentGroupingUnifiesContiguousProseAndSeparatesRichBlocks() {
+    let source = [
+      "# Heading",
+      "",
+      "First paragraph.",
+      "",
+      "- bullet one",
+      "- bullet two",
+      "",
+      "> simple quote",
+      "",
+      "---",
+      "",
+      "```swift",
+      "let a = 1",
+      "```",
+      "",
+      "After code paragraph.",
+      "",
+      "| k | v |",
+      "| - | - |",
+      "| x | y |",
+    ].joined(separator: "\n")
+
+    let document = AskMarkdownParser.parse(source)
+    let segments = AskMarkdownSegment.segments(from: document.blocks)
+    XCTAssertEqual(segments.count, 4)
+    if case .prose(let leadingProse) = segments[0].kind {
+      XCTAssertEqual(leadingProse.count, 6)
+    } else {
+      XCTFail("expected unified prose segment before code block")
+    }
+    if case .code(let lang, let body) = segments[1].kind {
+      XCTAssertEqual(lang, "swift")
+      XCTAssertEqual(body, "let a = 1")
+    } else {
+      XCTFail("expected code segment")
+    }
+    if case .prose(let trailingProse) = segments[2].kind {
+      XCTAssertEqual(trailingProse.count, 1)
+    } else {
+      XCTFail("expected prose segment between code and table")
+    }
+    if case .table(_, _, let cols) = segments[3].kind {
+      XCTAssertEqual(cols, 2)
+    } else {
+      XCTFail("expected table segment")
+    }
+  }
+
+  @MainActor
+  func testProseRendererBuildsSingleContinuousSelectableAttributedStringAndCachesIt() {
+    let source =
+      "# Title\n\nParagraph one with `code` and [link](https://example.com).\n\n- item one\n- item two\n\n> quoted"
+    let blocks = AskMarkdownParser.parse(source).blocks
+    let tokens = PensieveTheme.graphite.tokens
+    let cache = AskProseRenderCache(maxEntries: 16)
+    let fingerprint = AskProseThemeFingerprint(tokens: tokens, isDarkScheme: true)
+    let key = AskProseRenderCache.Key(
+      turnID: "turn-1",
+      revision: 1,
+      segmentIndex: 0,
+      contentDigest: AskProseRenderer.digest(of: blocks),
+      theme: fingerprint,
+      baseSize: 14)
+
+    let first = cache.attributedString(
+      for: key, blocks: blocks, tokens: tokens, baseSize: 14, isStreaming: false)
+    let second = cache.attributedString(
+      for: key, blocks: blocks, tokens: tokens, baseSize: 14, isStreaming: false)
+    XCTAssertEqual(
+      cache.buildCount, 1, "completed prose segment must reuse cached NSAttributedString")
+    XCTAssertEqual(first.string, second.string)
+    XCTAssertTrue(first.string.contains("Title"))
+    XCTAssertTrue(first.string.contains("Paragraph one with code and link."))
+    XCTAssertTrue(first.string.contains("item one"))
+    XCTAssertTrue(first.string.contains("quoted"))
+
+    // Streaming frames bypass long-lived cache storage.
+    let streamKey = AskProseRenderCache.Key(
+      turnID: "live",
+      revision: 2,
+      segmentIndex: 0,
+      contentDigest: 99,
+      theme: fingerprint,
+      baseSize: 14)
+    _ = cache.attributedString(
+      for: streamKey, blocks: blocks, tokens: tokens, baseSize: 14, isStreaming: true)
+    XCTAssertEqual(cache.count, 1, "transient streaming frames must not evict settled LRU entries")
+  }
+
+  @MainActor
+  func testProseTextViewMeasuresWrappedHeightAndPassesHitTestThroughInSelectionMode() {
+    let storage = NSTextStorage()
+    let manager = NSLayoutManager()
+    let container = NSTextContainer(
+      size: NSSize(width: 400, height: CGFloat.greatestFiniteMagnitude))
+    container.lineFragmentPadding = 0
+    container.widthTracksTextView = false
+    manager.addTextContainer(container)
+    storage.addLayoutManager(manager)
+
+    let view = AskProseTextView(
+      frame: CGRect(x: 0, y: 0, width: 320, height: 100), textContainer: container)
+    let tokens = PensieveTheme.graphite.tokens
+    let blocks = AskMarkdownParser.parse(
+      "First paragraph with enough words to wrap onto multiple lines when narrow.\n\nSecond paragraph."
+    ).blocks
+    let attributed = AskProseRenderer.attributedString(for: blocks, tokens: tokens, baseSize: 14)
+    let key = AskProseRenderCache.Key(
+      turnID: "t", revision: 1, segmentIndex: 0,
+      contentDigest: AskProseRenderer.digest(of: blocks),
+      theme: AskProseThemeFingerprint(tokens: tokens, isDarkScheme: true),
+      baseSize: 14)
+    view.applyRendered(attributed, key: key)
+
+    let wide = view.measuredSize(forWidth: 600)
+    let narrow = view.measuredSize(forWidth: 160)
+    XCTAssertGreaterThan(narrow.height, wide.height, "narrower prose must wrap taller")
+
+    view.isSelectionMode = false
+    XCTAssertTrue(view.hitTest(NSPoint(x: 10, y: 10)) === view)
+    view.isSelectionMode = true
+    XCTAssertNil(
+      view.hitTest(NSPoint(x: 10, y: 10)), "selection mode lets card button handle clicks")
+  }
 }

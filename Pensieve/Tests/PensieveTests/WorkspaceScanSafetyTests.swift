@@ -249,6 +249,70 @@ final class WorkspaceScanSafetyTests: XCTestCase {
     XCTAssertNil(appState.workspaceActivity)
   }
 
+  func testScannerAndWatcherFilterSkipHeavyGeneratedDirectoriesAndBundles() throws {
+    let root = try makeTemporaryFolder(prefix: "PensieveHeavyNoiseDirs")
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let kept = root.appendingPathComponent("notes/kept.md")
+    try FileManager.default.createDirectory(
+      at: kept.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try "# Kept".write(to: kept, atomically: true, encoding: .utf8)
+
+    let noisyDirs = [
+      ".git/hooks",
+      ".venv/lib",
+      "venv/lib",
+      ".Trash/deleted",
+      ".build/debug",
+      "target/debug",
+      "DerivedData/Build",
+      "node_modules/pkg",
+      "Pods/Spec",
+      "Carthage/Build",
+      "__pycache__",
+      "App.xcodeproj/xcuserdata",
+      "Workspace.xcworkspace/xcshareddata",
+      "Pensieve.app/Contents/Resources",
+      "Core.framework/Headers",
+      "Assets.xcassets/AppIcon.appiconset",
+    ]
+    for relativeDir in noisyDirs {
+      let dir = root.appendingPathComponent(relativeDir, isDirectory: true)
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+      try "# Noise".write(
+        to: dir.appendingPathComponent("ignored.md"), atomically: true, encoding: .utf8)
+    }
+
+    let scans = WorkspaceScanner.build(rootURLs: [root], exclusions: [])
+    XCTAssertEqual(scans.count, 1)
+    XCTAssertEqual(scans[0].documents.map(\.url), [kept.standardizedFileURL])
+    let nodeNames = Set(flatten(scans[0].rootNode).map(\.name))
+    for forbidden in [
+      ".git", ".venv", "venv", ".Trash", ".build", "target", "DerivedData", "node_modules",
+      "Pods", "Carthage", "__pycache__", "App.xcodeproj", "Workspace.xcworkspace", "Pensieve.app",
+      "Core.framework", "Assets.xcassets", "ignored",
+    ] {
+      XCTAssertFalse(nodeNames.contains(forbidden), "unexpected noise node \(forbidden)")
+    }
+
+    let manager = FolderManager(
+      metadataStore: temporaryMetadataStore(),
+      indexDatabase: IndexDatabase(
+        databaseURL: root.appendingPathComponent("tmp-index.db", isDirectory: false)),
+      bookmarkStore: try temporaryBookmarkStore()
+    )
+    let rootPath = FileWatcher.Event(path: root.path).path
+    let noisyEvents = noisyDirs.map {
+      FileWatcher.Event(
+        path: root.appendingPathComponent("\($0)/ignored.md").path,
+        flags: [.itemIsFile, .itemModified])
+    }
+    let keptEvent = FileWatcher.Event(path: kept.path, flags: [.itemIsFile, .itemModified])
+    let visible = manager.scannerVisibleWatcherEvents(
+      noisyEvents + [keptEvent], rootPaths: [rootPath])
+    XCTAssertEqual(visible, [keptEvent])
+  }
+
   private func retainsValidationResult(_ manager: FolderManager) -> Bool {
     // Inspect ownership without exposing a task returning a complete workspace
     // tree as production API. A completed Task retains its success value.

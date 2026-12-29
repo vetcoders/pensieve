@@ -2,7 +2,7 @@ import AppKit
 
 /// Selection names turns, never rendered blocks or clipped previews. The
 /// conversation remains the only owner of message text.
-struct AskMessageSelection: Equatable {
+struct AskMessageSelection: Equatable, Sendable {
   private(set) var isActive = false
   private(set) var ids: Set<String> = []
   private var anchor: String?
@@ -25,32 +25,83 @@ struct AskMessageSelection: Equatable {
     }
   }
 
+  /// Enters selection mode with a single message chosen (for example from a
+  /// right-click context menu).
+  mutating func selectSingle(_ id: String, in order: [String]) {
+    guard order.contains(id) else { return }
+    isActive = true
+    ids = [id]
+    anchor = id
+  }
+
+  /// Selects every turn in the full conversation order, not just the bounded
+  /// rendered viewport page.
+  mutating func selectAll(_ order: [String]) {
+    guard isActive else { return }
+    ids = Set(order)
+    anchor = order.last
+  }
+
+  mutating func clearSelection() {
+    ids.removeAll()
+    anchor = nil
+  }
+
+  func isAllSelected(in order: [String]) -> Bool {
+    !order.isEmpty && order.allSatisfy { ids.contains($0) }
+  }
+
   mutating func retain(_ validIDs: Set<String>) {
     ids.formIntersection(validIDs)
     if let anchor, !validIDs.contains(anchor) { self.anchor = nil }
   }
 }
 
-struct AskSelectedMessage: Equatable, Sendable {
-  var id: String
-  var roleLabel: String
-  var text: String
+enum AskKeyboardShortcutAction: Equatable, Sendable {
+  case copySelected
+  case selectAll
+  case cancelSelection
 }
 
-enum AskMessageCopy {
-  /// Called off the UI actor after capturing the selected canonical turns.
-  /// Keep Markdown, Unicode, line breaks and conversation order verbatim.
-  static func source(_ messages: [AskSelectedMessage]) -> String {
-    messages.map { "\($0.roleLabel):\n\($0.text)" }.joined(separator: "\n\n")
+/// Decides when the Ask message-selection keyboard shortcuts (`⌘C`, `⌘A`, `Esc`)
+/// should fire without interfering with editable text views (draft composer or
+/// main Markdown editor) or active character selection inside prose views.
+enum AskKeyboardShortcutPolicy {
+  struct Context: Equatable, Sendable {
+    var isSelectionActive: Bool
+    var hasSelectedMessages: Bool
+    var hasSelectableMessages: Bool
+    var isTextInputFirstResponder: Bool
+    var hasActiveTextSelection: Bool
+    var isResponderInsideAsk: Bool
   }
 
-  /// A slower export must not overwrite a newer clipboard action while it
-  /// was assembling the source. Tests use an independently named pasteboard.
-  @MainActor
-  static func write(_ text: String, to pasteboard: NSPasteboard, expecting changeCount: Int) -> Bool
-  {
-    guard !text.isEmpty, pasteboard.changeCount == changeCount else { return false }
-    pasteboard.clearContents()
-    return pasteboard.setString(text, forType: .string)
+  static func resolve(
+    charactersIgnoringModifiers: String,
+    keyCode: UInt16,
+    modifiers: NSEvent.ModifierFlags,
+    context: Context
+  ) -> AskKeyboardShortcutAction? {
+    guard context.isSelectionActive else { return nil }
+    guard !context.isTextInputFirstResponder else { return nil }
+    guard context.isResponderInsideAsk else { return nil }
+
+    let relevant = modifiers.intersection([.command, .option, .control, .shift])
+
+    if keyCode == 53, relevant.isEmpty {
+      return .cancelSelection
+    }
+
+    guard relevant == .command else { return nil }
+    switch charactersIgnoringModifiers.lowercased() {
+    case "c":
+      guard !context.hasActiveTextSelection, context.hasSelectedMessages else { return nil }
+      return .copySelected
+    case "a":
+      guard context.hasSelectableMessages else { return nil }
+      return .selectAll
+    default:
+      return nil
+    }
   }
 }

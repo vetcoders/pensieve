@@ -26,27 +26,50 @@ struct AskDocumentSnapshot: Sendable {
   }
 }
 
+/// Lightweight metadata for the currently bound document, readable without copying
+/// the full editor buffer (`AskDocumentSnapshot.text`).
+struct AskDocumentMetadata: Equatable, Sendable {
+  let title: String
+  let hasActiveSelection: Bool
+  let selectionUTF16Length: Int
+}
+
 /// The editor buffer is the sole authority. Tools never infer a target from
 /// desktop focus or a file path, and edits never write directly to disk.
 final class DocumentToolHost: AskToolHosting, Sendable {
   private let documentID: UUID
   private let snapshot: @MainActor @Sendable () -> AskDocumentSnapshot?
   private let replace: @MainActor @Sendable (String, String) -> Bool
+  private let metadata: (@MainActor @Sendable () -> AskDocumentMetadata?)?
   private let active = Mutex(true)
 
   init(
     documentID: UUID,
     snapshot: @escaping @MainActor @Sendable () -> AskDocumentSnapshot?,
-    replace: @escaping @MainActor @Sendable (String, String) -> Bool
+    replace: @escaping @MainActor @Sendable (String, String) -> Bool,
+    metadata: (@MainActor @Sendable () -> AskDocumentMetadata?)? = nil
   ) {
     self.documentID = documentID
     self.snapshot = snapshot
     self.replace = replace
+    self.metadata = metadata
   }
 
   func isActive() -> Bool { active.withLock { $0 } }
 
   func invalidate() { active.withLock { $0 = false } }
+
+  @MainActor
+  func currentMetadata() -> AskDocumentMetadata? {
+    guard active.withLock({ $0 }) else { return nil }
+    return metadata?()
+  }
+
+  @MainActor
+  func editTarget() -> AskEditTarget? {
+    guard isActive(), let document = snapshot(), document.id == documentID else { return nil }
+    return AskEditTarget(host: self, document: document.title)
+  }
 
   @concurrent
   func execute(name: String, argumentsJson arguments: String) async throws -> String {
@@ -177,7 +200,7 @@ final class DocumentToolHost: AskToolHosting, Sendable {
     let offset: Int?
     let limit: Int?
   }
-  private struct Replacement: Decodable {
+  struct Replacement: Decodable {
     let revision: String
     let oldText: String
     let newText: String

@@ -45,15 +45,13 @@ enum WorkspaceSearchTool {
 
   /// Production callbacks keep GRDB and full-file snippet work off the UI actor.
   static func workspaceSearchInBackground(
-    query: String, limit: Int? = nil, documents: [DocumentRef], database: IndexDatabase,
-    embeddingProvider: (any DocumentEmbeddingProviding)? = DefaultMLXEmbeddingProvider.ifAvailable()
+    query: String, limit: Int? = nil, documents: [DocumentRef], database: IndexDatabase
   ) async throws -> String {
     let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { throw Failure.missingQuery }
     let resolvedLimit = try resolveLimit(limit)
-    let results = await database.hybridSearchInBackground(
-      query: trimmed, documents: documents, limit: resolvedLimit,
-      embeddingProvider: embeddingProvider)
+    let results = await database.searchInBackground(
+      query: trimmed, documents: documents, limit: resolvedLimit)
     return try await Task.detached(priority: .userInitiated) {
       try autoreleasepool { try encode(query: trimmed, results: results) }
     }.value
@@ -92,6 +90,7 @@ enum WorkspaceSearchTool {
   nonisolated private static func encode(query: String, results: [WorkspaceSearchResult]) throws
     -> String
   {
+    let plan = SearchQueryEngine.makeQueryPlan(for: query)
     let payload = Payload(
       query: query,
       count: results.count,
@@ -100,7 +99,7 @@ enum WorkspaceSearchTool {
           path: result.document.url.standardizedFileURL.path,
           title: result.title,
           updatedAt: timestamp(result.updatedAt),
-          snippet: fileSnippet(for: result, query: query),
+          snippet: fileSnippet(for: result, plan: plan),
           match: matchLabel(result.matchKind)
         )
       }
@@ -126,10 +125,11 @@ enum WorkspaceSearchTool {
     return formatter.string(from: date)
   }
 
-  /// Cut from the file on disk, using a semantic chunk prefix if no query term is present.
-  nonisolated private static func fileSnippet(for result: WorkspaceSearchResult, query: String)
-    -> String
-  {
+  /// Cut from the file on disk centered around the best folded phrase/concept/stem match.
+  nonisolated private static func fileSnippet(
+    for result: WorkspaceSearchResult,
+    plan: SearchQueryEngine.QueryPlan
+  ) -> String {
     let url = result.document.url.standardizedFileURL
     guard let text = try? String(contentsOf: url, encoding: .utf8) else { return "" }
     let collapsed = collapseWhitespace(text)
@@ -137,8 +137,7 @@ enum WorkspaceSearchTool {
     guard collapsed.count > snippetCharacterLimit else { return collapsed }
 
     let anchor =
-      matchStart(in: collapsed, query: query)
-      ?? result.semanticSnippet.flatMap { semanticStart(in: collapsed, chunk: $0) }
+      SearchQueryEngine.firstMatchRange(in: collapsed, plan: plan)?.lowerBound
       ?? collapsed.startIndex
     let anchorOffset = collapsed.distance(from: collapsed.startIndex, to: anchor)
     let startOffset = max(0, anchorOffset - snippetCharacterLimit / 2)
@@ -160,35 +159,6 @@ enum WorkspaceSearchTool {
   }
 
   nonisolated private static func collapseWhitespace(_ text: String) -> String {
-    text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-  }
-
-  nonisolated private static func semanticStart(in text: String, chunk: String) -> String.Index? {
-    let collapsed = collapseWhitespace(chunk)
-    guard !collapsed.isEmpty else { return nil }
-    return text.range(of: String(collapsed.prefix(80)))?.lowerBound
-  }
-
-  nonisolated private static func matchStart(in text: String, query: String) -> String.Index? {
-    let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
-    if let range = text.range(of: query, options: options) {
-      return range.lowerBound
-    }
-    return
-      searchTerms(in: query)
-      .compactMap { text.range(of: $0, options: options)?.lowerBound }
-      .min()
-  }
-
-  /// Same letter/number split `IndexDatabase.makeFTSQuery` uses. That helper is
-  /// private on the hub, so the window finder keeps its own copy.
-  nonisolated private static func searchTerms(in text: String) -> [String] {
-    text
-      .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-      .lowercased()
-      .split { !$0.isLetter && !$0.isNumber }
-      .map(String.init)
-      .filter { !$0.isEmpty }
+    text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
   }
 }

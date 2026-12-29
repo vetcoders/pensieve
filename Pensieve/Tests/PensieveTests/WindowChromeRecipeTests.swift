@@ -1021,6 +1021,144 @@ final class WindowChromeRecipeTests: XCTestCase {
       inset, 0, "the visible tab bar is not being counted as chrome below the toolbar")
     XCTAssertEqual(inset, accessory.view.frame.height, accuracy: 1)
   }
+
+  // MARK: - Sink coalescing, idempotency, and tab-bar scoping
+
+  @MainActor
+  func testWindowChromeSinkCoalescesDidUpdateBurstAndStaysIdempotentAcrossRepeatedPasses()
+    async throws
+  {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: WindowChromeRecipe.documentStyleMask,
+      backing: .buffered,
+      defer: true)
+    defer { window.close() }
+    WindowChromeRecipe.apply(to: window, title: "Chrome Coalesce")
+
+    var betweenPassCalls = 0
+    var fullAssertCalls = 0
+    let coordinator = WindowChromeSink.Coordinator(
+      betweenPassInitialDelay: .milliseconds(15),
+      betweenPassCooldown: .milliseconds(120),
+      unconvergedBackoffCooldown: .milliseconds(500),
+      betweenPassRepair: { _, _ in
+        betweenPassCalls += 1
+        return false
+      },
+      fullChromeAssert: { _, _ in
+        fullAssertCalls += 1
+        return false
+      }
+    )
+
+    // Repeated SwiftUI configure passes with unchanged (window, theme) are idempotent.
+    coordinator.configurePass(for: window, theme: .ink)
+    XCTAssertEqual(fullAssertCalls, 1)
+    coordinator.configurePass(for: window, theme: .ink)
+    coordinator.configurePass(for: window, theme: .ink)
+    try await Task.sleep(for: .milliseconds(30))
+    XCTAssertEqual(
+      fullAssertCalls, 2,
+      "one initial pass + one coalesced post-pass check; repeated identical configures must not re-fire"
+    )
+
+    // A burst of 50 NSWindow.didUpdateNotifications coalesces into a single repair pass.
+    for _ in 0..<50 {
+      NotificationCenter.default.post(name: NSWindow.didUpdateNotification, object: window)
+    }
+    let firstRepairDeadline = ContinuousClock.now + .seconds(1)
+    while betweenPassCalls < 1, ContinuousClock.now < firstRepairDeadline {
+      try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTAssertEqual(
+      betweenPassCalls, 1,
+      "50 rapid didUpdate notifications must coalesce into one between-pass check")
+
+    // Notifications arriving inside the cooldown window coalesce into at most one trailing check.
+    // Post immediately after the first repair so a loaded runner cannot sleep past the cooldown
+    // before this assertion.
+    for _ in 0..<20 {
+      NotificationCenter.default.post(name: NSWindow.didUpdateNotification, object: window)
+    }
+    try await Task.sleep(for: .milliseconds(30))
+    XCTAssertEqual(
+      betweenPassCalls, 1,
+      "cooldown must suppress immediate re-entry right after a converged pass")
+    try await Task.sleep(for: .milliseconds(130))
+    XCTAssertEqual(betweenPassCalls, 2)
+  }
+
+  @MainActor
+  func testWindowChromeSinkBacksOffWhenBetweenPassRepairNeverConverges() async throws {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: WindowChromeRecipe.documentStyleMask,
+      backing: .buffered,
+      defer: true)
+    defer { window.close() }
+    WindowChromeRecipe.apply(to: window, title: "Chrome Backoff")
+
+    var betweenPassCalls = 0
+    let coordinator = WindowChromeSink.Coordinator(
+      betweenPassInitialDelay: .milliseconds(10),
+      betweenPassCooldown: .milliseconds(30),
+      unconvergedBackoffCooldown: .milliseconds(350),
+      betweenPassRepair: { _, _ in
+        betweenPassCalls += 1
+        return true
+      },
+      fullChromeAssert: { _, _ in false }
+    )
+    coordinator.configurePass(for: window, theme: .ink)
+
+    // First two unconverged repairs run on the fast cooldown, then engage the longer backoff.
+    NotificationCenter.default.post(name: NSWindow.didUpdateNotification, object: window)
+    try await Task.sleep(for: .milliseconds(25))
+    XCTAssertEqual(betweenPassCalls, 1)
+
+    try await Task.sleep(for: .milliseconds(30))
+    NotificationCenter.default.post(name: NSWindow.didUpdateNotification, object: window)
+    try await Task.sleep(for: .milliseconds(35))
+    XCTAssertEqual(betweenPassCalls, 2)
+
+    // Now consecutiveBetweenPassCorrections == 2 -> 350ms backoff engaged; a burst at +50ms stays blocked.
+    NotificationCenter.default.post(name: NSWindow.didUpdateNotification, object: window)
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertEqual(
+      betweenPassCalls, 2,
+      "repeated non-converging repairs must back off instead of churning WindowServer")
+
+    try await Task.sleep(for: .milliseconds(320))
+    XCTAssertEqual(betweenPassCalls, 3)
+  }
+
+  @MainActor
+  func testTabBarSelfSelectingViewsIgnoresNonTabBarAndDeepAccessoryHierarchies() {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+      styleMask: WindowChromeRecipe.documentStyleMask,
+      backing: .buffered,
+      defer: true)
+    defer { window.close() }
+    WindowChromeRecipe.apply(to: window, title: "Chrome Scoping")
+
+    let accessory = NSTitlebarAccessoryViewController()
+    accessory.layoutAttribute = .right
+    let root = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 28))
+    var current = root
+    for _ in 0..<10 {
+      let child = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 28))
+      child.appearance = NSAppearance(named: .vibrantLight)
+      current.addSubview(child)
+      current = child
+    }
+    accessory.view = root
+    window.addTitlebarAccessoryViewController(accessory)
+
+    XCTAssertTrue(WindowChromeRecipe.tabBarSelfSelectingViews(in: window).isEmpty)
+    XCTAssertTrue(WindowChromeRecipe.tabBarAccessoryFrames(in: window).isEmpty)
+  }
 }
 
 /// Minimal toolbar delegate handing back two view-backed items — the AppKit

@@ -184,6 +184,22 @@ final class CodexAccountTests: XCTestCase {
     XCTAssertEqual(environment.value(forKey: "PENSIEVE_COMPLETION_PROVIDER"), "openai-responses")
   }
 
+  func testCleanEnvironmentIsNotPollutedWithAssistiveProviderOnAccountSwitch() async {
+    let environment = AskTestEnvironment(values: [:])
+    let bridge = FakeCodexAccountBridge(signedIn: true, grokSignedIn: true, environment: nil)
+    let state = AskAccountState(bridge: bridge, environment: environment)
+    let grok = GrokAccount(accountState: state)
+    await grok.refresh()
+    await grok.useGrokForAsk()
+    XCTAssertTrue(grok.snapshot.askUsesGrok)
+    XCTAssertNil(
+      environment.value(forKey: "LLM_ASSISTIVE_PROVIDER"),
+      "clean process environment must not be polluted with LLM_ASSISTIVE_PROVIDER")
+    XCTAssertNil(
+      environment.value(forKey: "PENSIEVE_COMPLETION_PROVIDER"),
+      "account switch must not synthesize a completion provider shape in a clean environment")
+  }
+
   private func waitUntil(
     timeout: TimeInterval = 2.0, _ predicate: @escaping () -> Bool
   ) async -> Bool {

@@ -123,11 +123,15 @@ public protocol OnDeviceMLXSessionProtocol: Sendable {
 public struct PensieveMLXClient: OnDeviceMLXSessionProtocol {
   public static let serviceName = "io.vetcoders.pensieve.mlx"
 
-  public static var bundledServiceAvailable: Bool {
+  private static let cachedBundledServiceAvailable: Bool = {
     guard #available(macOS 26.2, *) else { return false }
     let service = Bundle.main.bundleURL.appendingPathComponent(
       "Contents/XPCServices/PensieveMLXService.xpc")
     return FileManager.default.fileExists(atPath: service.path)
+  }()
+
+  public static var bundledServiceAvailable: Bool {
+    cachedBundledServiceAvailable
   }
 
   public init() {}

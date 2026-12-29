@@ -24,6 +24,13 @@ final class WorkspaceStore {
   var excludedWorkspacePaths: Set<String> = []
   var workspaceSearchQuery: String = ""
   var workspaceSearchResults: [WorkspaceSearchResult] = []
+  // The folder tree and its expansion belong to the shared workspace. The
+  // document buffer and its editor scroll position still belong to each tab.
+  var expandedNodeIDs: Set<WorkspaceNode.ID> = [] {
+    didSet { if oldValue != expandedNodeIDs { sidebarTransfer = nil } }
+  }
+  var knownRootNodeIDs: Set<WorkspaceNode.ID> = []
+  var sidebarTransfer: SidebarViewport.Transfer?
   var sidebarFocusedURL: URL?
   var pendingSidebarRenameURL: URL?
   var bookmarkData: Data?

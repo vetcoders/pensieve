@@ -150,6 +150,7 @@ final class AskThread: Identifiable {
         return initial
       }
       if seededDocument == nil { initialDocument?.host.invalidate() }
+      let includesDraft = context.draftPath != nil && seededDocument?.path == context.draftPath
       return WorkspaceToolHost(
         search: { query, limit in
           try await WorkspaceSearchTool.workspaceSearchInBackground(
@@ -179,7 +180,22 @@ final class AskThread: Identifiable {
             throw AskAgentError.failure(msg: "The document cannot be opened from this workspace.")
           }
           return try await openDocument(ref, isActive)
-        })
+        },
+        listFiles: {
+          var paths: [String] = []
+          if let draftPath = context.draftPath, seededDocument?.path == draftPath {
+            paths.append(draftPath)
+          }
+          for ref in scoped {
+            let path = ref.url.standardizedFileURL.path
+            guard let target = allowed[path],
+              URL(fileURLWithPath: path).resolvingSymlinksInPath() == target
+            else { continue }
+            paths.append(path)
+          }
+          return paths
+        },
+        initialAllowedFileCount: allowed.count + (includesDraft ? 1 : 0))
     }.value
   }
 
@@ -263,6 +279,21 @@ final class AskThread: Identifiable {
       configuration ?? AskProviderConfiguration(wire: "", endpoint: "", model: "", apiKey: "")
     route.selection = provider
     route.history = Array(turns.filter { $0.role != .dictation && !$0.text.isEmpty }.suffix(20))
+    if route.contextBrief == nil {
+      let activePath = host.activeDocumentPath
+      let activeMetadata = host.activeDocumentMetadata()
+      let fallbackTitle: String? = activePath.map { path in
+        if path.hasPrefix("draft:") { return "Untitled" }
+        return URL(fileURLWithPath: path).lastPathComponent
+      }
+      route.contextBrief = AskContextBrief(
+        context: context,
+        activeDocumentPath: activePath,
+        activeDocumentTitle: activeMetadata?.title ?? fallbackTitle,
+        hasActiveSelection: activeMetadata?.hasActiveSelection,
+        selectionUTF16Length: activeMetadata?.selectionUTF16Length,
+        allowedFileCount: host.allowedFileCount)
+    }
     let selectedRoute: AskProviderConfiguration?
     if case .apiKey = provider, configuration == nil {
       selectedRoute = nil
@@ -443,6 +474,7 @@ final class AskStreamListener: AskAgentListening, Sendable {
     case "document_search": label = "Searching document…"
     case "document_replace": label = "Editing document…"
     case "document_open": label = "Opening document…"
+    case "workspace_list": label = "Listing workspace files…"
     case "workspace_search": label = "Searching context…"
     case "workspace_read": label = "Reading file…"
     default: label = "Working…"

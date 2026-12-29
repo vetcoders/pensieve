@@ -22,13 +22,13 @@ final class WorkspaceScannerResourceTests: XCTestCase {
     try autoreleasepool {
       let rules = (0..<40).map { "unmatched-\($0)-*.tmp" }.joined(separator: "\n")
       try rules.write(
-        to: root.appendingPathComponent(".gitignore"), atomically: true, encoding: .utf8)
+        to: root.appendingPathComponent(".gitignore"), atomically: false, encoding: .utf8)
       for folderIndex in 0..<folderCount {
         let folder = root.appendingPathComponent("folder-\(folderIndex)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for fileIndex in 0..<filesPerFolder {
           try "# Note".write(
-            to: folder.appendingPathComponent("note-\(fileIndex).md"), atomically: true,
+            to: folder.appendingPathComponent("note-\(fileIndex).md"), atomically: false,
             encoding: .utf8)
         }
       }

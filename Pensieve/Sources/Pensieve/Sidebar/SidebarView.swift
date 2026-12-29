@@ -9,8 +9,25 @@ struct SidebarView: View {
   // Live open-tab group (the actual tabs), published by the window registry so
   // "Open Files" mirrors the tab chain instead of a per-window working set.
   @ObservedObject private var windowRegistry = DocumentWindowRegistry.shared
-  @State private var expandedNodeIDs: Set<WorkspaceNode.ID> = []
-  @State private var knownRootNodeIDs: Set<WorkspaceNode.ID> = []
+  @State private var viewport = SidebarViewport()
+  private var expandedNodeIDs: Set<WorkspaceNode.ID> {
+    get { appState.workspaceStore.expandedNodeIDs }
+    nonmutating set { appState.workspaceStore.expandedNodeIDs = newValue }
+  }
+
+  private func probe(_ list: SidebarViewport.ListKind) -> some View {
+    SidebarClipProbe(
+      viewport: viewport, workspace: appState.workspaceStore, list: list,
+      document: appState.windowModel.documentIdentity,
+      transfer: appState.workspaceStore.sidebarTransfer)
+  }
+
+  private func rememberPosition(for destination: DocumentIdentity, list: SidebarViewport.ListKind) {
+    appState.workspaceStore.sidebarTransfer =
+      destination.standardized == appState.windowModel.documentIdentity?.standardized
+      ? nil : viewport.transfer(to: destination, list: list)
+  }
+
   /// Flattened workspace rows, computed off the main actor. `body` renders this
   /// published snapshot instead of re-walking the live tree on every
   /// invalidation (hover, selection, workspace tick).
@@ -248,9 +265,10 @@ struct SidebarView: View {
               if let url = descriptor.fileURL {
                 appState.sidebarFocusedURL = url
               }
+              rememberPosition(for: descriptor.identity, list: .openFiles)
               windowRegistry.activate(descriptor.identity)
             } label: {
-              openDocumentRow(descriptor)
+              openDocumentRow(descriptor).background(probe(.openFiles))
             }
             .buttonStyle(.plain)
             .onHover {
@@ -300,7 +318,7 @@ struct SidebarView: View {
         }
       } else {
         SidebarWorkspaceList(rows: treeSnapshot.rows) { row in
-          workspaceRowView(row)
+          workspaceRowView(row).background(probe(.workspace))
         }
       }
     }
@@ -440,6 +458,7 @@ struct SidebarView: View {
       } else {
         selectedSearchResultIDs = [result.document.id]
         appState.sidebarFocusedURL = result.document.url.standardizedFileURL
+        rememberPosition(for: .file(result.document.id), list: .search)
         controller.selectSearchResult(result)
       }
     } label: {
@@ -447,7 +466,7 @@ struct SidebarView: View {
         result,
         isSelected: isSelected,
         isHovered: isHovered
-      )
+      ).background(probe(.search))
     }
     .buttonStyle(.plain)
     .onHover { isHovered in
@@ -534,7 +553,7 @@ struct SidebarView: View {
       alignment: .leading
     )
     .contentShape(Rectangle())
-    .background(selectionBackground(selected || hovered))
+    .background(selectionBackground(selected, hovered: hovered))
   }
 
   /// Feeds the current tree + expansion + visibility inputs into the snapshot
@@ -556,12 +575,13 @@ struct SidebarView: View {
         if let url = node.url {
           appState.sidebarFocusedURL = url.standardizedFileURL
         }
+        if let id = node.documentID { rememberPosition(for: .file(id), list: .workspace) }
         controller.selectWorkspaceNode(node)
       } label: {
         nodeRow(
           node,
           depth: row.depth,
-          isSelected: node.documentID.map(isSelectedOrHovered) ?? false
+          isSelected: node.documentID.map { $0 == appState.selectedDocumentID } ?? false
         )
       }
       .buttonStyle(.plain)
@@ -644,7 +664,7 @@ struct SidebarView: View {
       alignment: .leading
     )
     .contentShape(Rectangle())
-    .background(selectionBackground(isHighlighted))
+    .background(selectionBackground(dropTargetFolderID == node.id, hovered: isHighlighted))
   }
 
   private func nodeRow(_ node: WorkspaceNode, depth: Int, isSelected: Bool) -> some View {
@@ -671,7 +691,9 @@ struct SidebarView: View {
       alignment: .leading
     )
     .contentShape(Rectangle())
-    .background(selectionBackground(isSelected))
+    .background(
+      selectionBackground(
+        isSelected, hovered: node.documentID.map { $0 == hoveredDocumentID } ?? false))
   }
 
   /// A regular file outside the markdown allow-list: visible so it never looks deleted,
@@ -758,10 +780,12 @@ struct SidebarView: View {
       )
   }
 
-  private func selectionBackground(_ isSelected: Bool) -> some View {
+  private func selectionBackground(_ isSelected: Bool, hovered: Bool = false) -> some View {
     ZStack(alignment: .leading) {
       RoundedRectangle(cornerRadius: 6, style: .continuous)
-        .fill(isSelected ? themeAccent.opacity(0.16) : Color.clear)
+        .fill(
+          isSelected ? themeAccent.opacity(0.16) : (hovered ? themeText.opacity(0.06) : Color.clear)
+        )
       if isSelected {
         // 2 px accent bar hard against the row's leading edge.
         themeAccent
@@ -1196,12 +1220,15 @@ struct SidebarView: View {
 
   private func reconcileWorkspaceRootExpansion() {
     let currentRootIDs = Set(rootNodeIDs)
-    let newRootIDs = currentRootIDs.subtracting(knownRootNodeIDs)
+    // Subsequent tabs inherit the first tab's expansion. Do not walk every
+    // expanded folder again when opening another document in the same tree.
+    guard currentRootIDs != appState.workspaceStore.knownRootNodeIDs else { return }
+    let newRootIDs = currentRootIDs.subtracting(appState.workspaceStore.knownRootNodeIDs)
     expandedNodeIDs.formUnion(newRootIDs)
     expandedNodeIDs = expandedNodeIDs.filter { id in
       currentRootIDs.contains(id) || isDescendantNodeID(id)
     }
-    knownRootNodeIDs = currentRootIDs
+    appState.workspaceStore.knownRootNodeIDs = currentRootIDs
   }
 
   private func isDescendantNodeID(_ id: WorkspaceNode.ID) -> Bool {
@@ -1224,10 +1251,6 @@ struct SidebarView: View {
       return "Workspace"
     }
     return "Pensieve"
-  }
-
-  private func isSelectedOrHovered(_ id: DocumentRef.ID) -> Bool {
-    appState.selectedDocumentID == id || hoveredDocumentID == id
   }
 
   private func updateHoveredDocument(_ id: DocumentRef.ID, isHovered: Bool) {

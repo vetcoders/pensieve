@@ -68,14 +68,15 @@ final class AskAccountState {
         let priorProvider = bridge.assistiveProviderID()
         let key = "LLM_ASSISTIVE_PROVIDER"
         let previous = environment?.value(forKey: key)
-        // Provider resolution still consults process environment. Preserve
-        // autocomplete's wire before changing the legacy shared selector.
-        if let environment {
+        // Only update the legacy shared `LLM_ASSISTIVE_PROVIDER` variable when the
+        // process environment already carried an override for it. Never inject it
+        // into a clean environment where it could collide with provider-shape resolution.
+        if let environment, previous != nil {
           if environment.value(forKey: "PENSIEVE_COMPLETION_PROVIDER") == nil {
-            let shape =
-              ProviderSettings.providerShapeEnvironmentKeys
-              .compactMap { environment.value(forKey: $0) }
-              .compactMap(CompletionProviderShape.init(rawValue:)).first ?? .openAIResponses
+            let endpoint =
+              ProviderSettings.firstNonEmptyValue(
+                for: ProviderSettings.endpointEnvironmentKeys, in: environment) ?? ""
+            let shape = ProviderSettings.providerShape(in: environment, endpoint: endpoint)
             try environment.setValue(shape.rawValue, forKey: "PENSIEVE_COMPLETION_PROVIDER")
           }
           try environment.setValue(providerID, forKey: key)
@@ -88,12 +89,8 @@ final class AskAccountState {
           }
           return priorProvider
         } catch {
-          if let environment {
-            if let previous {
-              try environment.setValue(previous, forKey: key)
-            } else {
-              try environment.removeValue(forKey: key)
-            }
+          if let environment, let previous {
+            try environment.setValue(previous, forKey: key)
           }
           throw error
         }

@@ -100,4 +100,89 @@ final class AskMessageSelectionTests: XCTestCase {
     XCTAssertFalse(AskMessageCopy.write(source, to: pasteboard, expecting: count))
     XCTAssertEqual(pasteboard.string(forType: .string), "newer user copy")
   }
+
+  func testSelectAllCoversFullThreadBeyondVisibleWindowPage() {
+    let total = AskTranscriptWindow.pageSize + 45
+    let turns = (0..<total).map { index in
+      AskTurn(role: index.isMultiple(of: 2) ? .user : .assistant, text: "turn \(index)")
+    }
+    let model = AskConversationModel()
+    model.observe(turns: turns)
+
+    XCTAssertEqual(model.snapshot.turns.count, AskTranscriptWindow.pageSize)
+    XCTAssertEqual(model.allTurnIDs.count, total)
+
+    var selection = AskMessageSelection()
+    selection.begin()
+    selection.selectAll(model.allTurnIDs)
+    XCTAssertEqual(selection.ids.count, total)
+    XCTAssertTrue(selection.isAllSelected(in: model.allTurnIDs))
+
+    let exported = model.selectedMessages(for: selection.ids)
+    XCTAssertEqual(exported.count, total)
+    XCTAssertEqual(exported.first?.text, "turn 0")
+    XCTAssertEqual(exported.last?.text, "turn \(total - 1)")
+
+    selection.clearSelection()
+    XCTAssertTrue(selection.ids.isEmpty)
+    XCTAssertFalse(selection.isAllSelected(in: model.allTurnIDs))
+  }
+
+  func testSelectSingleActivatesSelectionAndAnchorsShiftRange() {
+    let order = ["t1", "t2", "t3", "t4"]
+    var selection = AskMessageSelection()
+    XCTAssertFalse(selection.isActive)
+
+    selection.selectSingle("t2", in: order)
+    XCTAssertTrue(selection.isActive)
+    XCTAssertEqual(selection.ids, ["t2"])
+
+    selection.toggle("t4", in: order, extending: true)
+    XCTAssertEqual(selection.ids, ["t2", "t3", "t4"])
+  }
+
+  func testKeyboardShortcutPolicyProtectsDraftEditorAndProseSelection() {
+    let base = AskKeyboardShortcutPolicy.Context(
+      isSelectionActive: true,
+      hasSelectedMessages: true,
+      hasSelectableMessages: true,
+      isTextInputFirstResponder: false,
+      hasActiveTextSelection: false,
+      isResponderInsideAsk: true)
+
+    XCTAssertEqual(
+      AskKeyboardShortcutPolicy.resolve(
+        charactersIgnoringModifiers: "c", keyCode: 8, modifiers: .command, context: base),
+      .copySelected)
+    XCTAssertEqual(
+      AskKeyboardShortcutPolicy.resolve(
+        charactersIgnoringModifiers: "a", keyCode: 0, modifiers: .command, context: base),
+      .selectAll)
+    XCTAssertEqual(
+      AskKeyboardShortcutPolicy.resolve(
+        charactersIgnoringModifiers: "", keyCode: 53, modifiers: [], context: base),
+      .cancelSelection)
+
+    var editingDraft = base
+    editingDraft.isTextInputFirstResponder = true
+    XCTAssertNil(
+      AskKeyboardShortcutPolicy.resolve(
+        charactersIgnoringModifiers: "c", keyCode: 8, modifiers: .command, context: editingDraft))
+    XCTAssertNil(
+      AskKeyboardShortcutPolicy.resolve(
+        charactersIgnoringModifiers: "a", keyCode: 0, modifiers: .command, context: editingDraft))
+
+    var activeProseSelection = base
+    activeProseSelection.hasActiveTextSelection = true
+    XCTAssertNil(
+      AskKeyboardShortcutPolicy.resolve(
+        charactersIgnoringModifiers: "c", keyCode: 8, modifiers: .command,
+        context: activeProseSelection))
+
+    var outsideAsk = base
+    outsideAsk.isResponderInsideAsk = false
+    XCTAssertNil(
+      AskKeyboardShortcutPolicy.resolve(
+        charactersIgnoringModifiers: "c", keyCode: 8, modifiers: .command, context: outsideAsk))
+  }
 }

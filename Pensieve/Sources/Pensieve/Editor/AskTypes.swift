@@ -49,26 +49,69 @@ enum AskProvider: Equatable, Sendable {
   case codex(accountAuthorized: Bool)
 }
 
+/// Concise, non-content briefing describing a thread's attached context and active
+/// editor target so the Ask model knows what is available before calling tools.
+struct AskContextBrief: Equatable, Sendable {
+  let roots: [String]
+  let files: [String]
+  let draftPath: String?
+  let activeDocumentPath: String?
+  let activeDocumentTitle: String?
+  let hasActiveSelection: Bool?
+  let selectionUTF16Length: Int?
+  let allowedFileCount: Int
+
+  init(
+    context: AskContext,
+    activeDocumentPath: String? = nil,
+    activeDocumentTitle: String? = nil,
+    hasActiveSelection: Bool? = nil,
+    selectionUTF16Length: Int? = nil,
+    allowedFileCount: Int = 0
+  ) {
+    self.roots = context.roots.map(\.path).sorted()
+    self.files = context.files.map(\.url.path)
+    self.draftPath = context.draftPath
+    self.activeDocumentPath = activeDocumentPath
+    self.activeDocumentTitle = activeDocumentTitle
+    self.hasActiveSelection = hasActiveSelection
+    self.selectionUTF16Length = selectionUTF16Length
+    self.allowedFileCount = allowedFileCount
+  }
+
+  var isEmpty: Bool {
+    roots.isEmpty && files.isEmpty && draftPath == nil && activeDocumentPath == nil
+  }
+}
+
 /// The endpoint and model an API-key send is actually configured with. Ask
 /// readiness reads this so a genuinely loopback Responses endpoint can run
-/// without a credential while remote providers keep the API-key rule.
+/// without a credential while remote providers keep the API-key rule, and so a
+/// saved Keychain/environment API key makes Ask ready after restart without
+/// mirroring the secret into UI state.
 struct AskEndpointContext: Equatable, Sendable {
   var endpoint: String
   var model: String
+  var hasSavedAPIKey: Bool
 
-  init(endpoint: String, model: String) {
+  init(endpoint: String, model: String, hasSavedAPIKey: Bool = false) {
     self.endpoint = endpoint
     self.model = model
+    self.hasSavedAPIKey = hasSavedAPIKey
   }
 
   init?(configuration: AskProviderConfiguration?) {
     guard let configuration else { return nil }
-    self.init(endpoint: configuration.endpoint, model: configuration.model)
+    self.init(
+      endpoint: configuration.endpoint,
+      model: configuration.model,
+      hasSavedAPIKey: configuration.hasSavedAPIKey)
   }
 }
 
-/// API-key providers are ready when the key is non-empty, or when the
-/// configured endpoint is a genuinely loopback HTTP(S) Responses endpoint
+/// API-key providers are ready when the key is non-empty, when a saved
+/// Keychain/environment key backs a valid configured endpoint + model, or when
+/// the configured endpoint is a genuinely loopback HTTP(S) Responses endpoint
 /// with a non-empty model (the donor's key-optional local lane). Grok and
 /// Codex are ready only when the embedded engine reports that Pensieve
 /// account authorized.
@@ -82,6 +125,11 @@ enum AskReadiness {
     case .apiKey(let apiKey):
       let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
       if !key.isEmpty { return true }
+      if let context, context.hasSavedAPIKey,
+        isValidRemoteOrLocalEndpoint(endpoint: context.endpoint, model: context.model)
+      {
+        return true
+      }
       return context.map { isKeylessLoopback(endpoint: $0.endpoint, model: $0.model) } ?? false
     case .onDevice: return true
     case .grok(let accountAuthorized), .codex(let accountAuthorized):
@@ -89,18 +137,22 @@ enum AskReadiness {
     }
   }
 
-  /// Keyless Ask is lawful only against a real loopback server: a valid
-  /// http(s) URL whose host is exactly localhost / 127.0.0.1 / ::1 (the
-  /// shared `ProviderSettings` set — no parallel parser), with a model to
-  /// send. Lookalike hosts and non-HTTP schemes stay on the API-key rule.
-  static func isKeylessLoopback(endpoint: String, model: String) -> Bool {
+  private static func isValidRemoteOrLocalEndpoint(endpoint: String, model: String) -> Bool {
     guard let url = URL(string: endpoint),
       let scheme = url.scheme?.lowercased(),
       scheme == "http" || scheme == "https",
       url.host != nil
     else { return false }
-    guard ProviderSettings.isLocalProviderEndpoint(endpoint) else { return false }
     return !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  /// Keyless Ask is lawful only against a real loopback server: a valid
+  /// http(s) URL whose host is exactly localhost / 127.0.0.1 / ::1 (the
+  /// shared `ProviderSettings` set — no parallel parser), with a model to
+  /// send. Lookalike hosts and non-HTTP schemes stay on the API-key rule.
+  static func isKeylessLoopback(endpoint: String, model: String) -> Bool {
+    guard isValidRemoteOrLocalEndpoint(endpoint: endpoint, model: model) else { return false }
+    return ProviderSettings.isLocalProviderEndpoint(endpoint)
   }
 
   static func notReadyMessage(for provider: AskProvider) -> String {
@@ -117,7 +169,8 @@ enum AskReadiness {
     switch provider {
     case .apiKey:
       guard isReady(provider, context: context) else { return "Needs API key" }
-      return provider.apiKeyPresent ? "Ready" : "Local endpoint ready"
+      return (provider.apiKeyPresent || context?.hasSavedAPIKey == true)
+        ? "Ready" : "Local endpoint ready"
     case .onDevice: return "On-device MLX"
     case .grok: return isReady(provider) ? "Grok ready" : "Grok: sign in"
     case .codex: return isReady(provider) ? "Codex ready" : "Codex: sign in"

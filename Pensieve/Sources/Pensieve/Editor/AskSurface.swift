@@ -1,30 +1,70 @@
 import AppKit
 import SwiftUI
 
-/// Generic Ask chrome. The transcript and composer are slots the assembly
-/// worker fills with whichever transport owns the turn. This view does not
-/// create a session or subscribe to a stream.
+/// Generic Ask chrome. The transcript, optional document-edit approval, and
+/// composer are slots the assembly view fills with whichever transport owns
+/// the turn. This view does not create a session or subscribe to a stream.
 ///
 /// In docked mode, it is placed in the owner window's detail view above the
 /// status bar. In floating mode, it lives inside the native AppKit panel (`TaflaPanel`).
 ///
 /// Narrow panels put scope/provider/readiness on a second compact row; the
 /// title and surface buttons retain their width instead of wrapping or clipping.
-struct AskSurface<Transcript: View, Composer: View, HeaderControls: View>: View {
+struct AskSurface<Transcript: View, Approval: View, Composer: View, HeaderControls: View>: View {
   @Binding var presentation: AskPresentationState
   var dockOwnerSize: CGSize? = nil
+  var approvalHeight: CGFloat = 0
   @ViewBuilder var headerControls: (Bool) -> HeaderControls
   @ViewBuilder var transcript: () -> Transcript
+  @ViewBuilder var approval: () -> Approval
   @ViewBuilder var composer: () -> Composer
   @EnvironmentObject private var themeManager: ThemeManager
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
   @State private var dockDragStart: CGFloat?
 
+  init(
+    presentation: Binding<AskPresentationState>,
+    dockOwnerSize: CGSize? = nil,
+    approvalHeight: CGFloat = 0,
+    @ViewBuilder headerControls: @escaping (Bool) -> HeaderControls,
+    @ViewBuilder transcript: @escaping () -> Transcript,
+    @ViewBuilder approval: @escaping () -> Approval,
+    @ViewBuilder composer: @escaping () -> Composer
+  ) {
+    self._presentation = presentation
+    self.dockOwnerSize = dockOwnerSize
+    self.approvalHeight = approvalHeight
+    self.headerControls = headerControls
+    self.transcript = transcript
+    self.approval = approval
+    self.composer = composer
+  }
+
+  init(
+    presentation: Binding<AskPresentationState>,
+    dockOwnerSize: CGSize? = nil,
+    @ViewBuilder headerControls: @escaping (Bool) -> HeaderControls,
+    @ViewBuilder transcript: @escaping () -> Transcript,
+    @ViewBuilder composer: @escaping () -> Composer
+  ) where Approval == EmptyView {
+    self.init(
+      presentation: presentation,
+      dockOwnerSize: dockOwnerSize,
+      approvalHeight: 0,
+      headerControls: headerControls,
+      transcript: transcript,
+      approval: { EmptyView() },
+      composer: composer)
+  }
+
   var body: some View {
     GeometryReader { proxy in
       let content = proxy.size
-      let layout = AskSurfaceLayout.allocateHosted(content: content, presentation: presentation)
+      let layout = AskSurfaceLayout.allocateHosted(
+        content: content,
+        presentation: presentation,
+        approvalHeight: approvalHeight)
       let tokens = themeManager.skin.tokens
       let shellRole: AskChromeRole =
         presentation.mode == .floating ? .floatingShell : .dockShell
@@ -54,18 +94,30 @@ struct AskSurface<Transcript: View, Composer: View, HeaderControls: View>: View 
     return VStack(spacing: 0) {
       grip(layout: layout, content: content, palette: palette)
       chrome(layout: layout, content: content, palette: palette)
-      transcript()
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .frame(height: max(layout.transcript.height, 0))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("pensieve.askSurface.transcript")
+      if presentation.isExpanded {
+        transcript()
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+          .layoutPriority(1)
+          .accessibilityElement(children: .contain)
+          .accessibilityIdentifier("pensieve.askSurface.transcript")
+      }
+      if layout.approval.height > 0 {
+        approval()
+          .frame(maxWidth: .infinity, alignment: .topLeading)
+          .frame(height: max(layout.approval.height, 0))
+          .accessibilityElement(children: .contain)
+          .accessibilityIdentifier("pensieve.askSurface.approval")
+      }
       composer()
         .padding(.top, 6)
-        .padding(.bottom, presentation.mode == .floating ? 16 : 8)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .frame(height: max(layout.composer.height, 0))
+        .padding(.bottom, presentation.mode == .floating ? 14 : 8)
+        .frame(maxWidth: .infinity, alignment: .bottomLeading)
+        .frame(maxHeight: max(layout.composer.height, 0))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("pensieve.askSurface.composer")
+      if !presentation.isExpanded {
+        Spacer(minLength: 0)
+      }
     }
     .foregroundStyle(Color(nsColor: palette.text))
     .tint(Color(nsColor: themeManager.skin.tokens.legibleAccent))
@@ -250,7 +302,6 @@ struct AskSurface<Transcript: View, Composer: View, HeaderControls: View>: View 
         theme: themeManager.skin,
         cornerRadius: presentation.mode == .floating ? 14 : 0
       )
-
     }
   }
 
@@ -261,7 +312,7 @@ struct AskSurface<Transcript: View, Composer: View, HeaderControls: View>: View 
         let start =
           dockDragStart
           ?? AskSurfaceLayout.displayedDockHeight(
-            presentation: presentation, content: bounds)
+            presentation: presentation, content: bounds, approvalHeight: approvalHeight)
         if dockDragStart == nil { dockDragStart = start }
         update { state in
           AskPointerRoute.apply(
@@ -313,12 +364,14 @@ struct AskSurfacePalette: Equatable {
 }
 
 /// Initiates native macOS window dragging on mouse down.
-struct WindowDragHandle: NSViewRepresentable {
+struct WindowDragHandle: NSViewRepresentable, Equatable {
   func makeNSView(context: Context) -> WindowDragHandleView {
     WindowDragHandleView()
   }
 
   func updateNSView(_ nsView: WindowDragHandleView, context: Context) {}
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool { true }
 }
 
 final class WindowDragHandleView: NSView {

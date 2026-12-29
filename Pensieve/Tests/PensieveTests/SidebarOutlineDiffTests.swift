@@ -44,6 +44,86 @@ final class SidebarOutlineDiffTests: XCTestCase {
     print("[pensieve-trace] native-sidebar rows=\(rows.count) rowBodies=\(probe.count)")
   }
 
+  func testWorkspaceClickTransfersClipOnceAcrossNativeLists() async throws {
+    let workspace = WorkspaceStore()
+    let fixture = makeExpandedTree(folderCount: 2, documentsPerFolder: 100)
+    workspace.expandedNodeIDs = fixture.expandedNodeIDs
+    let rows = flattenWorkspaceTree(fixture.tree, expandedNodeIDs: workspace.expandedNodeIDs)
+    let target = DocumentIdentity.file(URL(fileURLWithPath: "/workspace/folder-1/doc-27.md"))
+    let source = SidebarViewport()
+    let destination = SidebarViewport()
+
+    func host(_ viewport: SidebarViewport, document: DocumentIdentity?) throws -> NSView {
+      let host = NSHostingView(
+        rootView: SidebarWorkspaceList(rows: rows) { row in
+          Text(row.node.name)
+            .background(
+              SidebarClipProbe(
+                viewport: viewport, workspace: workspace, list: .workspace,
+                document: document, transfer: workspace.sidebarTransfer))
+        })
+      host.frame = NSRect(x: 0, y: 0, width: 260, height: 500)
+      host.layoutSubtreeIfNeeded()
+      let outline = try XCTUnwrap(findOutline(in: host))
+      let cell = try XCTUnwrap(outline.view(atColumn: 0, row: 0, makeIfNecessary: true))
+      cell.layoutSubtreeIfNeeded()
+      outline.layoutSubtreeIfNeeded()
+      return host
+    }
+
+    let first = try host(source, document: nil)
+    defer { withExtendedLifetime(first) {} }
+    let scroll = try XCTUnwrap(source.scroll)
+    let table = try XCTUnwrap(scroll.documentView as? NSTableView)
+    let clicked = table.rect(ofRow: 129).minY
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: clicked - 143))
+    let start = scroll.contentView.bounds.minY
+    XCTAssertGreaterThan(start, 1000)
+    XCTAssertEqual(clicked - start, 143, accuracy: 1)
+    workspace.sidebarTransfer = try XCTUnwrap(source.transfer(to: target, list: .workspace))
+    let second = try host(destination, document: target)
+    defer { withExtendedLifetime(second) {} }
+    await withCheckedContinuation { continuation in
+      DispatchQueue.main.async { continuation.resume() }
+    }
+    let other = try XCTUnwrap(destination.scroll)
+    XCTAssertFalse(scroll === other)
+    XCTAssertEqual(other.contentView.bounds.minY, start, accuracy: 1)
+    let destinationTable = try XCTUnwrap(other.documentView as? NSTableView)
+    XCTAssertEqual(
+      destinationTable.rect(ofRow: 129).minY - other.contentView.bounds.minY, 143, accuracy: 1)
+    XCTAssertNil(workspace.sidebarTransfer)
+    other.contentView.scroll(to: NSPoint(x: 0, y: 205))
+    second.layoutSubtreeIfNeeded()
+    await Task.yield()
+    XCTAssertEqual(other.contentView.bounds.minY, 205, accuracy: 1)
+    XCTAssertEqual(scroll.contentView.bounds.minY, start, accuracy: 1)
+  }
+
+  func testSidebarTransferRejectsWrongDocumentListAndSupersededClick() throws {
+    let workspace = WorkspaceStore()
+    let viewport = SidebarViewport()
+    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 200, height: 300))
+    let table = NSTableView()
+    scroll.documentView = table
+    viewport.scroll = scroll
+    let target = DocumentIdentity.untitled(UUID())
+    let request = SidebarViewport.Transfer(
+      destination: target, list: .workspace, offset: 320, rows: 80)
+    workspace.sidebarTransfer = request
+    viewport.restore(request, in: workspace, list: .search, document: target)
+    viewport.restore(request, in: workspace, list: .workspace, document: nil)
+    viewport.restore(request, in: workspace, list: .workspace, document: target)
+    XCTAssertEqual(workspace.sidebarTransfer, request, "An empty list cannot consume the transfer")
+    let next = SidebarViewport.Transfer(
+      destination: target, list: .workspace, offset: 510, rows: 80)
+    workspace.sidebarTransfer = next
+    viewport.restore(request, in: workspace, list: .workspace, document: target)
+    XCTAssertEqual(workspace.sidebarTransfer, next)
+    workspace.expandedNodeIDs.insert("another-folder")
+    XCTAssertNil(workspace.sidebarTransfer, "A new tree layout invalidates the old clip")
+  }
+
   private func findOutline(in view: NSView) -> NSOutlineView? {
     if let outline = view as? NSOutlineView { return outline }
     for child in view.subviews {

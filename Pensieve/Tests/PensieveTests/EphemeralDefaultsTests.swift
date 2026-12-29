@@ -119,6 +119,42 @@ final class EphemeralDefaultsTests: XCTestCase {
     defaults.synchronize()
   }
 
+  /// Lint guard preventing regressions that reintroduce raw `UserDefaults(suiteName:)`
+  /// in test files outside `EphemeralDefaults.swift` / `EphemeralDefaultsTests.swift`.
+  func testNoTestFileCreatesUnisolatedUserDefaultsSuite() throws {
+    let testsRoot = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent()
+      .deletingLastPathComponent()
+    let allowedFiles: Set<String> = ["EphemeralDefaults.swift", "EphemeralDefaultsTests.swift"]
+    let enumerator = try XCTUnwrap(
+      FileManager.default.enumerator(
+        at: testsRoot,
+        includingPropertiesForKeys: [.isRegularFileKey],
+        options: [.skipsHiddenFiles]))
+
+    var violations: [String] = []
+    for case let url as URL in enumerator {
+      guard url.pathExtension == "swift", !allowedFiles.contains(url.lastPathComponent) else {
+        continue
+      }
+      let source = try String(contentsOf: url, encoding: .utf8)
+      for (index, rawLine) in source.components(separatedBy: .newlines).enumerated() {
+        let code = rawLine.components(separatedBy: "//").first ?? rawLine
+        if code.contains("UserDefaults(suiteName:") || code.contains("UserDefaults.init(suiteName:")
+        {
+          violations.append(
+            "\(url.lastPathComponent):\(index + 1): \(rawLine.trimmingCharacters(in: .whitespaces))"
+          )
+        }
+      }
+    }
+
+    XCTAssertEqual(
+      violations, [],
+      "Tests must use makeEphemeralDefaults(prefix:) or makeEphemeralDefaultsSuite(prefix:) instead of raw UserDefaults(suiteName:): \(violations.joined(separator: "; "))"
+    )
+  }
+
   private final class PlistPathReceipt: Sendable {
     private let storage = Mutex<String?>(nil)
     var path: String? {

@@ -15,9 +15,7 @@ final class SidebarTabPickerTests: XCTestCase {
   private static let storageKey = "pensieve.sidebar.tab"
 
   func testThemedSidebarTabStripExposesBothTabButtonsWithoutWindowServerSurface() throws {
-    let suite = "SidebarTabPickerTests.\(UUID().uuidString)"
-    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-    defer { defaults.removePersistentDomain(forName: suite) }
+    let defaults = makeEphemeralDefaults(prefix: "SidebarTabPickerTests")
     defaults.set("workspace", forKey: Self.storageKey)
 
     let root = FileManager.default.temporaryDirectory

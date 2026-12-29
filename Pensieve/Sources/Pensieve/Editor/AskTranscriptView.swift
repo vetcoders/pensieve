@@ -137,6 +137,8 @@ struct AskTranscriptRenderedTurn: Identifiable, Equatable, Sendable {
   /// Who said it ("You" / "Pensieve" / "Dictation"). Empty when the pure
   /// engine produced the turn without scope context.
   var roleLabel: String = ""
+  /// Monotonic text revision used to key the prose attributed-string cache.
+  var revision: UInt64 = 0
 }
 
 struct AskTranscriptSnapshot: Equatable, Sendable {
@@ -272,7 +274,8 @@ struct AskTranscriptEngine: Equatable, Sendable {
         isStreaming: turn.isStreaming,
         disposition: disposition,
         sharesListSelection: disposition.sharesListSelectionOverlay,
-        excerpt: excerpt)
+        excerpt: excerpt,
+        revision: turn.generation)
     }
     return AskTranscriptSnapshot(
       turns: visible,
@@ -309,17 +312,22 @@ struct AskTranscriptEngine: Equatable, Sendable {
   }
 }
 
+/// Scrolling transcript list. `Jump to latest` is intentionally anchored
+/// OUTSIDE the `ScrollView` (on the viewport container in
+/// `AskConversationTranscript`), never here on the scrolling document.
 struct AskTranscriptView: View {
   var snapshot: AskTranscriptSnapshot
   var tokens: ThemeTokens
   var containerWidth: CGFloat
   var revealedTurnIDs: Set<String> = []
   var onRevealEarlier: () -> Void = {}
-  var onJumpToLatest: () -> Void = {}
   var onRevealTurn: (String) -> Void = { _ in }
   var selectsMessages = false
   var selectedMessageIDs: Set<String> = []
   var onSelectMessage: (String, Bool) -> Void = { _, _ in }
+  var onBeginSelectionWithMessage: (String) -> Void = { _ in }
+  var onCopyMessage: (AskTranscriptRenderedTurn, AskCopyFormat) -> Void = { _, _ in }
+  var onSaveMessageAsNote: ((AskTranscriptRenderedTurn) -> Void)? = nil
 
   var body: some View {
     // Lazy inside the caller's scroll view. The snapshot is already a bounded
@@ -335,95 +343,202 @@ struct AskTranscriptView: View {
         .accessibilityLabel("Show earlier messages")
       }
       ForEach(snapshot.turns) { turn in
-        turnBody(turn)
-          .frame(maxWidth: .infinity, alignment: .leading)
+        AskTranscriptTurnRow(
+          turn: turn,
+          tokens: tokens,
+          containerWidth: containerWidth,
+          isRevealed: revealedTurnIDs.contains(turn.id),
+          selectsMessages: selectsMessages,
+          isSelected: selectedMessageIDs.contains(turn.id),
+          onRevealTurn: onRevealTurn,
+          onSelectMessage: onSelectMessage,
+          onBeginSelectionWithMessage: onBeginSelectionWithMessage,
+          onCopyMessage: onCopyMessage,
+          onSaveMessageAsNote: onSaveMessageAsNote
+        )
+        .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
     .frame(
       maxWidth: AskTranscriptWidthPolicy.documentWidth(for: containerWidth), alignment: .topLeading
     )
     .clipped()
-    .overlay(alignment: .bottom) {
-      if snapshot.showsJumpToLatest {
-        Button(action: onJumpToLatest) {
-          Text(snapshot.jumpTitle)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(Color(nsColor: tokens.text.nsColor))
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(nsColor: tokens.source.nsColor))
-            .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(snapshot.jumpTitle)
-        .padding(.bottom, 8)
-      }
-    }
   }
 
   private var earlierTitle: String {
     let count = snapshot.hiddenCount
     return "Show earlier · \(count) turn\(count == 1 ? "" : "s")"
   }
+}
 
-  @ViewBuilder
-  private func turnBody(_ turn: AskTranscriptRenderedTurn) -> some View {
-    VStack(alignment: .leading, spacing: 3) {
+/// Unary per-turn row struct giving each turn its own SwiftUI invalidation
+/// scope, full-card click selection in Select Messages mode, and a
+/// non-overlapping action bar under every completed turn (including >64 KiB
+/// `headPreview` and `plainFallback` turns).
+private struct AskTranscriptTurnRow: View {
+  let turn: AskTranscriptRenderedTurn
+  let tokens: ThemeTokens
+  let containerWidth: CGFloat
+  let isRevealed: Bool
+  let selectsMessages: Bool
+  let isSelected: Bool
+  let onRevealTurn: (String) -> Void
+  let onSelectMessage: (String, Bool) -> Void
+  let onBeginSelectionWithMessage: (String) -> Void
+  let onCopyMessage: (AskTranscriptRenderedTurn, AskCopyFormat) -> Void
+  let onSaveMessageAsNote: ((AskTranscriptRenderedTurn) -> Void)?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      roleHeader
+      contentBody
+        .allowsHitTesting(!selectsMessages)
+      if !turn.isStreaming && !selectsMessages {
+        AskMessageActionBar(
+          turn: turn,
+          tokens: tokens,
+          isOversizedCollapsed: isOversizedCollapsed,
+          onCopyMarkdown: { onCopyMessage(turn, .markdown) },
+          onCopyPlain: { onCopyMessage(turn, .plainText) },
+          onSelect: { onBeginSelectionWithMessage(turn.id) }
+        )
+      }
+    }
+    .padding(selectsMessages ? 9 : 0)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background {
+      if selectsMessages {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .fill(
+            Color(nsColor: tokens.legibleAccent).opacity(isSelected ? 0.12 : 0.03)
+          )
+      }
+    }
+    .overlay {
+      if selectsMessages {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+          .strokeBorder(
+            isSelected
+              ? Color(nsColor: tokens.legibleAccent).opacity(0.8)
+              : Color(nsColor: tokens.border.nsColor).opacity(0.55),
+            lineWidth: isSelected ? 1.5 : 1)
+      }
+    }
+    .overlay {
       if selectsMessages {
         Button {
-          onSelectMessage(turn.id, NSApp.currentEvent?.modifierFlags.contains(.shift) == true)
+          let shiftHeld =
+            NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+            || NSEvent.modifierFlags.contains(.shift)
+          onSelectMessage(turn.id, shiftHeld)
         } label: {
-          HStack(spacing: 6) {
-            Image(
-              systemName: selectedMessageIDs.contains(turn.id) ? "checkmark.circle.fill" : "circle"
-            )
-            .foregroundStyle(Color(nsColor: tokens.accent.nsColor))
-            Text(turn.roleLabel.isEmpty ? "Message" : turn.roleLabel)
-              .foregroundStyle(Color(nsColor: tokens.muted.nsColor))
-            Spacer(minLength: 0)
-          }
-          .contentShape(Rectangle())
+          Color.clear
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
-        .font(.system(size: 10.5, weight: .medium))
         .accessibilityLabel(
-          selectedMessageIDs.contains(turn.id) ? "Deselect message" : "Select message"
+          isSelected
+            ? "Deselect \(turn.roleLabel.isEmpty ? "message" : turn.roleLabel) message"
+            : "Select \(turn.roleLabel.isEmpty ? "message" : turn.roleLabel) message"
         )
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("pensieve.ask.select.\(turn.id)")
-      } else if !turn.roleLabel.isEmpty {
-        Text(turn.roleLabel)
-          .font(.system(size: 10.5, weight: .medium))
-          .foregroundStyle(Color(nsColor: tokens.muted.nsColor))
-          .accessibilityAddTraits(.isHeader)
       }
-      turnContent(turn)
+    }
+    .contextMenu {
+      if !turn.isStreaming {
+        Button("Copy Markdown", systemImage: "doc.on.doc") {
+          onCopyMessage(turn, .markdown)
+        }
+        Button("Copy Plain Text", systemImage: "text.alignleft") {
+          onCopyMessage(turn, .plainText)
+        }
+        Divider()
+        Button(
+          isSelected ? "Deselect Message" : "Select Message",
+          systemImage: isSelected ? "checkmark.circle.fill" : "checkmark.circle"
+        ) {
+          if selectsMessages {
+            onSelectMessage(turn.id, false)
+          } else {
+            onBeginSelectionWithMessage(turn.id)
+          }
+        }
+        if let onSaveMessageAsNote {
+          Button("Save Message as Note…", systemImage: "doc.badge.plus") {
+            onSaveMessageAsNote(turn)
+          }
+        }
+      }
     }
     .accessibilityIdentifier(
       turn.isStreaming ? "pensieve.ask.stream" : "pensieve.ask.turn.\(turn.id)")
   }
 
+  private var isOversizedCollapsed: Bool {
+    if case .headPreview = turn.disposition {
+      return !isRevealed
+    }
+    return false
+  }
+
+  private var effectiveContentWidth: CGFloat {
+    let base = AskTranscriptWidthPolicy.contentWidth(for: containerWidth)
+    return max(0, base - (selectsMessages ? 18 : 0))
+  }
+
   @ViewBuilder
-  private func turnContent(_ turn: AskTranscriptRenderedTurn) -> some View {
+  private var roleHeader: some View {
+    if selectsMessages {
+      HStack(spacing: 6) {
+        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+          .foregroundStyle(Color(nsColor: tokens.legibleAccent))
+        Text(turn.roleLabel.isEmpty ? "Message" : turn.roleLabel)
+          .foregroundStyle(Color(nsColor: tokens.muted.nsColor))
+        Spacer(minLength: 0)
+        if isSelected {
+          Text("Selected")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(Color(nsColor: tokens.legibleAccent))
+        }
+      }
+      .font(.system(size: 10.5, weight: .medium))
+    } else if !turn.roleLabel.isEmpty {
+      Text(turn.roleLabel)
+        .font(.system(size: 10.5, weight: .medium))
+        .foregroundStyle(Color(nsColor: tokens.muted.nsColor))
+        .accessibilityAddTraits(.isHeader)
+    }
+  }
+
+  @ViewBuilder
+  private var contentBody: some View {
     if turn.document.blocks.isEmpty {
       // The first off-main parse for this revision has not landed yet (or the
       // text is genuinely block-free); show the bounded plain text instead
       // of parsing here or rendering blank.
-      plainFallback(turn)
+      AskPlainFallbackTurnView(turn: turn, tokens: tokens)
     } else {
       switch turn.disposition {
       case .inline:
         AskMarkdownView(
           document: turn.document,
           tokens: tokens,
-          containerWidth: AskTranscriptWidthPolicy.contentWidth(for: containerWidth),
-          showsCaret: turn.isStreaming)
+          containerWidth: effectiveContentWidth,
+          turnID: turn.id,
+          revision: turn.revision,
+          showsCaret: turn.isStreaming,
+          isSelectionMode: selectsMessages)
       case .headPreview:
-        if revealedTurnIDs.contains(turn.id) {
+        if isRevealed {
           AskMarkdownView(
             document: turn.document,
             tokens: tokens,
-            containerWidth: AskTranscriptWidthPolicy.contentWidth(for: containerWidth),
-            showsCaret: turn.isStreaming)
+            containerWidth: effectiveContentWidth,
+            turnID: turn.id,
+            revision: turn.revision,
+            showsCaret: turn.isStreaming,
+            isSelectionMode: selectsMessages)
         } else {
           VStack(alignment: .leading, spacing: 6) {
             Text(turn.excerpt)
@@ -433,14 +548,20 @@ struct AskTranscriptView: View {
               .frame(maxWidth: .infinity, alignment: .leading)
             Button("Show full message") { onRevealTurn(turn.id) }
               .buttonStyle(.plain)
-              .foregroundStyle(Color(nsColor: tokens.accent.nsColor))
+              .font(.system(size: 11.5, weight: .medium))
+              .foregroundStyle(Color(nsColor: tokens.legibleAccent))
           }
         }
       }
     }
   }
+}
 
-  private func plainFallback(_ turn: AskTranscriptRenderedTurn) -> some View {
+private struct AskPlainFallbackTurnView: View {
+  let turn: AskTranscriptRenderedTurn
+  let tokens: ThemeTokens
+
+  var body: some View {
     HStack(alignment: .bottom, spacing: 2) {
       Text(turn.excerpt.isEmpty && turn.isStreaming ? "…" : turn.excerpt)
         .font(.system(size: 13))
@@ -453,6 +574,89 @@ struct AskTranscriptView: View {
           .frame(width: 7, height: 15)
           .accessibilityLabel("Streaming")
       }
+    }
+  }
+}
+
+/// Non-overlapping footer action bar below EVERY completed message (including
+/// oversized >64 KiB `headPreview` and `plainFallback` turns).
+private struct AskMessageActionBar: View {
+  let turn: AskTranscriptRenderedTurn
+  let tokens: ThemeTokens
+  let isOversizedCollapsed: Bool
+  let onCopyMarkdown: () -> Void
+  let onCopyPlain: () -> Void
+  let onSelect: () -> Void
+
+  @State private var copiedKind: AskCopyFormat?
+  @State private var feedbackGeneration = 0
+
+  var body: some View {
+    let muted = Color(nsColor: tokens.muted.nsColor)
+    let accent = Color(nsColor: tokens.legibleAccent)
+    let hasContent = !turn.document.copyableSource.isEmpty
+
+    HStack(spacing: 10) {
+      Button {
+        guard hasContent else { return }
+        onCopyMarkdown()
+        copiedKind = .markdown
+        feedbackGeneration += 1
+      } label: {
+        Label(
+          copiedKind == .markdown ? "Copied" : "Copy",
+          systemImage: copiedKind == .markdown ? "checkmark" : "doc.on.doc"
+        )
+        .foregroundStyle(copiedKind == .markdown ? accent : muted)
+      }
+      .buttonStyle(.plain)
+      .disabled(!hasContent)
+      .help("Copy full Markdown source")
+      .accessibilityLabel(copiedKind == .markdown ? "Copied Markdown" : "Copy Markdown")
+      .accessibilityIdentifier("pensieve.ask.turn.copy.\(turn.id)")
+
+      Button {
+        guard hasContent else { return }
+        onCopyPlain()
+        copiedKind = .plainText
+        feedbackGeneration += 1
+      } label: {
+        Label(
+          copiedKind == .plainText ? "Copied" : "Copy Plain",
+          systemImage: copiedKind == .plainText ? "checkmark" : "text.alignleft"
+        )
+        .foregroundStyle(copiedKind == .plainText ? accent : muted)
+      }
+      .buttonStyle(.plain)
+      .disabled(!hasContent)
+      .help("Copy plain text without Markdown formatting")
+      .accessibilityLabel(copiedKind == .plainText ? "Copied plain text" : "Copy plain text")
+      .accessibilityIdentifier("pensieve.ask.turn.copyPlain.\(turn.id)")
+
+      Button(action: onSelect) {
+        Label("Select", systemImage: "checkmark.circle")
+          .foregroundStyle(muted)
+      }
+      .buttonStyle(.plain)
+      .help("Select messages to copy or save as a note")
+      .accessibilityIdentifier("pensieve.ask.turn.beginSelect.\(turn.id)")
+
+      if isOversizedCollapsed {
+        Text("Full copy ready")
+          .foregroundStyle(muted.opacity(0.85))
+      }
+
+      Spacer(minLength: 0)
+    }
+    .font(.system(size: 10.5, weight: .medium))
+    .padding(.top, 2)
+    .accessibilityElement(children: .contain)
+    .accessibilityIdentifier("pensieve.ask.turn.actions.\(turn.id)")
+    .task(id: feedbackGeneration) {
+      guard feedbackGeneration > 0 else { return }
+      try? await Task.sleep(for: .milliseconds(1500))
+      guard !Task.isCancelled else { return }
+      copiedKind = nil
     }
   }
 }

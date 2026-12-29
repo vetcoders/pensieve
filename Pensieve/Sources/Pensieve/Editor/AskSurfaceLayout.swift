@@ -17,9 +17,16 @@ enum AskSurfaceLayout {
   static let compactHeaderWidth: CGFloat = 680
 
   static func usesCompactHeader(width: CGFloat) -> Bool { width < compactHeaderWidth }
-  /// Design cap. The composer slot may be shorter when the dock is clamped;
-  /// it is never taller than this.
+
+  /// Composer grows naturally with its draft from a sleek single-line floor up
+  /// to the 112 pt design cap; it is never taller than `composerMaxHeight`.
+  static let composerMinHeight: CGFloat = 48
   static let composerMaxHeight: CGFloat = 112
+  /// Dedicated document-edit approval band placed above the composer, outside
+  /// `composerMaxHeight`, so diff preview + Decline / Allow once never clip.
+  static let approvalMinHeight: CGFloat = 136
+  static let approvalMaxHeight: CGFloat = 240
+  static let approvalTranscriptReserve: CGFloat = 72
   static let expandedTranscriptFloor: CGFloat = 240
   static let editorFloorAtMinimum: CGFloat = 160
   static let minimumContentHeight: CGFloat = 480
@@ -34,6 +41,20 @@ enum AskSurfaceLayout {
     gripHeight + chromeHeight + composerMaxHeight
   }
 
+  /// Collapsed floating-panel height for a given panel width, honoring compact
+  /// two-row chrome and an active edit approval when present.
+  static func collapsedPanelHeight(
+    width: CGFloat,
+    approvalHeight: CGFloat = 0,
+    composerHeight: CGFloat? = nil
+  ) -> CGFloat {
+    let chromeH = usesCompactHeader(width: width) ? compactChromeHeight : chromeHeight
+    let composerH = resolvedComposerHeight(composerHeight)
+    let approvalH =
+      approvalHeight > 0 ? min(max(approvalHeight, approvalMinHeight), approvalMaxHeight) : 0
+    return gripHeight + chromeH + approvalH + composerH
+  }
+
   /// Default expanded dock: the reference transcript floor plus chrome.
   static var preferredExpandedDockHeight: CGFloat {
     collapsedDockHeight + expandedTranscriptFloor
@@ -42,20 +63,34 @@ enum AskSurfaceLayout {
   /// The native host has already reserved the dock and status geometry. Its
   /// bounds belong entirely to Ask; subtracting the editor floor here again
   /// would shrink the transcript to a handful of lines.
+  ///
+  /// Respects `presentation.isExpanded` in both docked and floating modes and
+  /// reserves a dedicated, unclipped slot for document-edit approvals above the
+  /// composer.
   static func allocateHosted(
-    content rawContent: CGSize, presentation: AskPresentationState
+    content rawContent: CGSize,
+    presentation: AskPresentationState,
+    approvalHeight: CGFloat = 0,
+    composerHeight: CGFloat? = nil
   ) -> AskSurfaceAllocation {
     let region = CGRect(origin: .zero, size: sanitize(rawContent))
-    let parts = split(region: region)
+    let parts = split(
+      region: region,
+      isExpanded: presentation.isExpanded,
+      approvalHeight: approvalHeight,
+      composerHeight: composerHeight)
     return AskSurfaceAllocation(
       editor: .zero, grip: parts.grip, chrome: parts.chrome,
-      transcript: parts.transcript, composer: parts.composer, status: .zero,
-      askRegion: region,
+      transcript: parts.transcript, approval: parts.approval, composer: parts.composer,
+      status: .zero, askRegion: region,
       controls: controls(grip: parts.grip, chrome: parts.chrome, mode: presentation.mode))
   }
 
   static func allocate(
-    content rawContent: CGSize, presentation: AskPresentationState
+    content rawContent: CGSize,
+    presentation: AskPresentationState,
+    approvalHeight: CGFloat = 0,
+    composerHeight: CGFloat? = nil
   ) -> AskSurfaceAllocation {
     let content = sanitize(rawContent)
     let statusH = statusHeight(for: content.height)
@@ -68,43 +103,66 @@ enum AskSurfaceLayout {
         grip: .zero,
         chrome: .zero,
         transcript: .zero,
+        approval: .zero,
         composer: .zero,
         status: status,
         askRegion: .zero,
         controls: [])
     case .docked:
       if isSlotAllocation(content: content, presentation: presentation) {
-        return allocateSlot(content: content, presentation: presentation)
+        return allocateSlot(
+          content: content,
+          presentation: presentation,
+          approvalHeight: approvalHeight,
+          composerHeight: composerHeight)
       }
-      let dockH = displayedDockHeight(presentation: presentation, content: content)
+      let dockH = displayedDockHeight(
+        presentation: presentation, content: content, approvalHeight: approvalHeight)
       let editorH = max(0, content.height - statusH - dockH)
       let ask = CGRect(x: 0, y: editorH, width: content.width, height: dockH)
-      let parts = split(region: ask, isExpanded: presentation.isExpanded)
+      let parts = split(
+        region: ask,
+        isExpanded: presentation.isExpanded,
+        approvalHeight: approvalHeight,
+        composerHeight: composerHeight)
       return AskSurfaceAllocation(
         editor: CGRect(x: 0, y: 0, width: content.width, height: editorH),
         grip: parts.grip,
         chrome: parts.chrome,
         transcript: parts.transcript,
+        approval: parts.approval,
         composer: parts.composer,
         status: status,
         askRegion: ask,
         controls: controls(grip: parts.grip, chrome: parts.chrome, mode: .docked))
     case .floating:
-      return allocateSlot(content: content, presentation: presentation)
+      return allocateSlot(
+        content: content,
+        presentation: presentation,
+        approvalHeight: approvalHeight,
+        composerHeight: composerHeight)
     }
   }
 
   static func allocateSlot(
-    content rawContent: CGSize, presentation: AskPresentationState
+    content rawContent: CGSize,
+    presentation: AskPresentationState,
+    approvalHeight: CGFloat = 0,
+    composerHeight: CGFloat? = nil
   ) -> AskSurfaceAllocation {
     let content = sanitize(rawContent)
     let ask = CGRect(origin: .zero, size: content)
-    let parts = split(region: ask, isExpanded: presentation.isExpanded)
+    let parts = split(
+      region: ask,
+      isExpanded: presentation.isExpanded,
+      approvalHeight: approvalHeight,
+      composerHeight: composerHeight)
     return AskSurfaceAllocation(
       editor: .zero,
       grip: parts.grip,
       chrome: parts.chrome,
       transcript: parts.transcript,
+      approval: parts.approval,
       composer: parts.composer,
       status: .zero,
       askRegion: ask,
@@ -125,13 +183,17 @@ enum AskSurfaceLayout {
   }
 
   static func displayedDockHeight(
-    presentation: AskPresentationState, content rawContent: CGSize
+    presentation: AskPresentationState,
+    content rawContent: CGSize,
+    approvalHeight: CGFloat = 0
   ) -> CGFloat {
     let content = sanitize(rawContent)
     let maxDock = maxDockHeight(content: content)
     guard presentation.mode == .docked else { return 0 }
     if !presentation.isExpanded {
-      return min(collapsedDockHeight, maxDock)
+      let extraApproval =
+        approvalHeight > 0 ? min(max(approvalHeight, approvalMinHeight), approvalMaxHeight) : 0
+      return min(collapsedDockHeight + extraApproval, maxDock)
     }
     return min(max(presentation.preferredDockHeight, 0), maxDock)
   }
@@ -164,8 +226,18 @@ enum AskSurfaceLayout {
     CGSize(width: max(content.width, 0), height: max(content.height, 0))
   }
 
-  private static func split(region: CGRect, isExpanded: Bool = true) -> (
-    grip: CGRect, chrome: CGRect, transcript: CGRect, composer: CGRect
+  private static func resolvedComposerHeight(_ requested: CGFloat?) -> CGFloat {
+    guard let requested else { return composerMaxHeight }
+    return min(max(requested, composerMinHeight), composerMaxHeight)
+  }
+
+  private static func split(
+    region: CGRect,
+    isExpanded: Bool = true,
+    approvalHeight: CGFloat = 0,
+    composerHeight: CGFloat? = nil
+  ) -> (
+    grip: CGRect, chrome: CGRect, transcript: CGRect, approval: CGRect, composer: CGRect
   ) {
     var remaining = max(0, region.height)
     let gripH = min(gripHeight, remaining)
@@ -173,8 +245,41 @@ enum AskSurfaceLayout {
     let chromeH = min(
       usesCompactHeader(width: region.width) ? compactChromeHeight : chromeHeight, remaining)
     remaining -= chromeH
-    let composerH = min(composerMaxHeight, remaining)
-    remaining -= composerH
+
+    let desiredComposer = resolvedComposerHeight(composerHeight)
+    let composerH: CGFloat
+    let approvalH: CGFloat
+
+    if approvalHeight > 0 {
+      let clampedApprovalDesired = min(max(approvalHeight, approvalMinHeight), approvalMaxHeight)
+      let compactComposer = min(desiredComposer, remaining)
+      let availableAboveComposer = max(0, remaining - compactComposer)
+      if isExpanded {
+        let maxWithTranscript = max(
+          approvalMinHeight, availableAboveComposer - approvalTranscriptReserve)
+        let preferredApproval = min(clampedApprovalDesired, maxWithTranscript)
+        if preferredApproval <= availableAboveComposer {
+          approvalH = preferredApproval
+          composerH = compactComposer
+        } else {
+          let trimmedComposer = min(
+            compactComposer, max(composerMinHeight, remaining - approvalMinHeight))
+          composerH = min(trimmedComposer, remaining)
+          approvalH = max(0, min(clampedApprovalDesired, remaining - composerH))
+        }
+      } else {
+        let trimmedComposer = min(
+          compactComposer, max(composerMinHeight, remaining - approvalMinHeight))
+        composerH = min(trimmedComposer, remaining)
+        approvalH = max(0, min(clampedApprovalDesired, remaining - composerH))
+      }
+      remaining = max(0, remaining - composerH - approvalH)
+    } else {
+      composerH = min(desiredComposer, remaining)
+      approvalH = 0
+      remaining -= composerH
+    }
+
     let transcriptH = isExpanded ? max(0, remaining) : 0
     var y = region.minY
     let grip = CGRect(x: region.minX, y: y, width: region.width, height: gripH)
@@ -183,8 +288,10 @@ enum AskSurfaceLayout {
     y += chromeH
     let transcript = CGRect(x: region.minX, y: y, width: region.width, height: transcriptH)
     y += transcriptH
+    let approval = CGRect(x: region.minX, y: y, width: region.width, height: approvalH)
+    y += approvalH
     let composer = CGRect(x: region.minX, y: y, width: region.width, height: composerH)
-    return (grip, chrome, transcript, composer)
+    return (grip, chrome, transcript, approval, composer)
   }
 
   private static func controls(
@@ -236,6 +343,7 @@ struct AskSurfaceAllocation: Equatable, Sendable {
   var grip: CGRect
   var chrome: CGRect
   var transcript: CGRect
+  var approval: CGRect = .zero
   var composer: CGRect
   var status: CGRect
   var askRegion: CGRect

@@ -1919,10 +1919,9 @@ final class TerminationQuiescenceTests: XCTestCase {
     // Reads issued continuously from the moment the pass is released, so one of them is guaranteed
     // to ask for a reader connection while the pass holds its lock.
     let probeReads = Counter()
-    let rootPaths = [root.standardizedFileURL.path]
     Task { @MainActor in
       while !maintenanceFinished.isSet {
-        _ = await database.indexedDocumentCountInBackground(forRootPaths: rootPaths)
+        _ = await database.searchInBackground(query: "reopenmaintenanceseed", documents: [seedRef])
         probeReads.increment()
       }
     }
@@ -2062,10 +2061,10 @@ final class TerminationQuiescenceTests: XCTestCase {
       maintenanceFinished.isSet = true
     }
     let probeReads = Counter()
-    let rootPaths = [root.standardizedFileURL.path]
     Task { @MainActor in
       while !maintenanceFinished.isSet {
-        _ = await database.indexedDocumentCountInBackground(forRootPaths: rootPaths)
+        _ = await database.searchInBackground(
+          query: "barrierrevalidationseed", documents: [seedRef])
         probeReads.increment()
       }
     }
