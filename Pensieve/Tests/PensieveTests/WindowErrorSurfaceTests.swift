@@ -339,6 +339,50 @@ final class WindowErrorSurfaceTests: XCTestCase {
     XCTAssertEqual(appState.currentError?.severity, .dataLoss)
   }
 
+  /// Backlog 34. A conscious Don't Save resolves the data loss as surely as a
+  /// durable write does: the text at risk is the text the user just chose to
+  /// throw away. The latch used to survive it, so the window kept warning about
+  /// a loss that no longer existed and hid the next document's messages behind
+  /// it. The passive status line is NOT part of that resolution and stays.
+  @MainActor
+  func testAConsciousDiscardRetiresTheDataLossButKeepsTheStatusLine() throws {
+    let folder = try makeTemporaryFolder()
+    let recoveryStore = RecoveryStore(
+      directoryURL: folder.appendingPathComponent("Recovery", isDirectory: true))
+    let store = makeTestDocumentStore(
+      autosaver: Autosaver(saveDelayMilliseconds: 60_000, indexDelayMilliseconds: 60_000),
+      indexDatabase: temporaryIndexDatabase(in: folder),
+      recoveryStore: recoveryStore,
+      dirtySessionPrompt: { _ in .discard })
+    let status = "Could not open Kancelaria: no such directory"
+
+    // The single-window close (⌘W sheet → Don't Save).
+    let closing = AppState()
+    closing.documentSession.restoreUntitled(
+      title: "Board Resolution.md", text: "# Prokurent", recoveryID: UUID())
+    closing.reportDataLoss("Could not write recovery copy: disk full")
+    closing.lastError = status
+    XCTAssertTrue(
+      store.finishClose(
+        decision: .confirm(.saveAsUntitled), response: .discard, appState: closing))
+    XCTAssertNil(
+      closing.unresolvedDataLoss, "Don't Save left a data-loss warning behind")
+    XCTAssertEqual(closing.lastError, status, "the discard wiped an unrelated status line")
+
+    // The deferred multi-window pass (Clear Open Files / quit → Don't Save).
+    let deferred = AppState()
+    deferred.documentSession.restoreUntitled(
+      title: "Aneks.md", text: "# Aneks", recoveryID: UUID())
+    deferred.reportDataLoss("Could not write recovery copy: disk full")
+    deferred.lastError = status
+    let resolution = try XCTUnwrap(store.confirmDirtySessionForExternalClose(appState: deferred))
+    XCTAssertNotNil(deferred.unresolvedDataLoss, "the DECIDE half must not resolve anything yet")
+    XCTAssertTrue(store.applyDeferredDirtySessionResolution(resolution, appState: deferred))
+    XCTAssertNil(
+      deferred.unresolvedDataLoss, "a deferred Don't Save left a data-loss warning behind")
+    XCTAssertEqual(deferred.lastError, status, "the discard wiped an unrelated status line")
+  }
+
   /// A genuinely DIFFERENT failure arriving while the first is still unresolved
   /// is also news — the dedupe keys on the condition, not on "some loss is
   /// already latched".

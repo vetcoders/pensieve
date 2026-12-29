@@ -83,7 +83,13 @@ down.
 
 One RecoveryStore record is not one filesystem object. Its UUID names a visible
 Markdown payload (`.md`), a title sidecar (`.title`), and, for a file-backed
-buffer, a required original-path sidecar (`.source`). The ownership claim that
+buffer, a required original-path sidecar (`.source`). That sidecar may carry the
+original's file identity (volume + file number) as an extended attribute, so a
+Save to Original can tell the original from another file that later took its
+path; it is optional, and its absence falls back to the path alone. The value
+comes from `DocumentSession.originalIdentity`, which is bound to the buffer
+(read with its bytes, refreshed by its own writes and moves), not from the path
+at the moment the draft is written. The ownership claim that
 keeps two live windows from adopting the same record exists only in process; a
 crash drops the claim while leaving the record available at the next launch.
 

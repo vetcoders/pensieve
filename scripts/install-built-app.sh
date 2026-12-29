@@ -152,6 +152,34 @@ pensieve_install_receipt() {
         "$bundle/Contents/MacOS/Pensieve" || return 1
 }
 
+# The previous bundle is only needed until the new one verifies. Afterwards it
+# goes to the user's Trash: still recoverable there, but no longer a hidden
+# second copy of the app inside /Applications for every past install.
+pensieve_install_dispose() { /usr/bin/trash "$@"; }
+
+# Capsules of earlier successful installs hold nothing but previous/. A capsule
+# from a failed install keeps Failed-Pensieve.app, or an install-failed marker
+# when rollback was skipped, and is left alone.
+pensieve_install_prune_capsules() {
+    local parent="$1" keep="$2" stale entry only_previous
+    for stale in "$parent"/.pensieve-install.*; do
+        [[ -d "$stale" && ! -L "$stale" && "$stale" != "$keep" ]] || continue
+        # Globs, not ls: a user's CLICOLOR_FORCE would colour ls output.
+        only_previous=false
+        for entry in "$stale"/* "$stale"/.[!.]* "$stale"/..?*; do
+            [[ -e "$entry" || -L "$entry" ]] || continue
+            case "${entry##*/}" in
+                previous) only_previous=true ;;
+                .DS_Store) ;;
+                *) only_previous=false; break ;;
+            esac
+        done
+        [[ "$only_previous" == true ]] || continue
+        pensieve_install_dispose "$stale" \
+            || pensieve_install_error "could not move $stale to the Trash; left in place"
+    done
+}
+
 pensieve_install_built_app() (
     local source_bundle="$1" destination="$2" restart="${3:-false}"
     local parent capsule had_previous=false
@@ -203,6 +231,10 @@ pensieve_install_built_app() (
     if ! pensieve_install_verify_signature "$destination" \
         || ! pensieve_install_compare "$source_bundle" "$destination"; then
         pensieve_install_error "installed verification failed; candidate and previous bundle retained at $capsule"
+        # Rollback is skipped when Pensieve is running again, so Failed-Pensieve.app
+        # is never written and the capsule can hold only previous/. Mark the
+        # failure so a later prune does not treat that leftover as a success.
+        : > "$capsule/install-failed" || return 1
         # Never move a newly launched app in order to roll back a failed install.
         if pensieve_install_assert_idle; then
             /bin/mv "$destination" "$capsule/Failed-Pensieve.app" || return 1
@@ -213,10 +245,14 @@ pensieve_install_built_app() (
         return 1
     fi
     pensieve_install_receipt "$destination" || return 1
-    if [[ "$had_previous" == true ]]; then
-        printf 'previous_bundle: %s/previous/Pensieve.app\n' "$capsule"
-    else
+    pensieve_install_prune_capsules "$parent" "$capsule"
+    if [[ "$had_previous" != true ]]; then
         /bin/rmdir "$capsule" || return 1
+    elif pensieve_install_dispose "$capsule"; then
+        printf 'previous_bundle: moved to the Trash (%s/previous/Pensieve.app)\n' "$(basename "$capsule")"
+    else
+        pensieve_install_error "could not move $capsule to the Trash; previous bundle kept there"
+        printf 'previous_bundle: %s/previous/Pensieve.app\n' "$capsule"
     fi
     if [[ "$restart" == true ]]; then
         pensieve_install_launch "$destination" || {

@@ -986,7 +986,9 @@ final class AutocompleteControllerTests: XCTestCase {
     let controller = AutocompleteController(engine: engine, debounceNanoseconds: 10_000_000)
 
     controller.textDidChange(prefix: "hello")
-    try? await Task.sleep(nanoseconds: 100_000_000)
+    // Condition wait, not a duration: a loaded CI runner can miss a 100 ms
+    // sleep while debounce + MainActor publish are still in flight.
+    await waitUntil { controller.suggestion == " world" }
 
     XCTAssertEqual(controller.suggestion, " world")
   }
