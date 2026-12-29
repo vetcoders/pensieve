@@ -10,6 +10,8 @@ pensieve_install_verify() { [[ -f "$1/trusted" ]]; }
 pensieve_install_verify_signature() { [[ -f "$1/trusted" ]]; }
 pensieve_install_copy() { /bin/cp -R "$1" "$2"; }
 pensieve_install_receipt() { printf 'fixture receipt: %s\n' "$1"; }
+# Never the real Trash: disposal lands in the case's own trash directory.
+pensieve_install_dispose() { mkdir -p "$case_root/trash" && mv "$@" "$case_root/trash/"; }
 pensieve_install_assert_idle() {
     idle_calls=$((idle_calls + 1))
     [[ "$busy_call" != "$idle_calls" ]]
@@ -58,11 +60,58 @@ reject_install
 pensieve_install_verify_signature() { [[ -f "$1/trusted" ]]; }
 
 setup_case successful_swap
-pensieve_install_built_app "$case_root/source.app" "$case_root/apps/Pensieve.app"
+# Earlier installs: one succeeded (only previous/), one failed (evidence kept).
+mkdir -p "$case_root/apps/.pensieve-install.OLDOK1/previous" \
+    "$case_root/apps/.pensieve-install.OLDBAD/Failed-Pensieve.app"
+touch "$case_root/apps/.pensieve-install.OLDOK1/.DS_Store"
+out="$(pensieve_install_built_app "$case_root/source.app" "$case_root/apps/Pensieve.app")"
 [[ "$(cat "$case_root/apps/Pensieve.app/payload")" == new ]]
 [[ ! -e "$case_root/apps/.pensieve-install-lock" ]]
-backup="$(find "$case_root/apps" -path '*/previous/Pensieve.app/payload')"
+backup="$(find "$case_root/trash" -path '*/previous/Pensieve.app/payload')"
 [[ "$(cat "$backup")" == old ]]
+[[ "$out" == *"previous_bundle: moved to the Trash"* ]]
+[[ -d "$case_root/trash/.pensieve-install.OLDOK1" ]]
+[[ -d "$case_root/apps/.pensieve-install.OLDBAD/Failed-Pensieve.app" ]]
+for left in "$case_root"/apps/.pensieve-install.*; do
+    [[ "$left" == "$case_root/apps/.pensieve-install.OLDBAD" ]]
+done
+
+setup_case trash_refused_keeps_previous
+pensieve_install_dispose() { return 1; }
+pensieve_install_built_app "$case_root/source.app" "$case_root/apps/Pensieve.app" >/dev/null 2>&1
+[[ "$(cat "$case_root"/apps/.pensieve-install.*/previous/Pensieve.app/payload)" == old ]]
+pensieve_install_dispose() { mkdir -p "$case_root/trash" && mv "$@" "$case_root/trash/"; }
+
+# Post-swap verification can fail after Pensieve has started again. Rollback is
+# skipped so the live app is not moved, Failed-Pensieve.app is never written,
+# and the capsule holds only previous/. A later successful install must keep it.
+setup_case failed_rollback_skipped_capsule_kept
+pensieve_install_verify_signature() { return 1; }
+busy_call=3
+if pensieve_install_built_app "$case_root/source.app" "$case_root/apps/Pensieve.app"; then
+    printf 'FAIL: post-swap verification unexpectedly succeeded\n' >&2
+    exit 1
+fi
+failed_capsule=""
+capsule_count=0
+for left in "$case_root"/apps/.pensieve-install.*; do
+    [[ -d "$left" ]] || continue
+    failed_capsule="$left"
+    capsule_count=$((capsule_count + 1))
+done
+[[ "$capsule_count" == 1 && -n "$failed_capsule" ]]
+[[ -d "$failed_capsule/previous/Pensieve.app" ]]
+[[ ! -e "$failed_capsule/Failed-Pensieve.app" ]]
+[[ -e "$failed_capsule/install-failed" ]]
+[[ "$(cat "$failed_capsule/previous/Pensieve.app/payload")" == old ]]
+[[ "$(cat "$case_root/apps/Pensieve.app/payload")" == new ]]
+pensieve_install_verify_signature() { [[ -f "$1/trusted" ]]; }
+busy_call=0
+idle_calls=0
+pensieve_install_built_app "$case_root/source.app" "$case_root/apps/Pensieve.app" >/dev/null
+[[ -d "$failed_capsule/previous/Pensieve.app" ]]
+[[ "$(cat "$failed_capsule/previous/Pensieve.app/payload")" == old ]]
+[[ ! -e "$case_root/trash/$(basename "$failed_capsule")" ]]
 
 # The real source-provenance helper rejects the production install path. It
 # must still authenticate source and staging, while the final path uses strict
@@ -95,7 +144,7 @@ ln -s "$case_root/original.app" "$case_root/apps/Pensieve.app"
 if pensieve_install_built_app "$case_root/source.app" "$case_root/apps/Pensieve.app"; then exit 1; fi
 assert_old
 [[ -L "$case_root/apps/Pensieve.app" ]]
-printf 'PASS: nine idle-safe installation transaction cases\n'
+printf 'PASS: eleven idle-safe installation transaction cases\n'
 
 # Restart fixtures exercise the real graceful-Quit policy with process and
 # AppleEvent seams. No fixture can inspect or signal a desktop process.
