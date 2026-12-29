@@ -641,27 +641,31 @@ final class IndexDatabase {
       try db.execute(sql: "DROP TRIGGER IF EXISTS documents_ad")
       try db.execute(sql: "DROP TRIGGER IF EXISTS documents_au")
       try db.execute(sql: "DROP TABLE IF EXISTS document_fts")
+      try Self.purgeOversizedDocuments(in: db)
 
       // 3. Store extracted Markdown headings (ignoring code fences/frontmatter) for weighted BM25.
       try db.execute(sql: "ALTER TABLE documents ADD COLUMN headings TEXT NOT NULL DEFAULT ''")
+      // Materialize one body at a time and finish its SELECT before updating the row.
       var lastID: Int64 = 0
       while true {
-        let rows = try Row.fetchAll(
-          db,
-          sql: "SELECT id, body FROM documents WHERE id > ? ORDER BY id LIMIT 500",
-          arguments: [lastID])
-        guard !rows.isEmpty else { break }
-        for row in rows {
+        let nextID = try autoreleasepool { () throws -> Int64? in
+          guard let row = try Row.fetchOne(
+            db,
+            sql: "SELECT id, body FROM documents WHERE id > ? ORDER BY id LIMIT 1",
+            arguments: [lastID])
+          else { return nil }
           let id: Int64 = row["id"]
           let body: String = row["body"]
-          lastID = id
           let headings = SearchQueryEngine.extractMarkdownHeadings(from: body)
           if !headings.isEmpty {
             try db.execute(
               sql: "UPDATE documents SET headings = ? WHERE id = ?",
               arguments: [headings, id])
           }
+          return id
         }
+        guard let nextID else { break }
+        lastID = nextID
       }
 
       // 4. Create contentless FTS5 (`content=''`, `contentless_delete=1`, `columnsize=1`) with
@@ -723,7 +727,17 @@ final class IndexDatabase {
           FROM documents
           """)
     }
+    migrator.registerMigration("b2_v7_purge_oversized_documents") { db in
+      // Earlier builds that already applied v6 could still index an oversized save.
+      try Self.purgeOversizedDocuments(in: db)
+    }
     return migrator
+  }
+
+  private nonisolated static func purgeOversizedDocuments(in db: Database) throws {
+    try db.execute(
+      sql: "DELETE FROM documents WHERE size > ? OR octet_length(body) > ?",
+      arguments: [Self.maxIndexedDocumentBytes, Self.maxIndexedDocumentBytes])
   }
 
   /// B-2 IndexDatabase v2 schema (I-01, Wave A foundation).
@@ -2104,15 +2118,8 @@ final class IndexDatabase {
     return size
   }
 
-  /// Cheap content guard for the cold-open skip decision: how many indexed
-  /// documents already live under any of `rootPaths`. The cold-open path must
-  /// NEVER skip the reindex when the index is empty/missing for this workspace
-  /// (e.g. after the operator nuked Application Support) — a non-zero count here
-  /// is the proof that skipping is safe. Counts `documents` rows (the single
-  /// source of truth post-external-content migration) whose RECONSTRUCTED full
-  /// path (`canonical_path || '/' || path`) is a descendant of a root
-  /// (`<root>/…`). Returns 0 when the index cannot be opened (treated as empty →
-  /// caller full-reindexes).
+  /// Counts `documents` rows whose reconstructed full path is a descendant of
+  /// a supplied root. Returns 0 when the index cannot be opened.
   func indexedDocumentCount(forRootPaths rootPaths: [String], appState: AppState? = nil) -> Int {
     guard !rootPaths.isEmpty, let pool = ensureOpen(into: appState) else { return 0 }
     do {
@@ -2123,22 +2130,54 @@ final class IndexDatabase {
     }
   }
 
-  /// Off-main twin of `indexedDocumentCount`. The cold-open skip-gate consults this on the background
-  /// workspace-build task; routing it through `ensureOpenInBackground` + a detached `pool.read` keeps
-  /// the "Scanning…" decision from blocking the run loop.
-  func indexedDocumentCountInBackground(forRootPaths rootPaths: [String], appState: AppState? = nil)
-    async -> Int
-  {
-    guard !rootPaths.isEmpty, let pool = await ensureOpenInBackground(into: appState) else {
-      return 0
+  /// Each root with scanned documents needs its own rows. A nested root's rows
+  /// cannot stand in for its parent, and ad-hoc files do not cover a mounted root.
+  func hasIndexCoverage(for roots: [URL], appState: AppState) -> Bool {
+    guard !roots.isEmpty else { return true }
+    guard let pool = ensureOpen(into: appState) else { return false }
+    do {
+      return try Self.hasIndexCoverage(for: roots, pool: pool)
+    } catch {
+      report(error, appState: appState, action: "check Pensieve search index coverage")
+      return false
     }
+  }
+
+  func hasIndexCoverageInBackground(for roots: [URL], appState: AppState)
+    async -> Bool
+  {
+    guard !roots.isEmpty else { return true }
+    guard let pool = await ensureOpenInBackground(into: appState) else { return false }
     do {
       return try await Task.detached(priority: .userInitiated) {
-        try Self.indexedDocumentCount(forRootPaths: rootPaths, pool: pool)
+        try Self.hasIndexCoverage(for: roots, pool: pool)
       }.value
     } catch {
-      report(error, appState: appState, action: "count Pensieve search index rows")
-      return 0
+      report(error, appState: appState, action: "check Pensieve search index coverage")
+      return false
+    }
+  }
+
+  private nonisolated static func hasIndexCoverage(for roots: [URL], pool: DatabasePool)
+    throws -> Bool
+  {
+    // Queue behind any GC already holding the writer that may have taken its
+    // active-root snapshot before this open. A WAL reader could see its old rows.
+    try pool.writeWithoutTransaction { db in
+      for root in roots {
+        let hasRows = try Bool.fetchOne(
+          db,
+          sql: """
+            SELECT EXISTS (
+              SELECT 1 FROM workspaces w
+              JOIN documents d ON d.workspace_id = w.workspace_id
+              WHERE w.canonical_path = ? AND d.is_ad_hoc = 0
+            )
+            """,
+          arguments: [root.standardizedFileURL.path])
+        guard hasRows == true else { return false }
+      }
+      return true
     }
   }
 
@@ -2198,11 +2237,7 @@ final class IndexDatabase {
 
     do {
       try pool.write { db in
-        try Self.ensureWorkspaceRow(for: record, in: db)
-        // The caller's live text was written at the file's mtime, so that second is the only
-        // sound lower bound on when this body was current (see the stat skip in
-        // `prepareWorkspaceWritePlan`).
-        try Self.upsertDocument(record, indexedAt: record.mtime, in: db)
+        try Self.writeLiveDocument(record, at: document.url.standardizedFileURL.path, in: db)
       }
       refreshSearchResults(in: appState)
     } catch {
@@ -2231,6 +2266,7 @@ final class IndexDatabase {
   ) async -> Bool {
     guard !isRefusedAfterTermination("indexInBackground") else { return false }
     let record = Self.documentWriteRecord(from: document, body: body)
+    let path = document.url.standardizedFileURL.path
     // Chain position RESERVED before this call's first suspension point — see
     // `reserveSupersedePosition(_:)`. This entry point is the one the ordering defect bites
     // hardest: two saves of the SAME document parked on the initial open would resume unordered,
@@ -2260,9 +2296,7 @@ final class IndexDatabase {
         try await Task.detached(priority: .utility) {
           try pool.write { db in
             try Self.abandonIfClosedForTermination(latch)
-            try Self.ensureWorkspaceRow(for: record, in: db)
-            // Same lower bound as the sync `index(document:body:)`: the live text's own mtime.
-            try Self.upsertDocument(record, indexedAt: record.mtime, in: db)
+            try Self.writeLiveDocument(record, at: path, in: db)
           }
         }.value
         await self.refreshSearchResultsInBackground(in: appState)
@@ -2724,7 +2758,8 @@ final class IndexDatabase {
     roots: [URL],
     lastSeenAt: Date = Date(),
     documents: [DocumentRef],
-    appState: AppState? = nil
+    appState: AppState? = nil,
+    updatesActiveRoots: Bool = true
   ) async -> Bool {
     guard !isRefusedAfterTermination("upsertWorkspace") else { return false }
     // Same seam, same position, same reason as in the reindex/delta twins: the workspace-metadata
@@ -2783,6 +2818,7 @@ final class IndexDatabase {
           // The REGISTRY row for the whole N-root workspace (manifest / scan_session /
           // stats anchor). Document rows below live under their per-root workspace_ids.
           try Self.upsertWorkspace(identity: identity, roots: roots, lastSeenAt: lastSeenAt, in: db)
+          try Self.deleteOversizedDocuments(from: plan, latch: latch, in: db)
 
           // Group the candidate documents by their per-root workspace_id, then run the
           // SAME per-workspace writer the single-root path always used (`indexed_at =
@@ -2825,8 +2861,11 @@ final class IndexDatabase {
         }
         malloc_zone_pressure_relief(nil, 0)
       }.value
-      activeWorkspaceRootURLs = roots
-      liveWorkspaceRootURLs.replace(roots)
+      // The workspace shell publishes its roots before this write; a late completion must
+      // not replace a newer shell's roots.
+      if updatesActiveRoots {
+        setActiveWorkspaceRoots(roots)
+      }
       if automaticWorkspaceGCOnMaintenance, !didRunStartupGarbageCollection {
         didRunStartupGarbageCollection = true
         scheduleIndexWrite(ordering: .independent) { [weak self] in
@@ -2840,6 +2879,11 @@ final class IndexDatabase {
       report(error, appState: appState, action: "update Pensieve workspace index")
     }
     return false
+  }
+
+  func setActiveWorkspaceRoots(_ roots: [URL]) {
+    activeWorkspaceRootURLs = roots
+    liveWorkspaceRootURLs.replace(roots)
   }
 
   nonisolated static func applicationSupportDirectory(
@@ -2908,6 +2952,7 @@ final class IndexDatabase {
 
     try pool.write { db in
       try abandonIfClosedForTermination(latch)
+      try deleteOversizedDocuments(from: plan, latch: latch, in: db)
       // Workspaces represented in this reindex (so tombstoning is scoped to them),
       // each mapped to its REAL canonical_path so the search full-path
       // reconstruction (canonical_path || '/' || path) is correct.
@@ -3148,10 +3193,11 @@ final class IndexDatabase {
 
   /// Hard cap on individual file size ingested into `documents` / FTS5 so multi-gigabyte
   /// `.txt` logs or generated dumps cannot bloat `index.db`.
-  private nonisolated static let maxIndexedDocumentBytes = 8 * 1024 * 1024
+  fileprivate nonisolated static let maxIndexedDocumentBytes = 8 * 1024 * 1024
 
   private struct PreparedWorkspaceWritePlan: Sendable {
     var records: [DocumentWriteRecord]
+    var oversizedDocuments: [(workspaceID: String, path: String)]
     var canonicalByWorkspace: [String: String]
     var keptPathsByWorkspace: [String: Set<String>]
     /// Every workspace_id at least one input document resolved to (before shadowing or read
@@ -3173,7 +3219,7 @@ final class IndexDatabase {
   ) -> PreparedWorkspaceWritePlan {
     guard !documents.isEmpty else {
       return PreparedWorkspaceWritePlan(
-        records: [], canonicalByWorkspace: [:], keptPathsByWorkspace: [:],
+        records: [], oversizedDocuments: [], canonicalByWorkspace: [:], keptPathsByWorkspace: [:],
         documentWorkspaceIDs: [], readLowerBound: Int(Date().timeIntervalSince1970))
     }
 
@@ -3294,6 +3340,7 @@ final class IndexDatabase {
     let now = Date().timeIntervalSince1970
     let readLowerBound = Int(now)
     var records: [DocumentWriteRecord] = []
+    var oversizedDocuments: [(workspaceID: String, path: String)] = []
     var keptPathsByWorkspace: [String: Set<String>] = [:]
     var activeWorkspaces = Set<String>()
     var inlineBodyBytes = 0
@@ -3305,6 +3352,10 @@ final class IndexDatabase {
         let values = try? statURL.resourceValues(forKeys: [
           .contentModificationDateKey, .fileSizeKey, .isReadableKey,
         ])
+        if let fileSize = values?.fileSize, fileSize > Self.maxIndexedDocumentBytes {
+          oversizedDocuments.append((meta.workspaceID, meta.storedPath))
+          return
+        }
         // Skip the read only when the stored (whole-second mtime, size) can still tell an edit
         // apart. It cannot for a "racily clean" row: one whose body was read in the SAME second
         // as its mtime, since a later same-size write within that second leaves both unchanged
@@ -3330,18 +3381,19 @@ final class IndexDatabase {
           return
         }
 
-        if let fileSize = values?.fileSize, fileSize > Self.maxIndexedDocumentBytes {
-          return
-        }
         guard let body = try? String(contentsOf: meta.url, encoding: .utf8) else { return }
         let modifiedAt =
           values?.contentModificationDate?.timeIntervalSince1970 ?? now
-        let size = values?.fileSize ?? body.utf8.count
-        guard size <= Self.maxIndexedDocumentBytes else { return }
+        let bodyBytes = body.utf8.count
+        guard bodyBytes <= Self.maxIndexedDocumentBytes else {
+          oversizedDocuments.append((meta.workspaceID, meta.storedPath))
+          return
+        }
+        let size = values?.fileSize ?? bodyBytes
         let docTitle = title(fromMarkdown: body, fallback: meta.document.title)
-        let keepInline = inlineBodyBytes + size <= Self.maxInlineWritePlanBodyBytes
+        let keepInline = inlineBodyBytes + bodyBytes <= Self.maxInlineWritePlanBodyBytes
         if keepInline {
-          inlineBodyBytes += size
+          inlineBodyBytes += bodyBytes
         }
         let record = DocumentWriteRecord(
           workspaceID: meta.workspaceID,
@@ -3377,11 +3429,24 @@ final class IndexDatabase {
 
     return PreparedWorkspaceWritePlan(
       records: records,
+      oversizedDocuments: oversizedDocuments,
       canonicalByWorkspace: canonicalByWorkspace,
       keptPathsByWorkspace: keptPathsByWorkspace,
       documentWorkspaceIDs: touchedWorkspaceIDs,
       readLowerBound: readLowerBound
     )
+  }
+
+  /// Even when a root contributes no writable records, remove its oversized rows.
+  private nonisolated static func deleteOversizedDocuments(
+    from plan: PreparedWorkspaceWritePlan, latch: TerminationLatch, in db: Database
+  ) throws {
+    for (workspaceID, path) in plan.oversizedDocuments {
+      try abandonIfClosedForTermination(latch)
+      try db.execute(
+        sql: "DELETE FROM documents WHERE workspace_id = ? AND path = ?",
+        arguments: [workspaceID, path])
+    }
   }
 
   private enum DocumentWriteRecordResult {
@@ -3415,18 +3480,21 @@ final class IndexDatabase {
       return .oversized
     }
     guard let body = try? String(contentsOf: url, encoding: .utf8) else { return .unreadable }
-    guard body.utf8.count <= Self.maxIndexedDocumentBytes else { return .oversized }
-    return .record(documentWriteRecord(from: document, body: body))
+    guard let record = documentWriteRecord(from: document, body: body) else { return .oversized }
+    return .record(record)
   }
 
   private nonisolated static func documentWriteRecord(from document: DocumentRef, body: String)
-    -> DocumentWriteRecord
+    -> DocumentWriteRecord?
   {
+    let bodyBytes = body.utf8.count
+    guard bodyBytes <= Self.maxIndexedDocumentBytes else { return nil }
     let url = document.url.standardizedFileURL
     let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+    let size = values?.fileSize ?? bodyBytes
+    guard size <= Self.maxIndexedDocumentBytes else { return nil }
     let modifiedAt =
       values?.contentModificationDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
-    let size = values?.fileSize ?? Data(body.utf8).count
     let title = title(fromMarkdown: body, fallback: document.title)
 
     // Workspace doc (scanned): under its own workspace_id + relative path.
@@ -3454,6 +3522,18 @@ final class IndexDatabase {
       mtime: Int(modifiedAt),
       size: size,
       isAdHoc: true)
+  }
+
+  private nonisolated static func writeLiveDocument(
+    _ record: DocumentWriteRecord?, at fullPath: String, in db: Database
+  ) throws {
+    guard let record else {
+      try Self.deleteDocumentByFullPath(fullPath, in: db)
+      return
+    }
+    try Self.ensureWorkspaceRow(for: record, in: db)
+    // The live text's own mtime is the lower bound used by the full-scan stat shortcut.
+    try Self.upsertDocument(record, indexedAt: record.mtime, in: db)
   }
 
   /// Ensures the `workspaces` row exists for a write record (FK target). Ad-hoc
@@ -4299,7 +4379,10 @@ private struct DocumentWriteRecord: Sendable {
   func resolvedBody() -> String? {
     if let inlineBody { return inlineBody }
     guard let bodyURL else { return nil }
-    return try? String(contentsOf: bodyURL, encoding: .utf8)
+    guard let body = try? String(contentsOf: bodyURL, encoding: .utf8),
+      body.utf8.count <= IndexDatabase.maxIndexedDocumentBytes
+    else { return nil }
+    return body
   }
 }
 

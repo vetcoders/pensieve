@@ -1277,6 +1277,7 @@ final class FolderManager {
     if bookmarkError == nil {
       persistExcludedPaths(Set(retainedExclusions), into: appState)
     }
+    indexDatabase.setActiveWorkspaceRoots(survivingRootURLs)
     appState.workspaceRoots = survivingRoots
     appState.folderURL = survivingRootURLs.first?.standardizedFileURL
     appState.workspaceSearchResults.removeAll {
@@ -1508,6 +1509,7 @@ final class FolderManager {
     // `scheduleIndexMaintenance(after:)`.
     indexUpdateTask?.cancel()
     workspaceIndexWriteTask?.cancel()
+    indexDatabase.setActiveWorkspaceRoots([])
     // Closing a workspace is the quietest moment the index ever gets: no watcher, and whatever
     // writes are still queued are drained before the compaction runs. Bound the WAL and reclaim
     // freed pages here so the storm of a workspace's lifetime does not survive into the next one.
@@ -1549,6 +1551,7 @@ final class FolderManager {
     rootURLs requestedRootURLs: [URL], fileURLs: [URL], into appState: AppState
   ) {
     let rootURLs = uniqueRoots(requestedRootURLs)
+    indexDatabase.setActiveWorkspaceRoots(rootURLs)
     workspaceBuildTask?.cancel()
     workspaceBuildTask = nil
     workspaceValidationTask?.cancel()
@@ -1575,8 +1578,10 @@ final class FolderManager {
     let scanExclusions = appState.excludedWorkspacePaths
     let scans = workspaceBuilder(roots, scanExclusions)
     applyWorkspaceScans(scans, into: appState)
+    let indexHasCoverage = indexDatabase.hasIndexCoverage(
+      for: scans.compactMap { $0.documents.isEmpty ? nil : $0.rootNode.url }, appState: appState)
 
-    if attemptColdStartValidSkip(
+    if indexHasCoverage, attemptColdStartValidSkip(
       scans: scans, rootURLs: rootURLs, exclusions: scanExclusions, into: appState)
     {
       selectRestoredDocument(selection, into: appState)
@@ -1588,7 +1593,7 @@ final class FolderManager {
     DebugTrace.log("cold reindex roots=\(rootURLs.count)")
     // The skip-gate said no: index writes are genuinely ahead — NOW the import claim is honest.
     setOpenActivity(.indexing(documentCount: appState.allDocuments.count), into: appState)
-    coldRebuildWorkspace(scans: scans, into: appState)
+    coldRebuildWorkspace(scans: scans, indexHasCoverage: indexHasCoverage, into: appState)
     // Hand the manifest commit the fingerprint derived from THIS walk so it does not re-walk.
     // Multi-root delegates to the single-root v1 fingerprint byte-for-byte when count == 1, so
     // single-root manifests are unchanged; N>1 gets the root-qualified v2 fingerprint.
@@ -1612,11 +1617,14 @@ final class FolderManager {
   /// the live refresh search tail keyed on the IN-MEMORY baseline, this honors the on-disk
   /// baseline so a relaunch with no `.md` changes
   /// SKIPS the reindex entirely. The caller owns the one walk; this never re-walks.
-  private func coldRebuildWorkspace(scans: [WorkspaceScan], into appState: AppState) {
+  private func coldRebuildWorkspace(
+    scans: [WorkspaceScan], indexHasCoverage: Bool, into appState: AppState
+  ) {
     let roots = appState.workspaceRoots.map(\.url)
     let currentSignature = FolderManager.signature(from: scans)
     indexUpdateTask = performColdIndex(
-      rootURLs: roots, currentSignature: currentSignature, into: appState)
+      rootURLs: roots, currentSignature: currentSignature, indexHasCoverage: indexHasCoverage,
+      into: appState)
   }
 
   /// Whether the PERSISTED `.md` signature still describes the tree the current walk found — the
@@ -1661,15 +1669,13 @@ final class FolderManager {
   /// it computes the substrate fingerprint FROM that walk (no second walk) and asks the substrate
   /// for the SAME `.valid` verdict the in-session hot-reopen uses.
   ///
-  /// Returns `true` ONLY when ALL of the following hold (else `false` → caller does the full
-  /// cold path unchanged, preserving every existing behavior):
+  /// The caller checks coverage for each nonempty root before consulting this gate. A cache hit
+  /// also requires:
   /// - the workspace identity + fingerprint key on the FULL root set (N≥1; single-root reduces to
   ///   the byte-identical legacy key, so single-root caches stay warm — multi-root is now keyed
   ///   too, in lockstep with `attemptHotReopen`/`cacheIdentity`/`commitWorkspaceManifest`);
   /// - the substrate verdict is genuinely `.valid` (tree-fingerprint match + schema/scanner/
   ///   exclusions/roots/bookmark checks) — NOT a new validity notion;
-  /// - the FTS index already has rows for this workspace (empty-index guard, invariant 2): a
-  ///   matching fingerprint over an empty index must still FULL-reindex, never skip;
   /// - the PERSISTED `.md` signature still describes this walk (round 21, finding 1) — see
   ///   `persistedIndexAgreesWithTree` for why the fingerprint alone cannot answer this.
   ///
@@ -1682,7 +1688,6 @@ final class FolderManager {
     rootURLs: [URL],
     exclusions: Set<String>,
     precomputedFingerprint: TreeFingerprint? = nil,
-    precomputedIndexedDocumentCount: Int? = nil,
     persistPresentationCache: Bool = true,
     into appState: AppState
   ) -> Bool {
@@ -1706,17 +1711,6 @@ final class FolderManager {
         precomputedFingerprint: fingerprint
       )
       guard case .valid = verdict else { return false }
-
-      // Empty/missing index guard (invariant 2): a matching fingerprint over an index with no
-      // rows for this workspace must NOT skip — the operator may have nuked the index. The background
-      // path pre-computes the count OFF the main actor and passes it in; the sync path computes here.
-      let rootPaths = rootURLs.map { $0.standardizedFileURL.path }
-      let indexedCount =
-        precomputedIndexedDocumentCount
-        ?? indexDatabase.indexedDocumentCount(forRootPaths: rootPaths, appState: appState)
-      guard indexedCount > 0 else {
-        return false
-      }
 
       // Round 21, finding 1: the persisted `.md` signature has to CORROBORATE the fingerprint before
       // this gate may suppress the whole cold path, because the fingerprint is persisted before its
@@ -1759,6 +1753,8 @@ final class FolderManager {
     rootURLs requestedRootURLs: [URL], fileURLs: [URL], into appState: AppState
   ) {
     let rootURLs = uniqueRoots(requestedRootURLs)
+    // Publish before restoring the cached tree or suspending for validation.
+    indexDatabase.setActiveWorkspaceRoots(rootURLs)
     workspaceBuildTask?.cancel()
     workspaceBuildTask = nil
     workspaceValidationTask?.cancel()
@@ -1921,19 +1917,11 @@ final class FolderManager {
         cacheIsValid = false
       }
 
-      // In-session hot reopen preserves its prior index-content invariant. Cold launch additionally
-      // proves the index has rows before taking the valid-skip route.
-      if cacheIsValid, isHotReopen {
-        self.setOpenActivity(.cacheHit(label), into: appState)
-        self.lastWorkspaceSignature = validation.searchSignature
-        appState.lastError = nil
-        self.selectRestoredDocument(selection, into: appState)
-        self.startWatching(urls: appState.workspaceRoots.map(\.url), appState: appState)
-        return
+      let nonemptyRoots = validation.scans.compactMap {
+        $0.documents.isEmpty ? nil : $0.rootNode.url
       }
-
-      let indexedCount = await self.indexDatabase.indexedDocumentCountInBackground(
-        forRootPaths: roots.map { $0.standardizedFileURL.path }, appState: appState)
+      let indexHasCoverage = await self.indexDatabase.hasIndexCoverageInBackground(
+        for: nonemptyRoots, appState: appState)
       guard !Task.isCancelled, generation == self.openFlowGeneration,
         self.buildStillOwnsWorkspace(
           rootPaths: expectedRootPaths,
@@ -1942,15 +1930,13 @@ final class FolderManager {
         )
       else { return }
 
-      // The background sibling of `attemptColdStartValidSkip`'s gate, and it carries the round-21
-      // corroboration for the same reason: this branch suppresses the manifest commit AND
-      // `performColdIndex` below, so a fingerprint left describing an index write that never
-      // committed would be believed here too. The validation job already read both signatures off
-      // the one walk it owns, so this costs no scan.
-      if cacheIsValid, indexedCount > 0,
-        FolderManager.persistedIndexAgreesWithTree(
-          persisted: validation.persistedSearchSignature,
-          current: validation.currentSearchSignature)
+      // On cold launch, the persisted search signature must also corroborate the cache verdict:
+      // the manifest can describe an index write that did not commit.
+      if cacheIsValid, indexHasCoverage,
+        isHotReopen
+          || FolderManager.persistedIndexAgreesWithTree(
+            persisted: validation.persistedSearchSignature,
+            current: validation.currentSearchSignature)
       {
         self.setOpenActivity(.cacheHit(label), into: appState)
         self.lastWorkspaceSignature = validation.searchSignature
@@ -1988,8 +1974,8 @@ final class FolderManager {
       guard !Task.isCancelled, generation == self.openFlowGeneration else { return }
       let indexTask = self.performColdIndex(
         rootURLs: roots,
-        currentSignature: validation.searchSignature,
-        precomputedIndexHasContent: indexedCount > 0,
+        currentSignature: validation.currentSearchSignature,
+        indexHasCoverage: indexHasCoverage,
         into: appState
       )
       self.indexUpdateTask = indexTask
@@ -2053,6 +2039,10 @@ final class FolderManager {
       )
       switch verdict {
       case .valid:
+        let nonemptyRoots = Set(appState.documents.compactMap(\.rootURL))
+        guard indexDatabase.hasIndexCoverage(for: Array(nonemptyRoots), appState: appState) else {
+          return false
+        }
         setOpenActivity(.cacheHit(label), into: appState)
         // In-session hot-reopen: the pool is already open from the initial cold open, so this is a
         // no-op fast return; the rare first-open runs OFF the main thread rather than blocking it.
@@ -2372,12 +2362,11 @@ final class FolderManager {
   /// Decides the cold-open FTS work using the PERSISTED `.md` signature (survives across
   /// launches, unlike the in-memory `lastWorkspaceSignature`) and an index-content guard:
   ///
-  /// - persisted == current AND index already has rows for this workspace → SKIP the reindex
+  /// - persisted == current AND every nonempty root has index coverage → SKIP the reindex
   ///   entirely (the common relaunch-with-no-changes case; kills the per-launch reindex storm);
-  /// - persisted exists, differs, index has rows → INCREMENTAL delta: upsert only added/modified
-  ///   docs, delete removed paths (the live-folder case: operator edited a few files);
-  /// - no persisted signature, OR the index is empty/missing for this workspace (true first run
-  ///   / post-reset / operator nuked Application Support) → FULL reindex.
+  /// - persisted exists, differs, all nonempty roots have coverage → INCREMENTAL: upsert added or
+  ///   modified documents and delete removed paths;
+  /// - no persisted signature, or any nonempty root lacks coverage → FULL reindex.
   ///
   /// In all three branches the in-memory baseline is set to `current` so the first subsequent
   /// edit goes incremental. The persisted signature is (re)written ONLY after the index write
@@ -2390,13 +2379,12 @@ final class FolderManager {
   private func performColdIndex(
     rootURLs: [URL],
     currentSignature: WorkspaceSignature?,
-    precomputedIndexHasContent: Bool? = nil,
+    indexHasCoverage: Bool,
     into appState: AppState
   ) -> Task<Void, Never>? {
     let documents = appState.allDocuments
     let indexDatabase = indexDatabase
     let identity = cacheIdentity(rootURLs: rootURLs, appState: appState)
-    let rootPaths = rootURLs.map { $0.standardizedFileURL.path }
     // Prior in-memory baseline; the Task tails reset to it if the FTS write fails (see
     // `revertBaselineOnFailedWrite`). At true cold open this is nil — a failed write then leaves
     // the baseline nil so the first edit FULL-reindexes (fail open), which is correct.
@@ -2415,14 +2403,8 @@ final class FolderManager {
     }
 
     let persisted = cacheStore.readSearchSignature(for: identity)
-    // The background import path pre-computes this content guard OFF the main actor and passes it in;
-    // the legacy synchronous path computes it here (its `pool.read` then runs on the caller's thread).
-    let indexHasContent =
-      precomputedIndexHasContent
-      ?? (indexDatabase.indexedDocumentCount(forRootPaths: rootPaths, appState: appState) > 0)
-
     // SKIP: nothing changed and the index is already populated for this workspace.
-    if let persisted, indexHasContent,
+    if let persisted, indexHasCoverage,
       WorkspaceSignature.delta(from: persisted, to: currentSignature).isEmpty
     {
       lastWorkspaceSignature = currentSignature
@@ -2430,7 +2412,7 @@ final class FolderManager {
     }
 
     // INCREMENTAL: a persisted baseline exists, it differs, and the index has rows to delta.
-    if let persisted, indexHasContent {
+    if let persisted, indexHasCoverage {
       let delta = WorkspaceSignature.delta(from: persisted, to: currentSignature)
       let documentsByPath = Dictionary(
         documents.map { ($0.url.standardizedFileURL.path, $0) },
@@ -2451,7 +2433,7 @@ final class FolderManager {
       }
     }
 
-    // FULL: no persisted signature, or the index is empty/missing for this workspace.
+    // FULL: no persisted signature, or a nonempty root lacks coverage.
     let cacheStore = cacheStore
     lastWorkspaceSignature = currentSignature
     return Task { [weak self, weak appState] in
@@ -2531,7 +2513,8 @@ final class FolderManager {
             identity: identity,
             roots: rootURLs,
             documents: documents,
-            appState: appState
+            appState: appState,
+            updatesActiveRoots: false
           )
         else { return }
 
