@@ -180,7 +180,7 @@ final class TrashTestHarness {
 
   func captureState() async -> TrashStateSnapshot {
     let rootPaths = appState.workspaceRoots.map { $0.url.standardizedFileURL.path }
-    let indexedCount = await indexDatabase.indexedDocumentCountInBackground(
+    let indexedCount = indexDatabase.indexedDocumentCount(
       forRootPaths: rootPaths,
       appState: appState
     )

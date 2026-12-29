@@ -294,7 +294,7 @@ final class WorkspaceTrashTests: XCTestCase {
   }
 
   private func indexedCount(in harness: TrashTestHarness) async -> Int {
-    await harness.indexDatabase.indexedDocumentCountInBackground(
+    harness.indexDatabase.indexedDocumentCount(
       forRootPaths: harness.appState.workspaceRoots.map { $0.url.path },
       appState: harness.appState
     )
