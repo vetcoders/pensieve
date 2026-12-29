@@ -65,6 +65,12 @@ final class DocumentToolHost: AskToolHosting, Sendable {
     return metadata?()
   }
 
+  @MainActor
+  func editTarget() -> AskEditTarget? {
+    guard isActive(), let document = snapshot(), document.id == documentID else { return nil }
+    return AskEditTarget(host: self, document: document.title)
+  }
+
   @concurrent
   func execute(name: String, argumentsJson arguments: String) async throws -> String {
     try Task.checkCancellation()
@@ -194,7 +200,7 @@ final class DocumentToolHost: AskToolHosting, Sendable {
     let offset: Int?
     let limit: Int?
   }
-  private struct Replacement: Decodable {
+  struct Replacement: Decodable {
     let revision: String
     let oldText: String
     let newText: String

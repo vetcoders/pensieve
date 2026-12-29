@@ -52,6 +52,11 @@ struct ResponsesTextResult: Equatable, Sendable {
 enum ResponsesTransport {
   typealias LineStream = AsyncThrowingStream<String, any Error>
 
+  struct LineResponse: Sendable {
+    let lines: LineStream
+    let cancel: @Sendable () -> Void
+  }
+
   /// Maximum error body read on a non-2xx streaming response (prevents unbounded reads on HTML proxies).
   static let maxErrorBodyBytes = 65_536
 
@@ -85,8 +90,6 @@ enum ResponsesTransport {
     instructions: String,
     input: [[String: Any]],
     stream: Bool,
-    store: Bool? = nil,
-    previousResponseID: String? = nil,
     tools: [[String: Any]]? = nil,
     toolChoice: String? = nil,
     parallelToolCalls: Bool? = nil,
@@ -97,13 +100,8 @@ enum ResponsesTransport {
       "instructions": instructions,
       "input": input,
       "stream": stream,
+      "store": false,
     ]
-    if let store {
-      body["store"] = store
-    }
-    if let previousResponseID, !previousResponseID.isEmpty {
-      body["previous_response_id"] = previousResponseID
-    }
     if let tools {
       body["tools"] = tools
     }
@@ -319,12 +317,16 @@ enum ResponsesTransport {
   }
 
   /// Performs a live streaming HTTP request and reads the bounded error body when non-2xx.
-  static func sendLines(_ request: URLRequest) async throws -> LineStream {
-    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+  static func sendLines(_ request: URLRequest) async throws -> LineResponse {
+    let (bytes, response) = try await URLSession.shared.bytes(
+      for: request, delegate: ProviderAPIKeyRedirectGuard.shared)
+    let requestTask = bytes.task
     guard let http = response as? HTTPURLResponse else {
+      requestTask.cancel()
       throw URLError(.badServerResponse)
     }
     guard (200..<300).contains(http.statusCode) else {
+      defer { requestTask.cancel() }
       var errorData = Data()
       errorData.reserveCapacity(1024)
       for try await byte in bytes {
@@ -334,19 +336,23 @@ enum ResponsesTransport {
       let detail = providerErrorMessage(from: errorData)
       throw ResponsesTransportError.httpStatus(code: http.statusCode, message: detail)
     }
-    return LineStream { continuation in
-      let producer = Task {
-        do {
-          for try await line in bytes.lines {
-            continuation.yield(line)
-          }
-          continuation.finish()
-        } catch {
-          continuation.finish(throwing: error)
+    let (lines, continuation) = LineStream.makeStream()
+    let producer = Task {
+      do {
+        for try await line in bytes.lines {
+          if case .terminated = continuation.yield(line) { return }
         }
+        continuation.finish()
+      } catch {
+        continuation.finish(throwing: error)
       }
-      continuation.onTermination = { _ in producer.cancel() }
     }
+    let cancel: @Sendable () -> Void = {
+      producer.cancel()
+      requestTask.cancel()
+    }
+    continuation.onTermination = { _ in cancel() }
+    return LineResponse(lines: lines, cancel: cancel)
   }
 
   /// Extracts a clean, single-line provider error message from an HTTP response body.
@@ -373,22 +379,6 @@ enum ResponsesTransport {
       }
     }
     return extractDirectErrorDetail(from: object)
-  }
-
-  /// Identifies OpenAI/Responses invalid `previous_response_id` errors for one-shot continuation reset.
-  static func isInvalidContinuationError(_ data: Data) -> Bool {
-    guard
-      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-      let error = json["error"] as? [String: Any]
-    else { return false }
-    let fields = [
-      error["param"] as? String,
-      error["code"] as? String,
-      error["message"] as? String,
-    ].compactMap { $0?.lowercased() }
-    return fields.contains { value in
-      value.contains("previous_response") || value.contains("response id")
-    }
   }
 
   static func singleLine(_ value: String) -> String {
@@ -637,14 +627,17 @@ struct ResponsesStreamAccumulator {
         doneText = text
       }
     case "response.completed":
-      if let response = event["response"] as? [String: Any] {
-        try ResponsesTransport.checkResponseStatus(response)
-        completedResponse = response
-        if let id = (response["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-          !id.isEmpty
-        {
-          responseID = id
-        }
+      guard let response = event["response"] as? [String: Any] else { return }
+      try ResponsesTransport.checkResponseStatus(response)
+      guard
+        response["output"] is [[String: Any]] || response["output_text"] is String
+          || (response["status"] as? String)?.lowercased() == "completed"
+      else { return }
+      completedResponse = response
+      if let id = (response["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !id.isEmpty
+      {
+        responseID = id
       }
     case "response.failed":
       let detail = ResponsesTransport.extractEventErrorMessage(from: event)

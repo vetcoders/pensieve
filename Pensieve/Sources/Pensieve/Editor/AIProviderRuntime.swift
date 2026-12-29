@@ -122,6 +122,10 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
   private let laneChoiceSuiteName: String?
   private let sendRequest: RequestSender
 
+  private var providerDefaults: UserDefaults {
+    laneChoiceSuiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+  }
+
   init(
     environment: ProviderEnvironmentManaging = ProcessProviderEnvironment(),
     keychain: ProviderAPIKeyStoring = KeychainProviderAPIKeyStore(),
@@ -189,43 +193,21 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
 
     for configuration in configurations {
       let fingerprint = configuration.fingerprint
-      let sameProvider =
-        session.providerFingerprint == nil || session.providerFingerprint == fingerprint
-      var preparedSession = session
-      preparedSession.prepare(for: fingerprint)
-      var invalidatedOpaqueContinuation = !sameProvider && session.continuation != .none
 
       do {
-        let result: ProviderResult
-        do {
-          result = try await request(
-            configuration: configuration,
-            input: input,
-            instructions: instructions,
-            maxTokens: maxTokens,
-            session: preparedSession,
-            useOpaqueContinuation: sameProvider)
-        } catch RuntimeError.invalidContinuation {
-          // An opaque Responses chain can expire server-side. Replay the explicit,
-          // accepted ledger exactly once and never retry a cancelled request.
-          try Task.checkCancellation()
-          invalidatedOpaqueContinuation = true
-          result = try await request(
-            configuration: configuration,
-            input: input,
-            instructions: instructions,
-            maxTokens: maxTokens,
-            session: preparedSession,
-            useOpaqueContinuation: false)
-        }
+        let text = try await request(
+          configuration: configuration,
+          input: input,
+          instructions: instructions,
+          maxTokens: maxTokens,
+          session: session)
         return AICandidate(
           documentID: session.documentID,
-          text: result.text,
+          text: text,
           providerInput: input,
           providerFingerprint: fingerprint,
-          pendingContinuation: result.responseID.map(DocumentAIContinuation.openAI)
-            ?? .none,
-          invalidatedOpaqueContinuation: invalidatedOpaqueContinuation,
+          pendingContinuation: .none,
+          invalidatedOpaqueContinuation: session.continuation != .none,
           documentRevision: documentRevision,
           replacementRange: replacementRange)
       } catch is CancellationError {
@@ -251,27 +233,21 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
 
     for configuration in configurations {
       let fingerprint = configuration.fingerprint
-      let sameProvider =
-        session.providerFingerprint == nil || session.providerFingerprint == fingerprint
-      var preparedSession = session
-      preparedSession.prepare(for: fingerprint)
-      let invalidatedOpaqueContinuation = !sameProvider && session.continuation != .none
 
       do {
-        let result = try await request(
+        let text = try await request(
           configuration: configuration,
           input: input,
           instructions: instructions,
           maxTokens: nil,
-          session: preparedSession,
-          useOpaqueContinuation: false)
+          session: session)
         return AICandidate(
           documentID: session.documentID,
-          text: result.text,
+          text: text,
           providerInput: input,
           providerFingerprint: fingerprint,
-          pendingContinuation: result.responseID.map(DocumentAIContinuation.openAI) ?? .none,
-          invalidatedOpaqueContinuation: invalidatedOpaqueContinuation,
+          pendingContinuation: .none,
+          invalidatedOpaqueContinuation: session.continuation != .none,
           documentRevision: context.documentRevision,
           replacementRange: NSRange(
             location: context.rangeLocation, length: context.rangeLength))
@@ -291,9 +267,8 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     input: String,
     instructions: String,
     maxTokens: UInt32?,
-    session: DocumentAISession,
-    useOpaqueContinuation: Bool
-  ) async throws -> ProviderResult {
+    session: DocumentAISession
+  ) async throws -> String {
     if case .oauth(let provider, let initialTokens) = configuration.auth {
       return try await executeOAuthRequest(
         provider: provider,
@@ -316,27 +291,11 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
           apiKey: resolvedAPIKey,
           stream: true,
           timeoutInterval: 30)
-        let previousResponseID: String? = {
-          guard useOpaqueContinuation,
-            case .openAI(let value) = session.continuation
-          else { return nil }
-          return value
-        }()
-        let replay =
-          previousResponseID == nil
-          ? Self.replayedResponsesDictionaries(session.acceptedTurns, currentInput: input)
-          : [
-            [
-              "role": "user",
-              "content": [["type": "input_text", "text": input]],
-            ]
-          ]
         request.httpBody = try ResponsesTransport.makeBody(
           model: configuration.model,
           instructions: instructions,
-          input: replay,
-          stream: true,
-          previousResponseID: previousResponseID)
+          input: Self.replayedResponsesDictionaries(session.acceptedTurns, currentInput: input),
+          stream: true)
       case .anthropicMessages:
         request = URLRequest(url: configuration.endpoint)
         request.httpMethod = "POST"
@@ -378,14 +337,6 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
 
     guard (200..<300).contains(response.statusCode) else {
       let detail = ResponsesTransport.providerErrorMessage(from: data)
-      if configuration.shape == .openAIResponses,
-        useOpaqueContinuation,
-        case .openAI = session.continuation,
-        response.statusCode == 404
-          || (response.statusCode == 400 && ResponsesTransport.isInvalidContinuationError(data))
-      {
-        throw RuntimeError.invalidContinuation
-      }
       throw AIModelError.modelError(
         msg: "completion request failed: HTTP \(response.statusCode): \(detail)")
     }
@@ -404,7 +355,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
           throw AIModelError.modelError(
             msg: "completion response parse failed: response did not contain output text")
         }
-        return ProviderResult(text: parsed.text, responseID: parsed.responseID)
+        return parsed.text
       case .anthropicMessages:
         let decoded = try JSONDecoder().decode(AnthropicResponse.self, from: data)
         let text = decoded.content.compactMap(\.text).joined()
@@ -416,9 +367,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
           throw AIModelError.modelError(
             msg: "completion request failed: provider refused the request")
         }
-        // Anthropic msg_* identifiers are response identifiers, not continuation
-        // tokens. Messages continuity is always the explicit accepted ledger.
-        return ProviderResult(text: text, responseID: nil)
+        return text
       }
     } catch let error as AIModelError {
       throw error
@@ -454,7 +403,7 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
     input: String,
     instructions: String,
     session: DocumentAISession
-  ) async throws -> ProviderResult {
+  ) async throws -> String {
     var tokens = initialTokens
     if tokens.isExpired(), tokens.refreshToken != nil {
       tokens = try await refreshOAuthTokens(tokens, for: provider)
@@ -502,14 +451,14 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
         throw AIModelError.modelError(
           msg: "completion response parse failed: response did not contain output text")
       }
-      return ProviderResult(text: parsed.text, responseID: nil)
+      return parsed.text
     case .googleGemini:
       let text = try OAuthAccountRuntime.parseGoogleCCAResponse(from: data)
       guard !text.isEmpty else {
         throw AIModelError.modelError(
           msg: "completion response parse failed: response did not contain output text")
       }
-      return ProviderResult(text: text, responseID: nil)
+      return text
     }
   }
 
@@ -603,21 +552,15 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
         shape == .anthropicMessages
         ? ProviderSettings.anthropicAPIKeyEnvironmentKeys + ProviderSettings.apiKeyEnvironmentKeys
         : ProviderSettings.apiKeyEnvironmentKeys
-      var apiKey = firstNonEmptyValue(for: keySearch)
-      let isLocalEndpoint =
-        configuration.endpoint.host == "localhost"
-        || configuration.endpoint.host == "127.0.0.1"
-        || configuration.endpoint.host == "::1"
-      if apiKey == nil, !isLocalEndpoint {
-        apiKey = try keychain.loadAPIKey()
-      }
-      return apiKey
+      if let apiKey = firstNonEmptyValue(for: keySearch) { return apiKey }
+      return try ProviderSettings.loadSavedAPIKey(
+        shape: shape, endpoint: configuration.endpoint.absoluteString, defaults: providerDefaults,
+        keychain: keychain)
     }
   }
 
   private func resolveConfigurationChain() throws -> [Configuration] {
-    let defaults =
-      laneChoiceSuiteName.flatMap { UserDefaults(suiteName: $0) } ?? UserDefaults.standard
+    let defaults = providerDefaults
     let apiKeyPinned = GrokAccount.apiKeyLaneIsPinned(defaults)
 
     var oauthCandidates: [Configuration] = []
@@ -853,7 +796,8 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
   }
 
   private static func liveRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-    let (data, response) = try await URLSession.shared.data(for: request)
+    let (data, response) = try await URLSession.shared.data(
+      for: request, delegate: ProviderAPIKeyRedirectGuard.shared)
     guard let response = response as? HTTPURLResponse else {
       throw URLError(.badServerResponse)
     }
@@ -870,10 +814,6 @@ final class AIProviderRuntime: AutocompleteCompleting, SessionAutocompleteComple
 typealias OpenAIResponsesAutocompleteBackend = AIProviderRuntime
 
 extension AIProviderRuntime {
-  fileprivate enum RuntimeError: Error {
-    case invalidContinuation
-  }
-
   fileprivate enum CandidateAuth: Sendable {
     case apiKey(String?)
     case lazyKeychainOrEnv(shape: CompletionProviderShape)
@@ -892,11 +832,6 @@ extension AIProviderRuntime {
         endpoint: endpoint.absoluteString,
         model: model)
     }
-  }
-
-  fileprivate struct ProviderResult {
-    let text: String
-    let responseID: String?
   }
 
   fileprivate struct AnthropicRequest: Encodable {

@@ -23,7 +23,6 @@ struct AskEditDiffLine: Identifiable, Equatable, Sendable {
 
 struct AskEditReplacementPreview: Equatable, Sendable {
   var revision: String?
-  var path: String?
   var oldText: String
   var newText: String
   var lines: [AskEditDiffLine]
@@ -35,48 +34,37 @@ struct AskEditReplacementPreview: Equatable, Sendable {
 enum AskEditApprovalPayload: Equatable, Sendable {
   case replacement(AskEditReplacementPreview)
   case rawSummary(String)
+
+  var canApprove: Bool {
+    guard case .replacement(let preview) = self else { return false }
+    return preview.revision != nil && preview.truncatedLineCount == 0
+  }
 }
 
 /// Parses `document_replace` approval arguments (`old_text`, `new_text`,
 /// `revision`) into a line-oriented human diff, with a graceful fallback to
 /// pretty-printed JSON or raw text if the payload has an unexpected shape.
 enum AskEditApprovalDiff {
-  static let maxDiffLines = 240
-
   static func parse(summary: String) -> AskEditApprovalPayload {
-    guard let data = summary.data(using: .utf8),
-      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else {
-      return .rawSummary(summary)
-    }
-
-    if let oldText = object["old_text"] as? String,
-      let newText = object["new_text"] as? String
+    let data = Data(summary.utf8)
+    if let replacement = try? JSONDecoder().decode(DocumentToolHost.Replacement.self, from: data),
+      !replacement.revision.isEmpty
     {
-      let revision: String?
-      if let revString = object["revision"] as? String, !revString.isEmpty {
-        revision = revString
-      } else if let revNumber = object["revision"] as? NSNumber {
-        revision = revNumber.stringValue
-      } else {
-        revision = nil
-      }
-      let path = (object["path"] as? String).flatMap { $0.isEmpty ? nil : $0 }
-      let computed = diffLines(oldText: oldText, newText: newText)
+      let computed = diffLines(oldText: replacement.oldText, newText: replacement.newText)
       return .replacement(
         AskEditReplacementPreview(
-          revision: revision,
-          path: path,
-          oldText: oldText,
-          newText: newText,
+          revision: replacement.revision,
+          oldText: replacement.oldText,
+          newText: replacement.newText,
           lines: computed.lines,
           removedLineCount: computed.removed,
           addedLineCount: computed.added,
           truncatedLineCount: computed.truncated))
     }
 
-    if let prettyData = try? JSONSerialization.data(
-      withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
+    if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+      let prettyData = try? JSONSerialization.data(
+        withJSONObject: object, options: [.prettyPrinted, .sortedKeys]),
       let pretty = String(data: prettyData, encoding: .utf8)
     {
       return .rawSummary(pretty)
@@ -85,12 +73,12 @@ enum AskEditApprovalDiff {
   }
 
   static func diffLines(
-    oldText: String, newText: String, maxLines: Int = maxDiffLines
+    oldText: String, newText: String, maxLines: Int = .max
   ) -> (lines: [AskEditDiffLine], removed: Int, added: Int, truncated: Int) {
     let oldLines = splitLines(oldText)
     let newLines = splitLines(newText)
 
-    let diff = newLines.difference(from: oldLines)
+    let diff = newLines.difference(from: oldLines) { $0.utf8.elementsEqual($1.utf8) }
     var removedOffsets: Set<Int> = []
     var insertedOffsets: Set<Int> = []
     for change in diff {
@@ -158,7 +146,7 @@ enum AskEditApprovalDiff {
     case .rawSummary(let raw):
       lineCount = max(2, splitLines(raw).count)
     }
-    let chromeOverhead: CGFloat = 92
+    let chromeOverhead: CGFloat = 112
     let lineHeight: CGFloat = 17
     let desired = chromeOverhead + CGFloat(lineCount) * lineHeight
     return min(max(desired, AskSurfaceLayout.approvalMinHeight), AskSurfaceLayout.approvalMaxHeight)
@@ -166,11 +154,8 @@ enum AskEditApprovalDiff {
 
   private static func splitLines(_ text: String) -> [String] {
     guard !text.isEmpty else { return [] }
-    let normalized =
-      text
-      .replacingOccurrences(of: "\r\n", with: "\n")
-      .replacingOccurrences(of: "\r", with: "\n")
-    return normalized.components(separatedBy: "\n")
+    return text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
+      .map { String($0) }
   }
 }
 
@@ -187,8 +172,11 @@ struct AskEditApprovalView: View {
     let payload = AskEditApprovalDiff.parse(summary: request.summary)
     VStack(alignment: .leading, spacing: 8) {
       AskEditApprovalHeader(payload: payload, tokens: tokens)
-      AskEditDiffBody(payload: payload, tokens: tokens)
-      AskEditApprovalActions(onDecline: onDecline, onApprove: onApprove)
+      AskEditDiffBody(payload: payload, document: request.document, tokens: tokens)
+      AskEditApprovalActions(
+        onDecline: onDecline,
+        onApprove: request.document != nil && payload.canApprove
+          ? onApprove : nil)
     }
     .padding(.horizontal, 12)
     .padding(.vertical, 9)
@@ -254,13 +242,18 @@ private struct AskEditApprovalHeader: View {
 
 private struct AskEditDiffBody: View {
   let payload: AskEditApprovalPayload
+  let document: String?
   let tokens: ThemeTokens
 
   var body: some View {
-    ScrollView([.vertical, .horizontal], showsIndicators: true) {
-      switch payload {
-      case .replacement(let preview):
-        VStack(alignment: .leading, spacing: 1) {
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 1) {
+        Text(document.map { "Document: \($0)" } ?? "No document is bound to this edit.")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(Color(nsColor: tokens.text.nsColor))
+          .padding(8)
+        switch payload {
+        case .replacement(let preview):
           if preview.lines.isEmpty {
             Text("(No textual difference)")
               .font(monoFont)
@@ -279,16 +272,19 @@ private struct AskEditDiffBody: View {
               .padding(.horizontal, 8)
               .padding(.vertical, 3)
           }
+        case .rawSummary(let raw):
+          Text("This edit could not be previewed.")
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color(nsColor: tokens.text.nsColor))
+            .padding(.horizontal, 8)
+          Text(raw)
+            .font(monoFont)
+            .foregroundStyle(Color(nsColor: tokens.text.nsColor))
+            .padding(8)
         }
-        .padding(.vertical, 4)
-        .frame(maxWidth: .infinity, alignment: .leading)
-      case .rawSummary(let raw):
-        Text(raw)
-          .font(monoFont)
-          .foregroundStyle(Color(nsColor: tokens.text.nsColor))
-          .padding(8)
-          .frame(maxWidth: .infinity, alignment: .leading)
       }
+      .padding(.vertical, 4)
+      .frame(maxWidth: .infinity, alignment: .leading)
     }
     .textSelection(.enabled)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -318,10 +314,10 @@ private struct AskEditDiffRow: View {
         .font(monoFont.weight(.semibold))
         .foregroundStyle(markerColor)
         .frame(width: 10, alignment: .center)
-      Text(line.text.isEmpty ? " " : line.text)
+      Text(line.text.isEmpty ? " " : line.text.replacingOccurrences(of: "\r", with: "␍"))
         .font(monoFont)
         .foregroundStyle(textColor)
-        .fixedSize(horizontal: true, vertical: false)
+        .fixedSize(horizontal: false, vertical: true)
     }
     .padding(.horizontal, 8)
     .padding(.vertical, 1.5)
@@ -355,7 +351,7 @@ private struct AskEditDiffRow: View {
 
 private struct AskEditApprovalActions: View {
   let onDecline: () -> Void
-  let onApprove: () -> Void
+  let onApprove: (() -> Void)?
 
   var body: some View {
     HStack(spacing: 8) {
@@ -364,10 +360,12 @@ private struct AskEditApprovalActions: View {
         .buttonStyle(.bordered)
         .controlSize(.small)
         .accessibilityIdentifier("pensieve.ask.approval.decline")
-      Button("Allow once", action: onApprove)
-        .buttonStyle(.borderedProminent)
-        .controlSize(.small)
-        .accessibilityIdentifier("pensieve.ask.approval.allow")
+      if let onApprove {
+        Button("Allow once", action: onApprove)
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+          .accessibilityIdentifier("pensieve.ask.approval.allow")
+      }
     }
   }
 }

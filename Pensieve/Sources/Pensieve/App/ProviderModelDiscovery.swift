@@ -222,7 +222,8 @@ final class ProviderModelDiscovery: ProviderModelDiscovering {
   }
 
   private static func liveRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-    let (data, response) = try await URLSession.shared.data(for: request)
+    let (data, response) = try await URLSession.shared.data(
+      for: request, delegate: ProviderAPIKeyRedirectGuard.shared)
     guard let response = response as? HTTPURLResponse else {
       throw URLError(.badServerResponse)
     }

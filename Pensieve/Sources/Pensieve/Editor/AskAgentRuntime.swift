@@ -35,10 +35,21 @@ struct AskToolApprovalRequest: Equatable, Sendable {
   let callId: String
   let tool: String
   let summary: String
+  var document: String? = nil
+}
+
+struct AskEditTarget: Sendable {
+  let host: DocumentToolHost
+  let document: String
 }
 
 protocol AskToolHosting: Sendable {
+  @MainActor func editTarget() -> AskEditTarget?
   func execute(name: String, argumentsJson: String) async throws -> String
+}
+
+extension AskToolHosting {
+  @MainActor func editTarget() -> AskEditTarget? { nil }
 }
 
 protocol AskAgentListening: AnyObject, Sendable {
@@ -71,7 +82,6 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
   private struct ResponsesRoute {
     let model: String
     let request: URLRequest
-    let serverContinuation: Bool
     let oauthProvider: OAuthAccountProvider?
     let oauthEndpoint: String?
     let oauthTokens: OAuthAccountTokens?
@@ -83,10 +93,11 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     func deleteAPIKey() throws {}
   }
 
-  private let send: Send
+  private let sendOverride: Send?
   private let environment: any ProviderEnvironmentManaging
   private let tokens: any OAuthAccountTokenStoring
   private let apiKeyStore: any ProviderAPIKeyStoring
+  private let defaultsSuiteName: String?
   private let local: any OnDeviceMLXSessionProtocol
   private let refreshRequest: AIProviderRuntime.RequestSender
   private nonisolated let approvals = Mutex<[String: Approval]>([:])
@@ -97,19 +108,21 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
   }
 
   init(
-    send: @escaping Send = ResponsesTransport.sendLines,
+    send: Send? = nil,
     environment: any ProviderEnvironmentManaging = ProcessProviderEnvironment(),
     tokens: any OAuthAccountTokenStoring = KeychainOAuthAccountTokenStore(),
     apiKeyStore: (any ProviderAPIKeyStoring)? = nil,
     local: any OnDeviceMLXSessionProtocol = PensieveMLXClient(),
-    refreshRequest: AIProviderRuntime.RequestSender? = nil
+    refreshRequest: AIProviderRuntime.RequestSender? = nil,
+    defaultsSuiteName: String? = nil
   ) {
-    self.send = send
+    self.sendOverride = send
     self.environment = environment
     self.tokens = tokens
     self.apiKeyStore =
       apiKeyStore
       ?? (AppSupportLocation.isRunningTests() ? InertAPIKeyStore() : KeychainProviderAPIKeyStore())
+    self.defaultsSuiteName = defaultsSuiteName
     self.local = local
     self.refreshRequest =
       refreshRequest ?? { request in
@@ -165,7 +178,6 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     item["content"] = content
     items.append(item)
     var route = try await requestBase(provider, instructions: systemInstructions)
-    var previousID: String?
     for round in 0..<Self.maxToolRounds {
       try Task.checkCancellation()
       let bodyData = try ResponsesTransport.makeBody(
@@ -173,12 +185,10 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
         instructions: systemInstructions,
         input: items,
         stream: true,
-        store: route.serverContinuation,
-        previousResponseID: previousID,
         tools: Self.tools,
         toolChoice: "auto",
         parallelToolCalls: false,
-        includeEncryptedReasoning: !route.serverContinuation)
+        includeEncryptedReasoning: true)
       var request = route.request
       request.httpBody = bodyData
 
@@ -216,15 +226,7 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
         listener.onDone()
         return reply
       }
-      previousID = route.serverContinuation ? response["id"] as? String : nil
-      if previousID != nil {
-        items = []
-      } else {
-        // Stateless (`store: false`) tool-call replay: include only valid replay items
-        // (sanitized function_call, encrypted reasoning without server `rs_` id, and
-        // visible assistant message text). Bare reasoning items are dropped to prevent HTTP 400.
-        items.append(contentsOf: ResponsesTransport.replayableItems(from: output))
-      }
+      items.append(contentsOf: ResponsesTransport.replayableItems(from: output))
       for value in callItems {
         let call = try JSONDecoder().decode(
           Call.self, from: JSONSerialization.data(withJSONObject: value))
@@ -324,7 +326,9 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
       var input = ""
     }
     var blocks: [Int: Block] = [:]
-    for try await line in try await send(request) {
+    let stream = try await openStream(request)
+    defer { stream.cancel() }
+    for try await line in stream.lines {
       try Task.checkCancellation()
       guard let event = Self.decodeAnthropicEvent(line) else { continue }
       if event["type"] as? String == "message_stop" {
@@ -458,19 +462,27 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     guard Self.toolNames.contains(call.name), call.arguments.utf8.count <= 64 * 1024 else {
       return Self.toolError("This tool or its arguments are outside Ask’s contract.")
     }
+    let executor: any AskToolHosting
     if call.name == "document_replace" {
+      let target = await workspace.editTarget()
       let request = AskToolApprovalRequest(
         sessionId: session, threadId: thread, callId: call.callID, tool: call.name,
-        summary: call.arguments)
+        summary: call.arguments, document: target?.document)
       guard await approve(request, listener: listener) else {
         try Task.checkCancellation()
         return Self.toolError("The user declined the edit.")
       }
+      guard let target, let current = await workspace.editTarget(),
+        current.host === target.host, current.document == target.document
+      else { return Self.toolError("The document bound to Ask changed. Request approval again.") }
+      executor = target.host
+    } else {
+      executor = workspace
     }
     try Task.checkCancellation()
     listener.onToolExecuting(name: call.name, id: call.callID)
     do {
-      let value = try await workspace.execute(name: call.name, argumentsJson: call.arguments)
+      let value = try await executor.execute(name: call.name, argumentsJson: call.arguments)
       try Task.checkCancellation()
       listener.onToolResult(name: call.name, id: call.callID, summary: "", isError: false)
       return value
@@ -520,7 +532,11 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
       else { return nil as Approval? }
       return pending.removeValue(forKey: threadId)
     }
-    approval?.continuation.resume(returning: approved)
+    if let approval {
+      approval.continuation.resume(
+        returning: approved && approval.request.document != nil
+          && AskEditApprovalDiff.parse(summary: approval.request.summary).canApprove)
+    }
     return approval != nil
   }
 
@@ -540,8 +556,9 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
       return envKey
     }
     guard allowSavedKeychain else { return nil }
-    guard !ProviderSettings.isLocalProviderEndpoint(endpoint) else { return nil }
-    if let saved = try? apiKeyStore.loadAPIKey()?
+    let defaults = defaultsSuiteName.flatMap { UserDefaults(suiteName: $0) } ?? .standard
+    if let saved = try? ProviderSettings.loadSavedAPIKey(
+      shape: shape, endpoint: endpoint, defaults: defaults, keychain: apiKeyStore)?
       .trimmingCharacters(in: .whitespacesAndNewlines),
       !saved.isEmpty
     {
@@ -570,7 +587,6 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     return ResponsesRoute(
       model: model,
       request: request,
-      serverContinuation: oauth == .xAIResponses,
       oauthProvider: oauth,
       oauthEndpoint: endpoint,
       oauthTokens: credentials)
@@ -620,7 +636,6 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
     return ResponsesRoute(
       model: config.model,
       request: request,
-      serverContinuation: false,
       oauthProvider: nil,
       oauthEndpoint: nil,
       oauthTokens: nil)
@@ -663,12 +678,17 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
   private func receive(_ request: URLRequest, listener: AskAgentListening) async throws
     -> (response: [String: Any], visibleText: String, refusal: String?)
   {
-    let lines = try await send(request)
+    let stream = try await openStream(request)
+    defer { stream.cancel() }
     var accumulator = ResponsesStreamAccumulator()
-    for try await line in lines {
+    for try await line in stream.lines {
       try Task.checkCancellation()
       try accumulator.consume(line: line) { delta in
         listener.onTextDelta(delta: delta)
+      }
+      if accumulator.completedResponse != nil || accumulator.sawDoneMarker {
+        try Task.checkCancellation()
+        return try accumulator.resolveCompletedTurn()
       }
     }
     try Task.checkCancellation()
@@ -676,6 +696,13 @@ actor AskAgentRuntime: AskAgentAttachmentStreaming {
       listener.onTextDelta(delta: delta)
     }
     return try accumulator.resolveCompletedTurn()
+  }
+
+  private func openStream(_ request: URLRequest) async throws -> ResponsesTransport.LineResponse {
+    if let sendOverride {
+      return ResponsesTransport.LineResponse(lines: try await sendOverride(request), cancel: {})
+    }
+    return try await ResponsesTransport.sendLines(request)
   }
 
   private static func decodeAnthropicEvent(_ line: String) -> [String: Any]? {

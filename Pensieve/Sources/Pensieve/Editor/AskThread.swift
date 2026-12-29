@@ -150,6 +150,7 @@ final class AskThread: Identifiable {
         return initial
       }
       if seededDocument == nil { initialDocument?.host.invalidate() }
+      let includesDraft = context.draftPath != nil && seededDocument?.path == context.draftPath
       return WorkspaceToolHost(
         search: { query, limit in
           try await WorkspaceSearchTool.workspaceSearchInBackground(
@@ -193,7 +194,8 @@ final class AskThread: Identifiable {
             paths.append(path)
           }
           return paths
-        })
+        },
+        initialAllowedFileCount: allowed.count + (includesDraft ? 1 : 0))
     }.value
   }
 

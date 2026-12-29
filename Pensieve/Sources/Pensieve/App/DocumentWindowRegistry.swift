@@ -199,6 +199,31 @@ final class DocumentWindowRegistry: ObservableObject {
   /// get a derived compatibility projection via `openTabDocumentIDs`.
   @Published private(set) var openDocuments: [OpenDocumentDescriptor] = []
   var openTabDocumentIDs: [URL] { openDocuments.compactMap(\.fileURL) }
+
+  func hasOpenDocument(at url: URL, including currentURL: URL?) -> Bool {
+    func resolved(_ url: URL) -> URL {
+      let physical = url.standardizedFileURL.resolvingSymlinksInPath()
+      guard (try? physical.resourceValues(forKeys: [.isAliasFileKey]).isAliasFile) == true,
+        let target = try? URL(
+          resolvingAliasFileAt: physical, options: [.withoutUI, .withoutMounting])
+      else { return physical }
+      return target.resolvingSymlinksInPath()
+    }
+
+    let destination = resolved(url)
+    let identity = RecoverySourceFileID.current(at: destination)
+    let liveURLs = liveDocumentControllers().compactMap { controller -> URL? in
+      guard case .file(let fileURL) = controller.currentDocumentIdentity else { return nil }
+      return fileURL
+    }
+    return (openTabDocumentIDs + liveURLs + [currentURL].compactMap { $0 }).contains { open in
+      if BookmarkStore.identityPath(open) == BookmarkStore.identityPath(url) { return true }
+      let source = resolved(open)
+      return BookmarkStore.identityPath(source) == BookmarkStore.identityPath(destination)
+        || (identity != nil && RecoverySourceFileID.current(at: source) == identity)
+    }
+  }
+
   /// Windows born from the tab bar's "+" button: launcher-mode content living
   /// as a document tab. They report no document and no editable buffer on
   /// first attach, which would otherwise classify them as empty launchers and

@@ -818,18 +818,15 @@ enum OAuthAccountRuntime {
     }
 
     let trimmedInstructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
-    let body: [String: Any] = [
-      "model": model,
-      "instructions": trimmedInstructions.isEmpty
+    request.httpBody = try ResponsesTransport.makeBody(
+      model: model,
+      instructions: trimmedInstructions.isEmpty
         ? "You are a helpful assistant." : trimmedInstructions,
-      "input": inputItems,
-      "stream": true,
-      "store": false,
-      "tools": [],
-      "tool_choice": "auto",
-      "parallel_tool_calls": false,
-    ]
-    request.httpBody = try JSONSerialization.data(withJSONObject: body)
+      input: inputItems,
+      stream: true,
+      tools: [],
+      toolChoice: "auto",
+      parallelToolCalls: false)
     return request
   }
 
@@ -852,15 +849,8 @@ enum OAuthAccountRuntime {
       stream ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
     request.setValue("Bearer \(tokens.accessToken)", forHTTPHeaderField: "Authorization")
 
-    var body: [String: Any] = [
-      "model": model,
-      "instructions": instructions,
-      "input": inputItems,
-    ]
-    if stream {
-      body["stream"] = true
-    }
-    request.httpBody = try JSONSerialization.data(withJSONObject: body)
+    request.httpBody = try ResponsesTransport.makeBody(
+      model: model, instructions: instructions, input: inputItems, stream: stream)
     return request
   }
 

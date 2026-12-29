@@ -14,6 +14,7 @@ final class WorkspaceToolHost: AskToolHosting, Sendable {
   private let containsPath: @Sendable (String) -> Bool
   private let readFile: @Sendable (String) throws -> String
   private let listFiles: (@Sendable () -> [String])?
+  let allowedFileCount: Int
   private let active = Mutex(true)
   private let selectedDocument = Mutex<(path: String, host: DocumentToolHost)?>(nil)
   private let openDocument:
@@ -28,13 +29,15 @@ final class WorkspaceToolHost: AskToolHosting, Sendable {
       @Sendable (String, @escaping @Sendable () -> Bool) async throws -> DocumentToolHost
     )? =
       nil,
-    listFiles: (@Sendable () -> [String])? = nil
+    listFiles: (@Sendable () -> [String])? = nil,
+    initialAllowedFileCount: Int? = nil
   ) {
     self.search = search
     self.containsPath = containsPath
     self.readFile = readFile
     self.openDocument = openDocument
     self.listFiles = listFiles
+    self.allowedFileCount = initialAllowedFileCount ?? (initialDocument == nil ? 0 : 1)
     selectedDocument.withLock { $0 = initialDocument }
   }
 
@@ -52,13 +55,18 @@ final class WorkspaceToolHost: AskToolHosting, Sendable {
     return []
   }
 
-  var allowedFileCount: Int {
-    allowedFilePaths.count
-  }
-
   @MainActor
   func activeDocumentMetadata() -> AskDocumentMetadata? {
     selectedDocument.withLock { $0?.host }?.currentMetadata()
+  }
+
+  @MainActor
+  func editTarget() -> AskEditTarget? {
+    guard isActive(), let selected = selectedDocument.withLock({ $0 }),
+      let target = selected.host.editTarget()
+    else { return nil }
+    return selected.path.hasPrefix("draft:")
+      ? target : AskEditTarget(host: selected.host, document: selected.path)
   }
 
   func isActive() -> Bool { active.withLock { $0 } }
@@ -86,16 +94,16 @@ final class WorkspaceToolHost: AskToolHosting, Sendable {
         throw failure("The document cannot be opened from this workspace.")
       }
       let host = try await openDocument(request.path, { [weak self] in self?.isActive() == true })
-      guard isActive() else {
-        host.invalidate()
-        throw failure("This workspace session is no longer active.")
+      try await MainActor.run {
+        guard isActive() else {
+          host.invalidate()
+          throw failure("This workspace session is no longer active.")
+        }
+        selectedDocument.withLock { current in
+          current?.host.invalidate()
+          current = (request.path, host)
+        }
       }
-      let previous = selectedDocument.withLock { current in
-        let previous = current
-        current = (request.path, host)
-        return previous
-      }
-      previous?.host.invalidate()
       // Cancellation may race the assignment; never leave a usable orphan.
       guard isActive() else {
         host.invalidate()

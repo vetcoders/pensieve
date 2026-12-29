@@ -14,6 +14,7 @@ final class AskThreadStore: ObservableObject {
   private var saveRevisions: [UUID: Int] = [:]
   private var appliedRevisions: [UUID: Int] = [:]
   private var refusedHistoryIDs: Set<UUID> = []
+  private var deletedHistoryIDs: Set<UUID> = []
   private var pendingSaves: [UUID: Task<Void, Never>] = [:]
   @Published private(set) var historyRecords: [AskHistoryRecord] = []
   @Published private(set) var historyError: String?
@@ -85,6 +86,7 @@ final class AskThreadStore: ObservableObject {
     guard let writer else { return true }
     do {
       try writer.delete(id: id)
+      deletedHistoryIDs.insert(id)
       return true
     } catch {
       reportHistoryError(error)
@@ -164,6 +166,7 @@ final class AskThreadStore: ObservableObject {
 
   private func accept(_ update: AskHistoryWriter.Update?) {
     guard let update,
+      !deletedHistoryIDs.contains(update.record.id),
       update.revision > (appliedRevisions[update.record.id] ?? 0)
     else { return }
     appliedRevisions[update.record.id] = update.revision

@@ -14,12 +14,16 @@ extension Notification.Name {
 
 protocol ProviderAPIKeyStoring: Sendable {
   func loadAPIKey() throws -> String?
+  func loadAPIKey(matching binding: String) throws -> String?
   func storeAPIKey(_ apiKey: String) throws
+  func storeAPIKey(_ apiKey: String, binding: String) throws
   func deleteAPIKey() throws
   func hasStoredAPIKey() -> Bool
 }
 
 extension ProviderAPIKeyStoring {
+  func loadAPIKey(matching binding: String) throws -> String? { try loadAPIKey() }
+  func storeAPIKey(_ apiKey: String, binding: String) throws { try storeAPIKey(apiKey) }
   func hasStoredAPIKey() -> Bool { false }
 }
 
@@ -66,6 +70,7 @@ enum CompletionProviderShape: String, Codable, CaseIterable, Identifiable, Senda
 
 enum ProviderSettingsError: LocalizedError {
   case endpointRequired
+  case invalidEndpoint
   case modelRequired
   case invalidKeychainData
   case keychain(OSStatus)
@@ -75,6 +80,8 @@ enum ProviderSettingsError: LocalizedError {
     switch self {
     case .endpointRequired:
       return "Enter a provider endpoint."
+    case .invalidEndpoint:
+      return "Enter a valid HTTP or HTTPS provider endpoint."
     case .modelRequired:
       return "Enter a provider model."
     case .invalidKeychainData:
@@ -110,16 +117,29 @@ struct KeychainProviderAPIKeyStore: ProviderAPIKeyStoring {
     return override
   }
 
-  func loadAPIKey() throws -> String? {
+  func loadAPIKey() throws -> String? { try loadAPIKey(expectedBinding: nil) }
+
+  func loadAPIKey(matching binding: String) throws -> String? {
+    try loadAPIKey(expectedBinding: binding)
+  }
+
+  private func loadAPIKey(expectedBinding: String?) throws -> String? {
     var query = baseQuery
     query[kSecReturnData as String] = true
+    query[kSecReturnAttributes as String] = true
     query[kSecMatchLimit as String] = kSecMatchLimitOne
     var result: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &result)
     if status == errSecItemNotFound { return nil }
     guard status == errSecSuccess else { throw ProviderSettingsError.keychain(status) }
-    guard let data = result as? Data, let apiKey = String(data: data, encoding: .utf8) else {
+    guard let item = result as? [String: Any],
+      let data = item[kSecValueData as String] as? Data,
+      let apiKey = String(data: data, encoding: .utf8)
+    else {
       throw ProviderSettingsError.invalidKeychainData
+    }
+    if let expectedBinding, let storedBinding = item[kSecAttrGeneric as String] {
+      guard (storedBinding as? Data) == Data(expectedBinding.utf8) else { return nil }
     }
     return apiKey
   }
@@ -131,23 +151,26 @@ struct KeychainProviderAPIKeyStore: ProviderAPIKeyStoring {
   // carries none, so every store failed with errSecMissingEntitlement
   // (-34018) and cloud autocomplete could never save its key. Silent access
   // to the login-keychain item is still bound to this app's code signature.
-  func storeAPIKey(_ apiKey: String) throws {
-    let data = Data(apiKey.utf8)
-    let attributes: [String: Any] = [
-      kSecValueData as String: data
-    ]
+  func storeAPIKey(_ apiKey: String) throws { try store(apiKey, binding: nil) }
+
+  func storeAPIKey(_ apiKey: String, binding: String) throws {
+    try store(apiKey, binding: binding)
+  }
+
+  private func store(_ apiKey: String, binding: String?) throws {
+    var attributes: [String: Any] = [kSecValueData as String: Data(apiKey.utf8)]
+    if let binding {
+      // The key and its binding change in one Keychain operation. Stale
+      // defaults from an interrupted Save cannot authorize the new key.
+      attributes[kSecAttrGeneric as String] = Data(binding.utf8)
+    }
     let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
     if updateStatus == errSecSuccess { return }
     guard updateStatus == errSecItemNotFound else {
       throw ProviderSettingsError.keychain(updateStatus)
     }
 
-    let item: [String: Any] = [
-      kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: account,
-      kSecValueData as String: data,
-    ]
+    let item = baseQuery.merging(attributes) { _, value in value }
     let addStatus = SecItemAdd(item as CFDictionary, nil)
     guard addStatus == errSecSuccess else { throw ProviderSettingsError.keychain(addStatus) }
   }
@@ -246,15 +269,15 @@ final class ProviderSettings: ObservableObject {
     let accessibilityIdentifier: String
   }
 
-  private static let endpointDefaultsKey = "Pensieve.completionProvider.endpoint"
+  private nonisolated static let endpointDefaultsKey = "Pensieve.completionProvider.endpoint"
   private static let modelDefaultsKey = "Pensieve.completionProvider.model"
-  private static let providerShapeDefaultsKey = "Pensieve.completionProvider.shape"
+  private nonisolated static let providerShapeDefaultsKey = "Pensieve.completionProvider.shape"
   private static let hasSavedAPIKeyDefaultsKey = "Pensieve.completionProvider.hasSavedAPIKey"
-  private static let savedAPIKeyBindingDefaultsKey =
+  private nonisolated static let savedAPIKeyBindingDefaultsKey =
     "Pensieve.completionProvider.savedAPIKeyBinding"
+  private nonisolated static let savedAPIKeyAccess = Mutex(())
   private static let completionEndpointKey = "PENSIEVE_COMPLETION_ENDPOINT"
   private static let completionModelKey = "PENSIEVE_COMPLETION_MODEL"
-  private static let completionAPIKey = "PENSIEVE_COMPLETION_API_KEY"
   private static let completionProviderKey = "PENSIEVE_COMPLETION_PROVIDER"
 
   @Published var providerShape: CompletionProviderShape
@@ -275,7 +298,6 @@ final class ProviderSettings: ObservableObject {
   private let defaultFallbackChainEnabled: Bool
   private let allowSharedAccountFallback: Bool
   private let modelDiscovery: ProviderModelDiscovering
-  private var managedEnvironmentKeys: Set<String> = []
   private var discoveryGeneration: UInt64 = 0
   private var discoveryTask: Task<Void, Never>?
   private let launchHadEndpointEnvironment: Bool
@@ -339,7 +361,7 @@ final class ProviderSettings: ObservableObject {
   /// True when an API key is available for the active remote endpoint (typed in UI,
   /// provided via environment, or saved in Keychain for a user-owned endpoint).
   /// Respects the launch safety rule: never pairs a saved Keychain key with an
-  /// inherited developer environment endpoint/model or a loopback endpoint.
+  /// inherited developer environment endpoint/model.
   var hasEffectiveAPIKey: Bool {
     if canUseDraftAPIKey, !trimmed(apiKey).isEmpty { return true }
     let keySearch =
@@ -352,7 +374,7 @@ final class ProviderSettings: ObservableObject {
 
   /// Resolves the API key for an Ask request without ever reflecting the secret into
   /// `self.apiKey`. Respects the launch boundary against pairing a saved Keychain
-  /// secret with an inherited developer environment endpoint/model or loopback host.
+  /// secret with an inherited developer environment endpoint/model.
   func resolvedAPIKeyForAsk() -> String? {
     if canUseDraftAPIKey {
       let typed = trimmed(apiKey)
@@ -366,7 +388,12 @@ final class ProviderSettings: ObservableObject {
       return envKey
     }
     guard canReuseSavedKeychainAPIKey else { return nil }
-    guard let stored = try? keychain.loadAPIKey() else { return nil }
+    guard
+      let stored = try? Self.loadSavedAPIKey(
+        shape: activeAPIKeyShape,
+        endpoint: activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint),
+        defaults: defaults, keychain: keychain)
+    else { return nil }
     let cleaned = trimmed(stored)
     return cleaned.isEmpty ? nil : cleaned
   }
@@ -521,16 +548,17 @@ final class ProviderSettings: ObservableObject {
   private var canReuseSavedKeychainAPIKey: Bool {
     guard hasSavedKeychainAPIKey else { return false }
     guard canUseDraftAPIKey else { return false }
-    let normalized = activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint)
-    guard !Self.isLocalProviderEndpoint(normalized) else { return false }
-    return draftMatchesCommittedSavedKey()
+    return Self.matchesSavedAPIKey(
+      shape: activeAPIKeyShape, endpoint: activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint),
+      defaults: defaults)
   }
 
-  private var committedSavedKeyBinding: String? {
-    if let stored = defaults.string(forKey: Self.savedAPIKeyBindingDefaultsKey), !stored.isEmpty {
+  private nonisolated static func committedSavedKeyBinding(in defaults: UserDefaults) -> String? {
+    if let stored = defaults.string(forKey: Self.savedAPIKeyBindingDefaultsKey) {
       return stored
     }
-    guard hasSavedKeychainAPIKey else { return nil }
+    // Older versions saved the key alongside these defaults without a binding.
+    // Only the persisted route can establish its origin and shape.
     let persistedShape =
       CompletionProviderShape(
         rawValue: defaults.string(forKey: Self.providerShapeDefaultsKey) ?? ""
@@ -540,12 +568,23 @@ final class ProviderSettings: ObservableObject {
     return Self.savedAPIKeyBinding(shape: persistedShape, endpoint: persistedEndpoint)
   }
 
-  private func draftMatchesCommittedSavedKey() -> Bool {
-    guard let committed = committedSavedKeyBinding else { return false }
-    let draft = Self.savedAPIKeyBinding(
-      shape: activeAPIKeyShape,
-      endpoint: activeAPIKeyShape.normalizeEndpoint(activeAPIKeyEndpoint))
-    return draft == committed
+  private nonisolated static func matchesSavedAPIKey(
+    shape: CompletionProviderShape, endpoint: String, defaults: UserDefaults
+  ) -> Bool {
+    guard let candidate = savedAPIKeyBinding(shape: shape, endpoint: endpoint) else { return false }
+    return candidate == committedSavedKeyBinding(in: defaults)
+  }
+
+  nonisolated static func loadSavedAPIKey(
+    shape: CompletionProviderShape, endpoint: String, defaults: UserDefaults,
+    keychain: any ProviderAPIKeyStoring
+  ) throws -> String? {
+    try savedAPIKeyAccess.withLock { _ in
+      guard let binding = savedAPIKeyBinding(shape: shape, endpoint: endpoint),
+        binding == committedSavedKeyBinding(in: defaults)
+      else { return nil }
+      return try keychain.loadAPIKey(matching: binding)
+    }
   }
 
   nonisolated static func savedAPIKeyBinding(
@@ -559,9 +598,9 @@ final class ProviderSettings: ObservableObject {
     guard let url = URL(string: endpoint),
       let scheme = url.scheme?.lowercased(),
       let host = url.host?.lowercased(),
-      !scheme.isEmpty, !host.isEmpty
+      scheme == "https" || scheme == "http", !host.isEmpty
     else { return nil }
-    let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
+    let port = url.port ?? (scheme == "https" ? 443 : 80)
     return "\(scheme)://\(host):\(port)"
   }
 
@@ -686,8 +725,11 @@ final class ProviderSettings: ObservableObject {
       }
       do {
         let apiKey: String
-        if enteredAPIKey.isEmpty, !Self.isLocalProviderEndpoint(endpoint) {
-          apiKey = try self.keychain.loadAPIKey() ?? ""
+        if enteredAPIKey.isEmpty {
+          apiKey =
+            try Self.loadSavedAPIKey(
+              shape: shape, endpoint: endpoint, defaults: self.defaults, keychain: self.keychain)
+            ?? ""
         } else {
           apiKey = enteredAPIKey
         }
@@ -741,31 +783,33 @@ final class ProviderSettings: ObservableObject {
       guard !model.isEmpty else { throw ProviderSettingsError.modelRequired }
       let endpoint = providerShape.normalizeEndpoint(rawEndpoint)
 
-      if !apiKey.isEmpty {
-        try keychain.storeAPIKey(apiKey)
-        defaults.set(true, forKey: Self.hasSavedAPIKeyDefaultsKey)
-        hasSavedKeychainAPIKey = true
+      try Self.savedAPIKeyAccess.withLock { _ in
+        if !apiKey.isEmpty {
+          guard let binding = Self.savedAPIKeyBinding(shape: providerShape, endpoint: endpoint)
+          else { throw ProviderSettingsError.invalidEndpoint }
+          try keychain.storeAPIKey(apiKey, binding: binding)
+          defaults.set(binding, forKey: Self.savedAPIKeyBindingDefaultsKey)
+          defaults.set(true, forKey: Self.hasSavedAPIKeyDefaultsKey)
+        } else if defaults.object(forKey: Self.savedAPIKeyBindingDefaultsKey) == nil {
+          // Freeze the legacy binding before replacing its source settings. An
+          // empty binding records that there was no persisted origin to trust.
+          defaults.set(
+            Self.committedSavedKeyBinding(in: defaults) ?? "",
+            forKey: Self.savedAPIKeyBindingDefaultsKey)
+        }
+        defaults.set(endpoint, forKey: Self.endpointDefaultsKey)
+        defaults.set(model, forKey: Self.modelDefaultsKey)
+        defaults.set(providerShape.rawValue, forKey: Self.providerShapeDefaultsKey)
       }
-      if hasSavedKeychainAPIKey,
-        let binding = Self.savedAPIKeyBinding(shape: providerShape, endpoint: endpoint)
-      {
-        defaults.set(binding, forKey: Self.savedAPIKeyBindingDefaultsKey)
-      }
-
-      defaults.set(endpoint, forKey: Self.endpointDefaultsKey)
-      defaults.set(model, forKey: Self.modelDefaultsKey)
-      defaults.set(providerShape.rawValue, forKey: Self.providerShapeDefaultsKey)
+      if !apiKey.isEmpty { hasSavedKeychainAPIKey = true }
       self.endpoint = endpoint
       self.model = model
-      self.apiKey = apiKey
+      self.apiKey = ""
       didSaveExplicitConfiguration = true
 
       try setManagedValue(endpoint, forKey: Self.completionEndpointKey)
       try setManagedValue(model, forKey: Self.completionModelKey)
       try setManagedValue(providerShape.rawValue, forKey: Self.completionProviderKey)
-      if !apiKey.isEmpty {
-        try setManagedValue(apiKey, forKey: Self.completionAPIKey)
-      }
 
       lastError = nil
       saveStatus = "Saved and applied to AI features."
@@ -779,10 +823,11 @@ final class ProviderSettings: ObservableObject {
 
   func forgetSavedAPIKey() throws {
     do {
-      try keychain.deleteAPIKey()
-      try removeManagedValueIfOwned(forKey: Self.completionAPIKey)
-      defaults.set(false, forKey: Self.hasSavedAPIKeyDefaultsKey)
-      defaults.removeObject(forKey: Self.savedAPIKeyBindingDefaultsKey)
+      try Self.savedAPIKeyAccess.withLock { _ in
+        try keychain.deleteAPIKey()
+        defaults.set(false, forKey: Self.hasSavedAPIKeyDefaultsKey)
+        defaults.removeObject(forKey: Self.savedAPIKeyBindingDefaultsKey)
+      }
       hasSavedKeychainAPIKey = false
       apiKey = ""
       lastError = nil
@@ -829,13 +874,6 @@ final class ProviderSettings: ObservableObject {
   private func setManagedValue(_ value: String, forKey key: String) throws {
     guard !trimmed(value).isEmpty else { return }
     try environment.setValue(value, forKey: key)
-    managedEnvironmentKeys.insert(key)
-  }
-
-  private func removeManagedValueIfOwned(forKey key: String) throws {
-    guard managedEnvironmentKeys.contains(key) else { return }
-    try environment.removeValue(forKey: key)
-    managedEnvironmentKeys.remove(key)
   }
 
   private func trimmed(_ value: String) -> String {
@@ -931,5 +969,36 @@ final class ProviderSettings: ObservableObject {
     environment: ProviderEnvironmentManaging
   ) -> Bool {
     firstNonEmptyValue(for: keys, in: environment) != nil
+  }
+}
+
+/// Keep API keys off redirects that switch provider, route, or HTTP method.
+final class ProviderAPIKeyRedirectGuard: NSObject, URLSessionTaskDelegate {
+  static let shared = ProviderAPIKeyRedirectGuard()
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+    completionHandler: @escaping @Sendable (URLRequest?) -> Void
+  ) {
+    guard let original = task.originalRequest,
+      original.value(forHTTPHeaderField: "x-api-key") != nil
+    else {
+      completionHandler(request)
+      return
+    }
+    guard let source = original.url, let destination = request.url,
+      let origin = ProviderSettings.providerOrigin(for: source.absoluteString),
+      origin == ProviderSettings.providerOrigin(for: destination.absoluteString),
+      let sourcePath = URLComponents(url: source, resolvingAgainstBaseURL: false)?
+        .percentEncodedPath,
+      sourcePath
+        == URLComponents(url: destination, resolvingAgainstBaseURL: false)?.percentEncodedPath,
+      original.httpMethod == request.httpMethod
+    else {
+      completionHandler(nil)
+      return
+    }
+    completionHandler(request)
   }
 }
