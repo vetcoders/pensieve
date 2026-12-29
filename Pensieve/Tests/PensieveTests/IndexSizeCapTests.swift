@@ -451,7 +451,7 @@ final class IndexSizeCapTests: XCTestCase {
     }.value
 
     let measurement = try await Task.detached(priority: .userInitiated) {
-      try Self.measureLegacyBackfillMigration(at: databaseURL)
+      try measureLegacyBackfillMigration(at: databaseURL)
     }.value
 
     print(
@@ -491,11 +491,6 @@ final class IndexSizeCapTests: XCTestCase {
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
       return dir
     }
-  }
-
-  private struct BackfillMeasurement: Sendable {
-    let updateCount: Int
-    let backfillDelta: UInt64
   }
 
   private func makeSandbox() throws -> Sandbox {
@@ -563,26 +558,35 @@ final class IndexSizeCapTests: XCTestCase {
     }
   }
 
-  private nonisolated static func measureLegacyBackfillMigration(at databaseURL: URL) throws
-    -> BackfillMeasurement
-  {
-    let probe = BackfillMemoryProbe()
-    let baseline = BackfillMemoryProbe.physicalFootprint()
-    var configuration = Configuration()
-    configuration.prepareDatabase { db in
-      db.trace { event in
-        if String(describing: event).contains("UPDATE documents SET headings") {
-          probe.recordUpdate(footprint: BackfillMemoryProbe.physicalFootprint())
-        }
+}
+
+/// File-level so a detached task can return it. A nested struct of the
+/// `@MainActor` test case stays actor-isolated, and the region checker then
+/// rejects `Task.detached { Self.measure... }`.
+private struct BackfillMeasurement: Sendable {
+  let updateCount: Int
+  let backfillDelta: UInt64
+}
+
+private nonisolated func measureLegacyBackfillMigration(at databaseURL: URL) throws
+  -> BackfillMeasurement
+{
+  let probe = BackfillMemoryProbe()
+  let baseline = BackfillMemoryProbe.physicalFootprint()
+  var configuration = Configuration()
+  configuration.prepareDatabase { db in
+    db.trace { event in
+      if String(describing: event).contains("UPDATE documents SET headings") {
+        probe.recordUpdate(footprint: BackfillMemoryProbe.physicalFootprint())
       }
     }
-    let migrationQueue = try DatabaseQueue(path: databaseURL.path, configuration: configuration)
-    defer { try? migrationQueue.close() }
-    try IndexDatabase.makeMigrator().migrate(migrationQueue)
-    let snapshot = probe.snapshot()
-    let delta = snapshot.peakFootprint > baseline ? snapshot.peakFootprint - baseline : 0
-    return BackfillMeasurement(updateCount: snapshot.updateCount, backfillDelta: delta)
   }
+  let migrationQueue = try DatabaseQueue(path: databaseURL.path, configuration: configuration)
+  defer { try? migrationQueue.close() }
+  try IndexDatabase.makeMigrator().migrate(migrationQueue)
+  let snapshot = probe.snapshot()
+  let delta = snapshot.peakFootprint > baseline ? snapshot.peakFootprint - baseline : 0
+  return BackfillMeasurement(updateCount: snapshot.updateCount, backfillDelta: delta)
 }
 
 private func makePaddedMarkdownFixture(
