@@ -168,15 +168,21 @@ struct AskEditApprovalView: View {
   let onDecline: () -> Void
   let onApprove: () -> Void
 
+  /// `nil` hides `Allow once`: a call without a bound document or a readable edit can only be
+  /// declined.
+  var approveAction: (() -> Void)? {
+    guard request.document != nil,
+      AskEditApprovalDiff.parse(summary: request.summary).canApprove
+    else { return nil }
+    return onApprove
+  }
+
   var body: some View {
     let payload = AskEditApprovalDiff.parse(summary: request.summary)
     VStack(alignment: .leading, spacing: 8) {
       AskEditApprovalHeader(payload: payload, tokens: tokens)
       AskEditDiffBody(payload: payload, document: request.document, tokens: tokens)
-      AskEditApprovalActions(
-        onDecline: onDecline,
-        onApprove: request.document != nil && payload.canApprove
-          ? onApprove : nil)
+      AskEditApprovalActions(onDecline: onDecline, onApprove: approveAction)
     }
     .padding(.horizontal, 12)
     .padding(.vertical, 9)
