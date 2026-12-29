@@ -1581,8 +1581,9 @@ final class FolderManager {
     let indexHasCoverage = indexDatabase.hasIndexCoverage(
       for: scans.compactMap { $0.documents.isEmpty ? nil : $0.rootNode.url }, appState: appState)
 
-    if indexHasCoverage, attemptColdStartValidSkip(
-      scans: scans, rootURLs: rootURLs, exclusions: scanExclusions, into: appState)
+    if indexHasCoverage,
+      attemptColdStartValidSkip(
+        scans: scans, rootURLs: rootURLs, exclusions: scanExclusions, into: appState)
     {
       selectRestoredDocument(selection, into: appState)
       startWatching(urls: appState.workspaceRoots.map(\.url), appState: appState)
@@ -2039,15 +2040,7 @@ final class FolderManager {
       )
       switch verdict {
       case .valid:
-        let nonemptyRoots = Set(appState.documents.compactMap(\.rootURL))
-        guard indexDatabase.hasIndexCoverage(for: Array(nonemptyRoots), appState: appState) else {
-          return false
-        }
         setOpenActivity(.cacheHit(label), into: appState)
-        // In-session hot-reopen: the pool is already open from the initial cold open, so this is a
-        // no-op fast return; the rare first-open runs OFF the main thread rather than blocking it.
-        let indexDatabase = indexDatabase
-        Task { await indexDatabase.openInBackground(into: appState) }
         startWatching(urls: appState.workspaceRoots.map(\.url), appState: appState)
         // Restore the in-memory `.md` baseline so the FIRST edit after this in-session hot-reopen
         // goes INCREMENTAL (fixes the prior "hot-reopen leaves baseline nil → first change
@@ -2058,6 +2051,8 @@ final class FolderManager {
           cacheStore.readSearchSignature(for: identity)
           ?? FolderManager.currentWorkspaceSignature(
             roots: rootURLs, exclusions: exclusions)
+        restoreIndexCoverage(
+          rootPaths: rootPaths, openFilePaths: openFilePaths, into: appState)
         appState.lastError = nil
         setOpenActivity(nil, into: appState)
         return true
@@ -2745,6 +2740,31 @@ final class FolderManager {
   ) -> Bool {
     appState.workspaceRoots.map { $0.url.standardizedFileURL.path } == rootPaths
       && appState.openFiles.map { $0.url.standardizedFileURL.path } == openFilePaths
+  }
+
+  /// The tree in memory is current, so a root without index rows needs its rows back, not another
+  /// tree walk. Right after a cold open the rows may simply still be queued, so the check waits for
+  /// those writes. It opens the index off the main thread if nothing has opened it yet.
+  private func restoreIndexCoverage(
+    rootPaths: [String], openFilePaths: [String], into appState: AppState
+  ) {
+    let nonemptyRoots = Array(Set(appState.documents.compactMap(\.rootURL)))
+    let generation = openFlowGeneration
+    let indexDatabase = indexDatabase
+    let previous = indexUpdateTask
+    indexUpdateTask = Task { [weak self] in
+      await previous?.value
+      await indexDatabase.openInBackground(into: appState)
+      await indexDatabase.waitForPendingReindex()
+      let isCovered = await indexDatabase.hasIndexCoverageInBackground(
+        for: nonemptyRoots, appState: appState)
+      guard !isCovered, let self, !Task.isCancelled, generation == self.openFlowGeneration,
+        self.buildStillOwnsWorkspace(
+          rootPaths: rootPaths, openFilePaths: openFilePaths, in: appState)
+      else { return }
+      await indexDatabase.reindexInBackground(
+        documents: appState.allDocuments, appState: appState)
+    }
   }
 
   /// The in-flight build's own ownership check. Unlike `matchesCurrentWorkspace`
