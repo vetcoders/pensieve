@@ -562,6 +562,39 @@ final class AskContextToolTests: XCTestCase {
     XCTAssertNil(thread.lastError)
   }
 
+  func testRetargetingAdmittedFileToSymlinkAfterPreparationExcludesItFromListAndRefusesRead()
+    async throws
+  {
+    let fixture = try Fixture()
+    defer { fixture.cleanup() }
+    let keep = try fixture.document("keep.md", text: "kept content")
+    let target = try fixture.document("retargeted.md", text: "original content")
+    let outside = fixture.base.appendingPathComponent("outside-secret.md")
+    try "outside secret".write(to: outside, atomically: true, encoding: .utf8)
+
+    let database = IndexDatabase(databaseURL: fixture.base.appendingPathComponent("index.db"))
+    let thread = AskThread(context: AskContext(roots: [fixture.root]))
+    let host = await thread.makeHost(documents: [keep, target], database: database)
+    defer { host.invalidate() }
+    XCTAssertEqual(host.allowedFileCount, 2)
+
+    try FileManager.default.removeItem(at: target.url)
+    try FileManager.default.createSymbolicLink(at: target.url, withDestinationURL: outside)
+
+    let listed = try await invoke(host, "workspace_list", [:])
+    let files = try XCTUnwrap(listed["files"] as? [String])
+    XCTAssertEqual(files, [keep.url.path])
+    XCTAssertFalse(files.contains(target.url.path))
+    XCTAssertFalse(files.contains(outside.path))
+
+    for refusedPath in [target.url.path, outside.path] {
+      await assertAsyncThrows(try await invoke(host, "workspace_read", ["path": refusedPath]))
+    }
+
+    let keptRead = try await invoke(host, "workspace_read", ["path": keep.url.path])
+    XCTAssertEqual(keptRead["text"] as? String, "kept content")
+  }
+
   private func waitUntil(_ condition: () -> Bool) async throws {
     let deadline = Date().addingTimeInterval(5)
     while !condition(), Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }

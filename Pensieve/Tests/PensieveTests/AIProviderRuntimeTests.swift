@@ -53,14 +53,27 @@ final class AIProviderRuntimeTests: XCTestCase {
     XCTAssertEqual(candidate.text, "First paragraph. Second paragraph.")
   }
 
+  @MainActor
   func testKeychainSecretLoadsLazilyOnlyWhenAIRequestStarts() async throws {
+    let (defaults, suite) = makeEphemeralDefaultsSuite(prefix: "pensieve.tests.lazy-keychain")
+    let keychain = StubProviderKeychain(value: "saved-key")
+    let seedSettings = ProviderSettings(
+      defaults: defaults,
+      keychain: keychain,
+      environment: MutableTestProviderEnvironment([:]))
+    seedSettings.endpoint = "https://api.openai.com/v1/responses"
+    seedSettings.model = "gpt-test"
+    seedSettings.apiKey = "saved-key"
+    try seedSettings.save()
+
     let environment = StubProviderEnvironment([
       "LLM_ASSISTIVE_ENDPOINT": "https://api.openai.com/v1/responses",
       "LLM_ASSISTIVE_MODEL": "gpt-test",
     ])
-    let keychain = StubProviderKeychain(value: "saved-key")
     let recorder = RequestRecorder()
-    let runtime = AIProviderRuntime(environment: environment, keychain: keychain) { request in
+    let runtime = AIProviderRuntime(
+      environment: environment, keychain: keychain, laneChoiceSuiteName: suite
+    ) { request in
       recorder.record(request)
       return (
         Data(#"{"output_text":" next"}"#.utf8),
@@ -159,8 +172,7 @@ final class AIProviderRuntimeTests: XCTestCase {
     ])
     let recorder = RequestRecorder()
     let sender = SequencedRequestSender(responses: [
-      (404, #"{"error":{"message":"not found"}}"#),
-      (200, #"{"id":"resp-new","output_text":" continuation"}"#),
+      (200, #"{"id":"resp-new","output_text":" continuation"}"#)
     ])
     let runtime = AIProviderRuntime(environment: environment) { request in
       recorder.record(request)
@@ -183,14 +195,13 @@ final class AIProviderRuntimeTests: XCTestCase {
       documentRevision: 7,
       replacementRange: NSRange(location: 3, length: 0))
 
-    XCTAssertEqual(recorder.requests.count, 2)
+    XCTAssertEqual(recorder.requests.count, 1)
     let first = try requestJSON(recorder.requests[0])
-    XCTAssertEqual(first["previous_response_id"] as? String, "resp-expired")
-    let second = try requestJSON(recorder.requests[1])
-    XCTAssertNil(second["previous_response_id"])
-    XCTAssertEqual((second["input"] as? [[String: Any]])?.count, 3)
+    XCTAssertNil(first["previous_response_id"])
+    XCTAssertEqual(first["store"] as? Bool, false)
+    XCTAssertEqual((first["input"] as? [[String: Any]])?.count, 3)
     XCTAssertTrue(candidate.invalidatedOpaqueContinuation)
-    XCTAssertEqual(candidate.pendingContinuation, .openAI(previousResponseID: "resp-new"))
+    XCTAssertEqual(candidate.pendingContinuation, .none)
   }
 
   func testAnthropicReplaysAcceptedLedgerAndNeverUsesMessageIDAsContinuation() async throws {
@@ -710,7 +721,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       replacementRange: NSRange(location: 5, length: 0))
 
     XCTAssertEqual(candidate.text, " clean continuation")
-    XCTAssertEqual(candidate.pendingContinuation, .openAI(previousResponseID: "resp_sse_42"))
+    XCTAssertEqual(candidate.pendingContinuation, .none)
     let request = try XCTUnwrap(recorder.request)
     XCTAssertEqual(request.value(forHTTPHeaderField: "Accept"), "text/event-stream")
     let body = try requestJSON(request)
@@ -749,7 +760,7 @@ final class AIProviderRuntimeTests: XCTestCase {
       intent: .improve,
       session: DocumentAISession(documentID: "doc"))
     XCTAssertEqual(candidate.text, "Visible answer.")
-    XCTAssertEqual(candidate.pendingContinuation, .openAI(previousResponseID: "resp_json_1"))
+    XCTAssertEqual(candidate.pendingContinuation, .none)
   }
 
   func testXAIOAuthRequestSetsStreamAndEventStreamAcceptHeader() throws {

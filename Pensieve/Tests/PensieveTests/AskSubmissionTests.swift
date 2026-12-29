@@ -78,17 +78,55 @@ final class AskSubmissionTests: XCTestCase {
     XCTAssertEqual(agent.texts, ["line one\nline two"])
     XCTAssertEqual(thread.draft, "second")
   }
+
+  func testSendUsesPreparedAllowedFileCountWithoutCallingLiveListing() async throws {
+    let agent = ImmediateAskAgent()
+    let listCalls = Mutex(0)
+    let root = URL(fileURLWithPath: "/fixture/large-workspace", isDirectory: true)
+    let thread = AskThread(context: AskContext(roots: [root]), makeAgent: { agent })
+    let host = WorkspaceToolHost(
+      search: { _, _ in #"{"matches":[]}"# },
+      containsPath: { _ in false },
+      readFile: { _ in throw AskAgentError.failure(msg: "no files in this fixture") },
+      listFiles: {
+        listCalls.withLock { $0 += 1 }
+        return (0..<10_000).map { "/fixture/large-workspace/doc-\($0).md" }
+      },
+      initialAllowedFileCount: 10_000)
+    let configuration = AskProviderConfiguration(
+      wire: "openai-responses",
+      endpoint: "https://example.test/v1/responses",
+      model: "fixture",
+      apiKey: "test-key")
+
+    XCTAssertTrue(
+      thread.send(
+        text: "Count my files", host: host, provider: .apiKey("test-key"),
+        configuration: configuration))
+    await thread.lastSendTask?.value
+
+    XCTAssertEqual(listCalls.withLock { $0 }, 0, "submission must not invoke live listing")
+    let brief = try XCTUnwrap(agent.configurations.first?.contextBrief)
+    XCTAssertEqual(brief.allowedFileCount, 10_000)
+    let instructions = AskAgentRuntime.instructions(for: brief)
+    XCTAssertTrue(instructions.contains("10000"))
+  }
 }
 
 private final class ImmediateAskAgent: AskAgentStreaming, @unchecked Sendable {
   private struct State: Sendable {
     var texts: [String] = []
+    var configurations: [AskProviderConfiguration] = []
   }
 
   private let state = Mutex(State())
 
   var texts: [String] {
     state.withLock { $0.texts }
+  }
+
+  var configurations: [AskProviderConfiguration] {
+    state.withLock { $0.configurations }
   }
 
   func cancelTurn(threadId: String) -> Bool { true }
@@ -102,7 +140,10 @@ private final class ImmediateAskAgent: AskAgentStreaming, @unchecked Sendable {
   ) async throws
     -> String
   {
-    state.withLock { $0.texts.append(text) }
+    state.withLock {
+      $0.texts.append(text)
+      if let provider { $0.configurations.append(provider) }
+    }
     listener.onTextDelta(delta: "ok")
     listener.onTextDone(text: "ok")
     listener.onDone()

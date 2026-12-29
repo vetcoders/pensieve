@@ -10,7 +10,6 @@ final class ProviderSettingsTests: XCTestCase {
   func testExplicitDiscoveryUsesSavedKeyButKeepsLocalEndpointsKeyless() async throws {
     let defaults = makeDefaults()
     let keychain = InMemoryProviderAPIKeyStore()
-    keychain.apiKey = "saved-key"
     let discovery = RecordingProviderDiscovery()
     let settings = ProviderSettings(
       defaults: defaults,
@@ -19,6 +18,9 @@ final class ProviderSettingsTests: XCTestCase {
       modelDiscovery: discovery)
     settings.providerShape = .anthropicMessages
     settings.endpoint = "https://api.anthropic.com/v1/messages"
+    settings.model = "claude-model"
+    settings.apiKey = "saved-key"
+    try settings.save()
 
     await settings.discoverModels()
 
@@ -140,7 +142,8 @@ final class ProviderSettingsTests: XCTestCase {
       environment.values["PENSIEVE_COMPLETION_ENDPOINT"],
       "https://api.anthropic.com/v1/messages")
     XCTAssertEqual(environment.values["PENSIEVE_COMPLETION_MODEL"], "claude-model")
-    XCTAssertEqual(environment.values["PENSIEVE_COMPLETION_API_KEY"], "anthropic-secret")
+    XCTAssertNil(environment.values["PENSIEVE_COMPLETION_API_KEY"])
+    XCTAssertEqual(settings.apiKey, "")
     XCTAssertEqual(keychain.apiKey, "anthropic-secret")
 
     let restored = ProviderSettings(
@@ -166,7 +169,8 @@ final class ProviderSettingsTests: XCTestCase {
       environment.values["PENSIEVE_COMPLETION_ENDPOINT"],
       "https://provider.example/v1/responses")
     XCTAssertEqual(environment.values["PENSIEVE_COMPLETION_MODEL"], "completion-model")
-    XCTAssertEqual(environment.values["PENSIEVE_COMPLETION_API_KEY"], secret)
+    XCTAssertNil(environment.values["PENSIEVE_COMPLETION_API_KEY"])
+    XCTAssertEqual(settings.apiKey, "")
     XCTAssertEqual(keychain.apiKey, secret)
 
     let persistedValues = Array(defaults.persistentDomain(forName: suiteName)?.values ?? [:].values)
@@ -300,7 +304,7 @@ final class ProviderSettingsTests: XCTestCase {
 
     XCTAssertNil(keychain.apiKey)
     XCTAssertNil(environment.values["PENSIEVE_COMPLETION_API_KEY"])
-    XCTAssertTrue(environment.removeCalls.contains("PENSIEVE_COMPLETION_API_KEY"))
+    XCTAssertFalse(environment.removeCalls.contains("PENSIEVE_COMPLETION_API_KEY"))
   }
 
   func testOnboardingCoordinatorPresentsAtMostOnceAcrossWindowContexts() {
